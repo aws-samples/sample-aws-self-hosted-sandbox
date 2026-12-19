@@ -1269,7 +1269,9 @@ class TestAPIAuth(unittest.TestCase):
         """API_KEYS 配置后:无 key → 401;正确 key → 200。"""
         _create_tables()
         import sandbox_api.app as app_module
-        app_module._API_KEYS = {"test-key-abc"}
+        # 走真实解析器:API_KEYS 只认 key 部分
+        app_module._KEY_TENANT = app_module._parse_api_keys("test-key-abc")
+        app_module._API_KEYS = set(app_module._KEY_TENANT)
         app_module._ALLOW_UNAUTH = False   # 关闭开发模式以测试真实鉴权
 
         from sandbox_api.drivers.firecracker import FirecrackerDriver
@@ -1302,6 +1304,7 @@ class TestAPIAuth(unittest.TestCase):
         finally:
             srv.shutdown()
             app_module._API_KEYS = set()
+            app_module._KEY_TENANT = {}
             app_module._ALLOW_UNAUTH = True  # 恢复开发模式
 
     def _call(self, port, method, path, body=None, api_key=None):

@@ -270,7 +270,10 @@ GET  /admin/images                        # 可用镜像列表(供 Portal 下拉
 #### 5. 安全性
 - VM 级隔离：每沙盒独立 guest 内核，无共享宿主内核泄漏
 - 凭据零进沙盒：Bedrock 凭据只在 LiteLLM IRSA
-- Bearer token 认证，多 key 支持多租户
+- Bearer token 认证 + 租户绑定：`api_keys` 为逗号分隔的 `<key>:<tenant_id>`，客户端只发
+  `Authorization: Bearer <key>`(不带 `:<tenant_id>`)。租户 key 只能列出/操作本租户沙盒，create 强制使用
+  key 绑定的租户；裸 `<key>`(= `default`)为 admin，可跨租户并访问 `/admin/*`，只发给运维/Portal。
+  无效/畸形条目一律忽略(fail closed)；`ALLOW_UNAUTHENTICATED=1` 仅限本地开发
 - 强制 IMDSv2（`http_tokens=required`）：阻断 SSRF 经 IMDSv1 窃取宿主机实例凭据
 - node-agent 宿主执行面加固（V2401449830）：非健康检查路由强制控制面 HMAC 签名 + 来源白名单 fail closed；
   只绑节点管理 IP；宿主 iptables 隔离 guest（禁止访问宿主端口 / IMDS / 其他 guest / 其他节点 node-agent）；

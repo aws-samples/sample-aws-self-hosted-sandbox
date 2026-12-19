@@ -22,6 +22,7 @@
 """
 from __future__ import annotations
 
+import hmac
 import http.client
 import json
 import os
@@ -114,34 +115,84 @@ CRD_API_WAIT_S       = int(os.environ.get("CRD_API_WAIT_S", "700"))
 CRD_DELETE_WAIT_S    = int(os.environ.get("CRD_DELETE_WAIT_S", "120"))
 
 # ---------- 认证 ----------
-# API_KEYS: 逗号分隔的有效 key 列表
+# API_KEYS: 逗号分隔的 "key:tenant_id" 列表(或裸 "key",等价于 "key:default")。
+#   - 只有冒号前的 key 部分是 Bearer token;客户端只发 key,**不发** ":tenant_id"。
+#   - tenant_id 为 "default"(含裸 key)的 key 是 admin:可跨租户 + 访问 /admin/*。
+#   - 空 key / 空 tenant / 同一 key 绑定多个 tenant 的条目会被丢弃(fail closed)。
 # 生产必须通过 K8s Secret 注入(见 terraform/stage2-control-plane/main.tf api-keys Secret)
 # ALLOW_UNAUTHENTICATED=1 仅用于本地开发/测试,生产严禁设置
-_API_KEYS: set[str] = {
-    k.strip() for k in os.environ.get("API_KEYS", "").split(",") if k.strip()
-}
+_ADMIN_TENANT = "default"
 _ALLOW_UNAUTH = os.environ.get("ALLOW_UNAUTHENTICATED", "").lower() in ("1", "true")
 # 无需认证的路径(健康检查)
 _PUBLIC_PATHS = {"/", "/capabilities", "/livez", "/readyz", "/metrics"}
 
-# API_KEY → tenant_id 映射（格式: "key:tenant_id,key2:tenant_id2" 或仅 "key"）
-# 若 key 未绑定 tenant，则该 key 的调用方视为 tenant "default"
-_KEY_TENANT: dict[str, str] = {}
-for _entry in os.environ.get("API_KEYS", "").split(","):
-    _entry = _entry.strip()
-    if ":" in _entry:
-        _k, _t = _entry.split(":", 1)
-        _KEY_TENANT[_k.strip()] = _t.strip()
-        _API_KEYS.add(_k.strip())
-    elif _entry:
-        _KEY_TENANT[_entry] = "default"
+
+def _parse_api_keys(raw: str) -> dict[str, str]:
+    """解析 API_KEYS → {key: tenant_id}。只返回合法条目;原始 "key:tenant" 串绝不作为 token。"""
+    import sys
+    out: dict[str, str] = {}
+    conflicted: set[str] = set()
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if ":" in entry:
+            k, t = (x.strip() for x in entry.split(":", 1))
+        else:
+            k, t = entry, _ADMIN_TENANT
+        if not k or not t:
+            print("[WARNING] API_KEYS: ignoring malformed entry (empty key or tenant)",
+                  file=sys.stderr)
+            continue
+        if k in out and out[k] != t:
+            conflicted.add(k)
+        out[k] = t
+    for k in conflicted:
+        print("[WARNING] API_KEYS: a key is bound to multiple tenants — key disabled",
+              file=sys.stderr)
+        del out[k]
+    return out
+
+
+# API_KEY → tenant_id 映射;_API_KEYS 仅由解析出的 key 部分构成
+_KEY_TENANT: dict[str, str] = _parse_api_keys(os.environ.get("API_KEYS", ""))
+_API_KEYS: set[str] = set(_KEY_TENANT)
+
+
+def _bearer_token(handler: "Handler") -> str:
+    auth = handler.headers.get("Authorization", "")
+    scheme, _, token = auth.partition(" ")
+    if scheme.lower() != "bearer":
+        return ""
+    return token.strip()
+
+
+def _lookup_tenant(token: str) -> str | None:
+    """常量时间比较所有已配置 key(不提前退出),返回绑定的 tenant 或 None。"""
+    if not token:
+        return None
+    tok = token.encode()
+    found: str | None = None
+    for k in _API_KEYS:
+        if hmac.compare_digest(tok, k.encode()):
+            found = _KEY_TENANT.get(k)
+    return found
+
+
+def _token_eq(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode(), b.encode())
 
 
 def _get_caller_tenant(handler: "Handler") -> str | None:
-    """从 Authorization header 解析调用方 tenant_id。未认证或无绑定时返回 None。"""
-    auth = handler.headers.get("Authorization", "")
-    token = auth.removeprefix("Bearer ").strip()
-    return _KEY_TENANT.get(token)  # None 表示无效 token
+    """从 Authorization header 解析调用方 tenant_id。未认证 / 无效 token 返回 None。"""
+    return _lookup_tenant(_bearer_token(handler))
+
+
+def _caller_is_admin(caller_tenant: str | None) -> bool:
+    """admin = 显式配置为 default 租户的 key;无 token 仅在 ALLOW_UNAUTHENTICATED 开发模式下视为 admin。"""
+    if caller_tenant is None:
+        return _ALLOW_UNAUTH
+    return caller_tenant == _ADMIN_TENANT
 
 
 # 启动时警告（不阻断，让 _check_auth 在请求时失败）
@@ -166,9 +217,7 @@ def _check_auth(handler: "Handler") -> bool:
             "hint": "Set API_KEYS env var (K8s Secret) before exposing this service",
         })
         return False
-    auth = handler.headers.get("Authorization", "")
-    token = auth.removeprefix("Bearer ").strip()
-    if token in _API_KEYS:
+    if _get_caller_tenant(handler) is not None:
         return True
     handler._send(401, {"error": "unauthorized", "hint": "Authorization: Bearer <api_key>"})
     return False
@@ -307,11 +356,27 @@ def _placement_pool(body: dict, spec: "SandboxSpec") -> str | None:
 
 
 @observed_operation("create")
-def create_sandbox(body: dict) -> tuple[int, dict]:
+def create_sandbox(body: dict, caller_tenant: str | None = None) -> tuple[int, dict]:
+    # 租户归属:非 admin 一律使用调用方租户;body.tenant_id 与之不符 → 403。
+    # admin / 开发模式可代任意租户创建(缺省 default)。
+    requested_tenant = body.get("tenant_id")
+    if _caller_is_admin(caller_tenant):
+        tenant_id = requested_tenant or _ADMIN_TENANT
+    elif caller_tenant is None:
+        return 401, {"error": "unauthorized", "hint": "Authorization: Bearer <api_key>"}
+    else:
+        if requested_tenant not in (None, "", caller_tenant):
+            return 403, {"error": "forbidden",
+                         "hint": "tenant_id must match the tenant bound to the API key"}
+        tenant_id = caller_tenant
+
     idem_key = body.get("idempotency_key")
     if idem_key:
         existing = db.get_by_idempotency_key(idem_key)
         if existing:
+            if _check_tenant_access(existing, caller_tenant):
+                # 幂等键已被其他租户使用:不回显对方记录
+                return 409, {"error": "idempotency_key already in use"}
             return 200, existing
 
     spec = SandboxSpec(
@@ -322,7 +387,6 @@ def create_sandbox(body: dict) -> tuple[int, dict]:
         services = [ServiceSpec(**s) for s in body.get("services", [])],
         meta     = body.get("meta", {}),
     )
-    tenant_id = body.get("tenant_id", "default")
     sid       = uuid.uuid4().hex[:8]
     pool      = _placement_pool(body, spec)   # M2:目标池(protected/spot/None)
 
@@ -461,13 +525,15 @@ def _check_tenant_access(record: dict, caller_tenant: str | None) -> tuple[int, 
     """
     校验调用方是否有权操作该沙盒。
     返回 None 表示允许；返回 (code, body) 表示拒绝。
-    caller_tenant=None 表示无法从 token 解析租户（鉴权未启用时退化为 None → 允许）。
+    caller_tenant=None(无有效 token)仅在 ALLOW_UNAUTHENTICATED=1 开发模式下放行,否则拒绝。
     """
     if caller_tenant is None:
-        return None  # 无鉴权模式（ALLOW_UNAUTHENTICATED=1）
-    sandbox_tenant = record.get("tenant_id", "default")
-    if caller_tenant == "default":
-        return None  # default key 有管理员权限
+        if _ALLOW_UNAUTH:
+            return None  # 无鉴权开发模式
+        return 401, {"error": "unauthorized", "hint": "Authorization: Bearer <api_key>"}
+    if _caller_is_admin(caller_tenant):
+        return None  # admin(default)key 可跨租户
+    sandbox_tenant = record.get("tenant_id", _ADMIN_TENANT)
     if sandbox_tenant != caller_tenant:
         return 403, {"error": "forbidden", "hint": "sandbox belongs to a different tenant"}
     return None
@@ -486,9 +552,8 @@ _ALL_STATES = [
 
 def _require_admin(handler: "Handler") -> bool:
     """聚合视图仅限 admin(default key)。返回 True 放行;False 表示已发送 403。
-    无鉴权开发模式(caller_tenant=None)下放行,便于本地 portal 联调。"""
-    caller = _get_caller_tenant(handler)
-    if caller is None or caller == "default":
+    无鉴权开发模式(ALLOW_UNAUTHENTICATED=1 且无 token)下放行,便于本地 portal 联调。"""
+    if _caller_is_admin(_get_caller_tenant(handler)):
         return True
     handler._send(403, {"error": "forbidden", "hint": "admin (default) API key required"})
     return False
@@ -1051,12 +1116,15 @@ def download_file(sid: str, path: str,
     return 200, {"id": sid, "path": path, "content_b64": stdout.strip()}
 
 
-def wait_sandbox(sid: str, target_state: str, timeout: int = 30) -> tuple[int, dict]:
+def wait_sandbox(sid: str, target_state: str, timeout: int = 30,
+                 caller_tenant: str | None = None) -> tuple[int, dict]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         record = db.get(sid)
         if not record:
             return 404, {"error": "not found"}
+        if (denied := _check_tenant_access(record, caller_tenant)):
+            return denied
         if record["state"] == target_state or record["state"] == "failed":
             return 200, record
         time.sleep(1)  # nosemgrep: arbitrary-sleep -- 轮询 DynamoDB 状态变更的间隔
@@ -1175,16 +1243,17 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(parsed.query)
         qtok = (q.get("token") or [""])[0]
         if qtok:
-            return (qtok == EXPOSE_TOKEN), (qtok if qtok == EXPOSE_TOKEN else "")
+            ok = _token_eq(qtok, EXPOSE_TOKEN)
+            return ok, (qtok if ok else "")
         # Cookie
         cookie = self.headers.get("Cookie", "")
         for kv in cookie.split(";"):
             if "=" in kv:
                 k, v = kv.strip().split("=", 1)
-                if k == "sbx_token" and v == EXPOSE_TOKEN:
+                if k == "sbx_token" and _token_eq(v, EXPOSE_TOKEN):
                     return True, ""
         # Header
-        if self.headers.get("X-Sbx-Token", "") == EXPOSE_TOKEN:
+        if _token_eq(self.headers.get("X-Sbx-Token", ""), EXPOSE_TOKEN):
             return True, ""
         return False, ""
 
@@ -1400,19 +1469,29 @@ class Handler(BaseHTTPRequestHandler):
 
         # GET /sandboxes
         if p == ["sandboxes"]:
-            qs = self._qs()
-            tenant = (qs.get("tenant_id") or ["default"])[0]
+            ct = _get_caller_tenant(self)
+            requested = (self._qs().get("tenant_id") or [None])[0]
+            if _caller_is_admin(ct):
+                tenant = requested or _ADMIN_TENANT
+            elif ct is None:
+                return self._send(401, {"error": "unauthorized"})
+            elif requested not in (None, "", ct):
+                return self._send(403, {"error": "forbidden",
+                                        "hint": "can only list the tenant bound to the API key"})
+            else:
+                tenant = ct
             return self._send(200, {"sandboxes": db.list_by_tenant(tenant)})
 
         if len(p) >= 2 and p[0] == "sandboxes":
             sid = p[1]
+            ct = _get_caller_tenant(self)
 
             # GET /sandboxes/{id}/wait?state=running&timeout=30
             if len(p) == 3 and p[2] == "wait":
                 qs      = self._qs()
                 target  = (qs.get("state") or ["running"])[0]
                 timeout = int((qs.get("timeout") or ["30"])[0])
-                code, result = wait_sandbox(sid, target, timeout)
+                code, result = wait_sandbox(sid, target, timeout, ct)
                 return self._send(code, result)
 
             # GET /sandboxes/{id}/locate
@@ -1420,6 +1499,8 @@ class Handler(BaseHTTPRequestHandler):
                 record = db.get(sid)
                 if not record:
                     return self._send(404, {"error": "not found"})
+                if (denied := _check_tenant_access(record, ct)):
+                    return self._send(*denied)
                 state = _driver.get_runtime_state(sid, record)
                 return self._send(200, {**record, "runtime_state": state})
 
@@ -1428,14 +1509,18 @@ class Handler(BaseHTTPRequestHandler):
                 path = (self._qs().get("path") or [""])[0]
                 if not path:
                     return self._send(400, {"error": "missing ?path="})
-                code, result = download_file(sid, path, _get_caller_tenant(self))
+                code, result = download_file(sid, path, ct)
                 return self._send(code, result)
 
             # GET /sandboxes/{id}
+            if len(p) != 2:
+                return self._send(404, {"error": "not found"})
             record = db.get(sid)
-            if record:
-                return self._send(200, record)
-            return self._send(404, {"error": "not found"})
+            if not record:
+                return self._send(404, {"error": "not found"})
+            if (denied := _check_tenant_access(record, ct)):
+                return self._send(*denied)
+            return self._send(200, record)
 
         # GET /
         self._send(200, {
@@ -1469,7 +1554,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # POST /sandboxes
         if p == ["sandboxes"]:
-            code, result = create_sandbox(self._body())
+            code, result = create_sandbox(self._body(), _get_caller_tenant(self))
             return self._send(code, result)
 
         if len(p) == 3 and p[0] == "sandboxes":
