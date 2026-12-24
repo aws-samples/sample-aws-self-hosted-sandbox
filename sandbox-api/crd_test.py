@@ -18,6 +18,7 @@ sys.path.insert(0, _ROOT)
 
 os.environ.update({
     "AWS_DEFAULT_REGION": "us-east-1",
+    "AWS_REGION":         "us-east-1",
     "AWS_ACCESS_KEY_ID": "test",
     "AWS_SECRET_ACCESS_KEY": "test",
     "DYNAMODB_TABLE": "sandboxes",

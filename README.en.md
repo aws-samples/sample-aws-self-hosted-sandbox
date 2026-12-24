@@ -32,7 +32,7 @@ A reference implementation of an AI Agent sandbox platform on AWS, replicating F
 - **Port exposure & dev tooling**: reach any in-VM port via `/s/{id}/{port}` (path routing, WebSocket-capable), interactive web terminal, file upload/download — all through the Portal (see API section below)
 - **Custom images**: `image` field selects a prebuilt named rootfs template (e.g. `web` = demo site auto-served on :80); see [docs/自定义rootfs设计.md](docs/自定义rootfs设计.md)
 - **Zero credentials in sandboxes**: Bedrock credentials live only in LiteLLM Pod's IRSA role
-- **Tenant-bound API keys**: `api_keys` is a comma-separated list of `<key>:<tenant_id>`; clients send only the key (`Authorization: Bearer <key>`, never the `:<tenant_id>` suffix). A tenant key can only list and operate its own tenant's sandboxes, and create always uses the key's tenant. A bare `<key>` (= tenant `default`) is an admin key with cross-tenant and `/admin/*` access — give it only to operators / the Portal. Malformed entries are ignored (fail closed); `ALLOW_UNAUTHENTICATED=1` is for local development only
+- **Tenant-bound API keys**: `api_keys` is a comma-separated list of `<key>:<tenant_id>`; clients send only the key (`Authorization: Bearer <key>`, never the `:<tenant_id>` suffix). A tenant key can only list and operate its own tenant's sandboxes, and create always uses the key's tenant. A bare `<key>` (= tenant `default`) is an admin key with cross-tenant and `/admin/*` access — give it only to operators / the Portal. Malformed entries are ignored (fail closed; keys must be visible ASCII with no whitespace); `ALLOW_UNAUTHENTICATED=1` is for local development only
 - **Hardened node-agent host plane** (V2401449830): HMAC-signed control-plane requests on every non-health route, fail-closed caller allowlist, management-IP bind, host iptables isolating guests from the host, IMDS, other guests and other nodes' agents, and strict server-side path / S3-prefix validation
 - **Platform observability**: low-cardinality Prometheus metrics, centralized JSON logs in CloudWatch, cross-component OpenTelemetry/X-Ray traces, five alert classes, an eight-panel dashboard, SHA-256 snapshot verification, AMP remote-write, and automated AMG configuration
 
@@ -297,6 +297,7 @@ curl -s $BASE_URL/sandboxes -X POST \
   -d '{"cpu":2,"mem_mib":4096,"tenant_id":"user-1","idempotency_key":"req-001"}'
 
 # Wait for ready
+# timeout: integer seconds, 0-600 (default 30); invalid values return 400
 curl "$BASE_URL/sandboxes/{id}/wait?state=running&timeout=30"
 
 # Execute command
@@ -317,7 +318,11 @@ curl -s -X DELETE $BASE_URL/sandboxes/{id}
 # Any port works by default (ALLOW_ALL_PORTS); WebSocket tunneling supported (Vite HMR / terminal).
 # Chain: NLB → ingress-nginx → control-plane proxy → node-agent → guest. Uses the NLB's
 # own hostname (no custom DNS). Enable it in docs/deploy.md Step 6.5.
-# Optional auth: set EXPOSE_TOKEN → access needs ?token=.
+# Optional auth: set EXPOSE_TOKEN → access needs ?token= (stripped by the gateway, never forwarded to the guest).
+# Note: preview URLs are NOT tenant-scoped. /s/ does not use API keys, so anyone with the URL can reach
+# the service (fully public when EXPOSE_TOKEN is unset). Multi-tenant deployments must set EXPOSE_TOKEN and
+# treat it as a credential shared by all tenants; also consider ALLOW_ALL_PORTS=0 (only declared services ports,
+# everything denied when none are declared).
 
 # Interactive Web Terminal: Portal detail page "Open Terminal" button starts a
 # PTY-over-WebSocket terminal in-guest (xterm.js) — no rootfs rebuild needed.

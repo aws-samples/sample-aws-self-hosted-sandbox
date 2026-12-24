@@ -9,6 +9,8 @@ key:tenant 条目当成合法 token"这类启动期缺陷。
 """
 from __future__ import annotations
 
+import http.client
+import http.server
 import json
 import os
 import sys
@@ -26,6 +28,7 @@ ADMIN_KEY = "adm-secret"
 
 os.environ.update({
     "AWS_DEFAULT_REGION":    "us-east-1",
+    "AWS_REGION":            "us-east-1",
     "AWS_ACCESS_KEY_ID":     "test",
     "AWS_SECRET_ACCESS_KEY": "test",
     "DYNAMODB_TABLE":        "sandboxes",
@@ -105,10 +108,18 @@ def _create_tables() -> None:
 _create_tables()
 
 # 必须在 env 设置之后才 import app;若同进程已被其他测试 import 过(env 不同),
-# 丢弃缓存模块以重新执行启动解析。
+# 丢弃缓存模块**以及**包上缓存的 app 属性(否则 `from sandbox_api import app`
+# 会直接拿到旧模块),以重新执行启动解析。
+import importlib  # noqa: E402
+import sandbox_api  # noqa: E402
 sys.modules.pop("sandbox_api.app", None)
-from sandbox_api import app  # noqa: E402
+if hasattr(sandbox_api, "app"):
+    delattr(sandbox_api, "app")
+app = importlib.import_module("sandbox_api.app")
 from sandbox_api import db  # noqa: E402
+from sandbox_api.driver import Capabilities  # noqa: E402
+
+assert db.REGION == "us-east-1", f"db region {db.REGION!r} does not match the mock tables"
 
 
 class _FakeDriver:
@@ -118,7 +129,7 @@ class _FakeDriver:
         self.calls: list[tuple[str, str]] = []
 
     def capabilities(self):
-        return app._driver.capabilities()
+        return Capabilities(suspend_resume=True, warm_pool=False, migrate=False)
 
     def create(self, sid, spec, pool=None):
         self.calls.append(("create", sid))
@@ -144,11 +155,36 @@ class _FakeDriver:
         return "running"
 
 
-def _seed(sid: str, tenant: str) -> None:
+def _seed(sid: str, tenant: str, **extra) -> None:
     now = db._utcnow()
     db.put({"id": sid, "tenant_id": tenant, "state": "running",
             "driver": "firecracker", "node": "127.0.0.1",
-            "created_at": now, "updated_at": now, "last_active_at": now})
+            "created_at": now, "updated_at": now, "last_active_at": now, **extra})
+
+
+class _Headers:
+    """最小化 handler 替身:只带 headers,用于直接测 _bearer_token。"""
+
+    def __init__(self, *values: str) -> None:
+        self.headers = http.client.HTTPMessage()
+        for v in values:
+            self.headers["Authorization"] = v
+
+
+class _CaptureUpstream(http.server.BaseHTTPRequestHandler):
+    """假 node-agent:记录收到的路径与请求头。"""
+    seen: list[tuple[str, dict]] = []
+
+    def do_GET(self):
+        _CaptureUpstream.seen.append((self.path, {k.lower(): v for k, v in self.headers.items()}))
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
 
 
 class TenantAuthTest(unittest.TestCase):
@@ -166,7 +202,7 @@ class TenantAuthTest(unittest.TestCase):
         cls.srv.shutdown()
 
     def setUp(self) -> None:
-        for sid in ("sbx-alice", "sbx-bob"):
+        for sid in ("sbx-alice", "sbx-bob", "sbx-bob-slept", "sbx-bob-px"):
             db.delete(sid)
         _seed("sbx-alice", "alice")
         _seed("sbx-bob", "bob")
@@ -347,6 +383,249 @@ class TenantAuthTest(unittest.TestCase):
             self.assertTrue(app._caller_is_admin(None))
         finally:
             app._ALLOW_UNAUTH = orig
+
+    # ---------- wait:任何 timeout 都不向非属主泄露状态 ----------
+
+    def test_wait_foreign_sandbox_any_timeout_forbidden(self):
+        for t in ("0", "1"):
+            with self.subTest(timeout=t):
+                code, resp = self.call(
+                    "GET", f"/sandboxes/sbx-bob/wait?state=suspended&timeout={t}",
+                    token=ALICE_KEY)
+                self.assertEqual(code, 403, resp)
+                self.assertNotIn("current_state", resp)
+                self.assertNotIn("state", resp)
+        # 负数在轮询前即被拒绝,同样不带任何状态
+        code, resp = self.call(
+            "GET", "/sandboxes/sbx-bob/wait?state=suspended&timeout=-1", token=ALICE_KEY)
+        self.assertEqual(code, 400, resp)
+        self.assertNotIn("current_state", resp)
+        # 直接调用(绕过 HTTP 校验)同样不放过非属主
+        for t in (0, -1):
+            code, resp = app.wait_sandbox("sbx-bob", "suspended", t, "alice")
+            self.assertIn(code, (400, 403), resp)
+            self.assertNotIn("current_state", resp)
+
+    def test_wait_final_read_after_deadline_checks_owner(self):
+        """截止后的最后一次读取同样校验归属(期间归属变化 → 403 而非 408)。"""
+        from unittest import mock
+        own = {"id": "sbx-alice", "tenant_id": "alice", "state": "running"}
+        foreign = {"id": "sbx-alice", "tenant_id": "bob", "state": "running"}
+        reads = iter([own])
+        with mock.patch.object(app.db, "get",
+                               side_effect=lambda sid: next(reads, foreign)):
+            code, resp = app.wait_sandbox("sbx-alice", "suspended", 1, "alice")
+        self.assertEqual(code, 403, resp)
+        self.assertNotIn("current_state", resp)
+        # 属主自己超时仍拿到 408 + 当前状态
+        code, resp = self.call("GET", "/sandboxes/sbx-alice/wait?state=suspended&timeout=0",
+                               token=ALICE_KEY)
+        self.assertEqual(code, 408, resp)
+        self.assertEqual(resp["current_state"], "running")
+
+    def test_wait_invalid_timeout_rejected(self):
+        for t in ("abc", "1.5", "%20", "-5", "1e3", str(app.WAIT_MAX_TIMEOUT_S + 1)):
+            for sid in ("sbx-alice", "sbx-bob"):
+                with self.subTest(timeout=t, sid=sid):
+                    code, resp = self.call(
+                        "GET", f"/sandboxes/{sid}/wait?timeout={t}", token=ALICE_KEY)
+                    self.assertEqual(code, 400, resp)
+                    self.assertNotIn("current_state", resp)
+
+    # ---------- 网关自动唤醒在鉴权开启时仍可用 ----------
+
+    def test_gateway_auto_wake_with_auth_enabled(self):
+        self.assertFalse(app._ALLOW_UNAUTH)
+        _seed("sbx-bob-slept", "bob", state="slept",
+              services=[{"port": 80, "autostart": True}])
+        orig = app.AUTO_WAKE_TIMEOUT_S
+        app.AUTO_WAKE_TIMEOUT_S = 3
+        try:
+            res = app.resolve_proxy_target("sbx-bob-slept", 80)
+        finally:
+            app.AUTO_WAKE_TIMEOUT_S = orig
+        self.assertEqual(res[0], 200, res)
+        self.assertIn(("resume", "sbx-bob-slept"), self.driver.calls)
+        self.assertEqual(db.get("sbx-bob-slept")["state"], "running")
+
+    def test_rejected_preview_does_not_wake(self):
+        """端口策略拒绝的预览请求不得触发唤醒。"""
+        _seed("sbx-bob-slept", "bob", state="slept",
+              services=[{"port": 80, "autostart": True}])
+        orig = app.ALLOW_ALL_PORTS
+        app.ALLOW_ALL_PORTS = False
+        try:
+            self.assertEqual(app.resolve_proxy_target("sbx-bob-slept", 9999)[0], 403)
+            self.assertEqual(app.resolve_proxy_target("sbx-bob-slept", 0)[0], 400)
+        finally:
+            app.ALLOW_ALL_PORTS = orig
+        self.assertEqual(self.driver.calls, [])
+        self.assertEqual(db.get("sbx-bob-slept")["state"], "slept")
+
+    def test_resume_without_caller_still_denied(self):
+        _seed("sbx-bob-slept", "bob", state="slept",
+              services=[{"port": 80, "autostart": True}])
+        code, _ = app.resume_sandbox("sbx-bob-slept")
+        self.assertEqual(code, 401)
+        code, _ = app.resume_sandbox("sbx-bob-slept", None)
+        self.assertEqual(code, 401)
+        # 与内部身份同名的字符串不是内部身份
+        code, _ = app.resume_sandbox("sbx-bob-slept", "gateway-auto-wake")
+        self.assertEqual(code, 403)
+        code, _ = self.call("POST", "/sandboxes/sbx-bob-slept/resume")
+        self.assertEqual(code, 401)
+        self.assertEqual(self.driver.calls, [])
+        self.assertEqual(db.get("sbx-bob-slept")["state"], "slept")
+
+    # ---------- admin 幂等重放也按目标租户匹配 ----------
+
+    def test_admin_idempotent_replay_matches_target_tenant(self):
+        code, alice_rec = self.call("POST", "/sandboxes",
+                                    {"cpu": 1, "mem_mib": 256, "idempotency_key": "idem-adm"},
+                                    token=ALICE_KEY)
+        self.assertEqual(code, 201)
+        code, resp = self.call("POST", "/sandboxes",
+                               {"cpu": 1, "mem_mib": 256, "tenant_id": "bob",
+                                "idempotency_key": "idem-adm"}, token=ADMIN_KEY)
+        self.assertEqual(code, 409, resp)
+        self.assertNotIn("id", resp)
+        self.assertNotIn("tenant_id", resp)
+        code, resp = self.call("POST", "/sandboxes",
+                               {"cpu": 1, "mem_mib": 256, "idempotency_key": "idem-adm"},
+                               token=ADMIN_KEY)  # 缺省目标 = default ≠ alice
+        self.assertEqual(code, 409, resp)
+        code, again = self.call("POST", "/sandboxes",
+                                {"cpu": 1, "mem_mib": 256, "tenant_id": "alice",
+                                 "idempotency_key": "idem-adm"}, token=ADMIN_KEY)
+        self.assertEqual(code, 200)
+        self.assertEqual(again["id"], alice_rec["id"])
+
+    # ---------- Authorization 头解析 ----------
+
+    def test_duplicate_authorization_headers_rejected(self):
+        for second in ("garbage", f"Bearer {ALICE_KEY}", f"Bearer {ADMIN_KEY}"):
+            with self.subTest(second=second):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                conn.putrequest("GET", "/sandboxes")
+                conn.putheader("Authorization", f"Bearer {ALICE_KEY}")
+                conn.putheader("Authorization", second)
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                self.assertEqual(resp.status, 401)
+
+    def test_bearer_token_grammar(self):
+        bt = app._bearer_token
+        self.assertEqual(bt(_Headers(f"Bearer {ALICE_KEY}")), ALICE_KEY)
+        self.assertEqual(bt(_Headers(f"bearer   {ALICE_KEY}")), ALICE_KEY)
+        self.assertEqual(bt(_Headers(f"Bearer {ALICE_KEY} \t")), ALICE_KEY)
+        for bad in (f"Bearer\t{ALICE_KEY}", f"Bearer {ALICE_KEY}\x0b",
+                    f"Bearer {ALICE_KEY}\x0c", f"Bearer {ALICE_KEY}\u00a0",
+                    f"Bearer k1-alice\x00secret", "Bearer k1-alice secret",
+                    "Bearer k1-alice\tsecret", f"Basic {ALICE_KEY}", ALICE_KEY,
+                    "Bearer", "Bearer "):
+            with self.subTest(bad=bad):
+                self.assertEqual(bt(_Headers(bad)), "")
+        self.assertEqual(bt(_Headers(f"Bearer {ALICE_KEY}", f"Bearer {ALICE_KEY}")), "")
+        self.assertEqual(bt(_Headers()), "")
+        # 含空白/控制字符的 key 在启动解析时即被丢弃
+        self.assertEqual(app._parse_api_keys("a b:t1,c\x01:t2,ok:t3"), {"ok": "t3"})
+
+    # ---------- admin / 未配置 / 公开路径 ----------
+
+    def test_admin_cluster_requires_admin(self):
+        self.assertEqual(self.call("GET", "/admin/cluster", token=ALICE_KEY)[0], 403)
+        self.assertEqual(self.call("GET", "/admin/cluster")[0], 401)
+        code, body = self.call("GET", "/admin/cluster", token=ADMIN_KEY)
+        self.assertEqual(code, 200)
+        self.assertIn("allow_all_ports", body)
+
+    def test_missing_api_keys_returns_503(self):
+        orig_keys, orig_map = app._API_KEYS, app._KEY_TENANT
+        app._API_KEYS, app._KEY_TENANT = set(), {}
+        try:
+            for token in (None, ALICE_KEY, ADMIN_KEY):
+                with self.subTest(token=token):
+                    code, _ = self.call("GET", "/sandboxes", token=token)
+                    self.assertEqual(code, 503)
+            self.assertEqual(self.call("GET", "/")[0], 200)
+        finally:
+            app._API_KEYS, app._KEY_TENANT = orig_keys, orig_map
+        self.assertEqual(self.driver.calls, [])
+
+    def test_capabilities_public(self):
+        code, body = self.call("GET", "/capabilities")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["suspend_resume"])
+
+    # ---------- 预览反代 ----------
+
+    def test_allowlist_mode_denies_when_no_services_declared(self):
+        orig = app.ALLOW_ALL_PORTS
+        app.ALLOW_ALL_PORTS = False
+        try:
+            _seed("sbx-bob-px", "bob")                      # 无 services
+            self.assertEqual(app.resolve_proxy_target("sbx-bob-px", 8080)[0], 403)
+            db.delete("sbx-bob-px")
+            _seed("sbx-bob-px", "bob", services=[{"port": 8080}])
+            self.assertEqual(app.resolve_proxy_target("sbx-bob-px", 8080)[0], 200)
+            self.assertEqual(app.resolve_proxy_target("sbx-bob-px", 9090)[0], 403)
+        finally:
+            app.ALLOW_ALL_PORTS = orig
+
+    def _proxy_get(self, path, headers):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        return resp.status
+
+    def test_proxy_strips_preview_credentials(self):
+        up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CaptureUpstream)
+        threading.Thread(target=up.serve_forever, daemon=True).start()
+        _CaptureUpstream.seen.clear()
+        _seed("sbx-bob-px", "bob", node=f"127.0.0.1:{up.server_address[1]}",
+              services=[{"port": 80}])
+        orig = app.EXPOSE_TOKEN
+        try:
+            app.EXPOSE_TOKEN = "pv-secret"
+            status = self._proxy_get(
+                "/s/sbx-bob-px/80/x?token=pv-secret&a=1",
+                {"Cookie": "sbx_token=pv-secret; keep=1", "X-Sbx-Token": "pv-secret",
+                 "Referer": "http://gw/s/sbx-bob-px/80/?token=pv-secret&b=2"})
+            self.assertEqual(status, 200)
+            path, hdrs = _CaptureUpstream.seen[-1]
+            self.assertEqual(path, "/proxy/sbx-bob-px/80/x?a=1")
+            self.assertNotIn("x-sbx-token", hdrs)
+            self.assertEqual(hdrs.get("cookie"), "keep=1")
+            self.assertEqual(hdrs.get("referer"), "http://gw/s/sbx-bob-px/80/?b=2")
+            self.assertNotIn("pv-secret", repr(hdrs))
+            # 编码过的参数名同样被剥离
+            status = self._proxy_get("/s/sbx-bob-px/80/z?tok%65n=pv-secret&c=3", {})
+            self.assertEqual(status, 200)
+            path, _ = _CaptureUpstream.seen[-1]
+            self.assertEqual(path, "/proxy/sbx-bob-px/80/z?c=3")
+            # 仅凭 header 通过时,header 也不被转发;cookie 只剩预览凭证 → 整个丢弃
+            status = self._proxy_get("/s/sbx-bob-px/80/",
+                                     {"X-Sbx-Token": "pv-secret",
+                                      "Cookie": "sbx_token=pv-secret"})
+            self.assertEqual(status, 200)
+            path, hdrs = _CaptureUpstream.seen[-1]
+            self.assertNotIn("x-sbx-token", hdrs)
+            self.assertNotIn("cookie", hdrs)
+            # 未启用 EXPOSE_TOKEN:token/sbx_token 属于应用自身,原样透传
+            app.EXPOSE_TOKEN = ""
+            status = self._proxy_get("/s/sbx-bob-px/80/y?token=app-own",
+                                     {"Cookie": "sbx_token=app-own"})
+            self.assertEqual(status, 200)
+            path, hdrs = _CaptureUpstream.seen[-1]
+            self.assertEqual(path, "/proxy/sbx-bob-px/80/y?token=app-own")
+            self.assertEqual(hdrs.get("cookie"), "sbx_token=app-own")
+        finally:
+            app.EXPOSE_TOKEN = orig
+            up.shutdown()
 
 
 if __name__ == "__main__":
