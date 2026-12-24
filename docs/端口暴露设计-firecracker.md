@@ -175,7 +175,8 @@ tap 网段），再由它转进 guest。
 ### 任意端口暴露(`ALLOW_ALL_PORTS`,默认开)
 - 控制面 `resolve_proxy_target` 默认放行**任意端口**,用户在 guest 内起在任何端口的服务
   都可经 `/s/{id}/{port}/` 访问,**无需 create 时预声明**(对齐 E2B/Fly)。
-- 设 `ALLOW_ALL_PORTS=0` 退回"仅 services 声明端口"的白名单模式(多租户生产更安全)。
+- 设 `ALLOW_ALL_PORTS=0` 退回"仅 services 声明端口"的白名单模式(多租户生产更安全;未声明任何 `services` 时所有端口都拒绝)。
+- 端口范围与白名单校验在自动唤醒**之前**执行,被拒绝的请求不会唤醒休眠沙盒。
 
 ### WebSocket 透传
 - 控制面 `/s/` 与 node-agent `/proxy/` 均检测 `Upgrade: websocket`,命中则**原始 socket 双向隧道**
@@ -186,6 +187,9 @@ tap 网段），再由它转进 guest。
 - 留空 = 公开可达(demo)。设置后访问 `/s/` 必须带 token:
   `?token=` > Cookie `sbx_token` > Header `X-Sbx-Token`。首次用 `?token=` 通过会种 Cookie,
   之后浏览器内子请求(JS/CSS/XHR)自动带,免重复。
+- 启用 `EXPOSE_TOKEN` 时,网关校验后会从转发请求中剥离 `?token=`、Cookie `sbx_token`、Header `X-Sbx-Token`
+  以及 Referer 里的 `token` 参数,guest 看不到访问凭证;未启用时这些字段原样透传给应用。
+- `/s/` 不按租户隔离:`EXPOSE_TOKEN` 是所有租户共享的凭证,多租户部署必须开启。
 - `/admin/cluster` 返回 `expose_token` 供 Portal 拼可点击链接。
 
 ### 交互式 Web Terminal
