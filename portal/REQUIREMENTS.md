@@ -51,7 +51,7 @@
 | DELETE | `/sandboxes/{id}` | 销毁 |
 | POST | `/sandboxes/{id}/suspend` · `/resume` · `/exec` | 挂起(快照)/ 恢复 / 执行命令 |
 
-- 认证:`API_KEYS` env,`default` key 为管理员(可跨租户)。
+- 认证:`API_KEYS` env,格式 `<key>:<tenant_id>`(客户端只发 key);`default` 租户(裸 key)为管理员(可跨租户),其余 key 只能访问本租户。
 - state 枚举(徽章需全覆盖):`creating / running / suspending / suspended / resuming /
   destroying / failed / warm / orphaned / needs_reschedule`。
 

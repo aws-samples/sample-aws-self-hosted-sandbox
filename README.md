@@ -226,7 +226,7 @@ POST /sandboxes
 {"image": "...", "cpu": 2, "mem_mib": 4096, "idempotency_key": "req-123"}
 
 # 等待就绪
-GET /sandboxes/{id}/wait?state=running&timeout=30
+GET /sandboxes/{id}/wait?state=running&timeout=30   # timeout: 整数秒 0~600,默认 30;非法值返回 400
 
 # 挂起（快照 + 释放内存）
 POST /sandboxes/{id}/suspend   # → snapshot_type, restore_time（快照落持久 EBS）
@@ -257,7 +257,9 @@ GET  /admin/images                        # 可用镜像列表(供 Portal 下拉
 > - **WebSocket 透传**：Vite HMR / SSE / 交互式终端均可。
 > - **交互式 Web Terminal**：Portal 详情页"打开终端"一键在 guest 内起 PTY-over-WebSocket 终端(xterm.js),无需重建 rootfs。
 > - **文件上传/下载**：`PUT/GET /sandboxes/{id}/files?path=`(base64 over exec),Portal 详情页有拖拽上传/下载卡片。
-> - **可选鉴权**（`EXPOSE_TOKEN`）：设置后访问需带 `?token=`。
+> - **可选鉴权**（`EXPOSE_TOKEN`）：设置后访问需带 `?token=`。网关校验后会剥离该凭证,不转发给 guest。
+> - ⚠️ **预览 URL 不按租户隔离**：`/s/` 不走 API key 鉴权,任何知道 URL 的人都可访问(未设 `EXPOSE_TOKEN` 时完全公开)。
+>   多租户部署必须设置 `EXPOSE_TOKEN`,并把它视为**所有租户共享**的凭证;建议同时设 `ALLOW_ALL_PORTS=0`(仅放行 `services` 声明端口,未声明则全部拒绝)。
 >
 > 启用见 [docs/deploy.md](docs/deploy.md) Step 6.5，设计见 [docs/端口暴露设计-firecracker.md](docs/端口暴露设计-firecracker.md)。
 
@@ -270,7 +272,10 @@ GET  /admin/images                        # 可用镜像列表(供 Portal 下拉
 #### 5. 安全性
 - VM 级隔离：每沙盒独立 guest 内核，无共享宿主内核泄漏
 - 凭据零进沙盒：Bedrock 凭据只在 LiteLLM IRSA
-- Bearer token 认证，多 key 支持多租户
+- Bearer token 认证 + 租户绑定：`api_keys` 为逗号分隔的 `<key>:<tenant_id>`，客户端只发
+  `Authorization: Bearer <key>`(不带 `:<tenant_id>`)。租户 key 只能列出/操作本租户沙盒，create 强制使用
+  key 绑定的租户；裸 `<key>`(= `default`)为 admin，可跨租户并访问 `/admin/*`，只发给运维/Portal。
+  无效/畸形条目一律忽略(fail closed；key 只能由可见 ASCII 组成,不含空白)；`ALLOW_UNAUTHENTICATED=1` 仅限本地开发
 - 强制 IMDSv2（`http_tokens=required`）：阻断 SSRF 经 IMDSv1 窃取宿主机实例凭据
 - node-agent 宿主执行面加固（V2401449830）：非健康检查路由强制控制面 HMAC 签名 + 来源白名单 fail closed；
   只绑节点管理 IP；宿主 iptables 隔离 guest（禁止访问宿主端口 / IMDS / 其他 guest / 其他节点 node-agent）；

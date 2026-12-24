@@ -43,7 +43,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
 
 ## ⚠️ 注意事项（含实测踩坑，务必先读）
 
-1. **认证 = 硬门槛**：控制面若 `API_KEYS` 未设、又没设 `ALLOW_UNAUTHENTICATED=1`，则**所有写操作（create/exec/suspend…）直接返回 503 `control plane not configured`**。生产必须传 `-var="api_keys=..."`；本地测试可给控制面 deployment 加 env `ALLOW_UNAUTHENTICATED=1`（见 Step 9 排障）。
+1. **认证 = 硬门槛**：控制面若 `API_KEYS` 未设、又没设 `ALLOW_UNAUTHENTICATED=1`，则**所有写操作（create/exec/suspend…）直接返回 503 `control plane not configured`**。生产必须传 `-var="api_keys=..."`（格式 `<key>:<tenant_id>,...`，裸 `<key>` = `default` 租户 = admin；客户端只发 `Authorization: Bearer <key>`，不带 `:<tenant_id>`；key 只能由可见 ASCII 组成、不含空白，否则该条目被忽略）；本地测试可给控制面 deployment 加 env `ALLOW_UNAUTHENTICATED=1`（见 Step 9 排障）。
 2. **DynamoDB 表必须先建**（Step 1）。漏了这步，控制面 create 会报 `ResourceNotFoundException`（boto3 找不到表），且报错发生在业务逻辑里、不易一眼看出。
 3. **`fc_nodes` 是 fallback，节点发现优先走 DynamoDB 心跳表**：P0 加固后 node-agent 每 30s 写 `claude-sbx-nodes` 表，控制面 `_pick_node` 优先从心跳表选活节点（按 `last_seen` 超时剔除死节点），`fc_nodes` 仅在心跳表为空时兜底。**首次部署 fc_nodes 仍建议只填稳定节点**（心跳还没写起来时靠它），但节点增减后无需再改 `fc_nodes` + 重启控制面——心跳表会自动反映。查活节点：`aws dynamodb scan --table-name claude-sbx-nodes --query 'Items[].{node:node_id.S,last_seen:last_seen.S}'`。
 4. **rootfs 必须是含 vsock agent 的 min-rootfs**：exec 走 vsock 通道，需要 `scripts/build-min-rootfs.sh` 产出的 rootfs（内含 `/sbin/vsock-exec-agent.py`，sbxinit 后台启动）。**别用 phase3 `rootfs_s3_uri` 的默认 juicefs 版**——apply phase3 时必须显式传 `-var="rootfs_s3_uri=s3://<bucket>/rootfs/min-rootfs.tar.gz"`（见 Step 1.5 + Step 2）。
@@ -547,8 +547,9 @@ EOF
 ```
 
 > ⚠️ **安全与开关**（控制面 env，均可 `kubectl set env deployment/sandbox-control-plane -n sandbox-system ...` 热更新）：
-> - **`ALLOW_ALL_PORTS`**（默认 `1`）：任意端口都可暴露,用户 guest 内起在任何端口都能经 `/s/{id}/{port}/` 访问,无需 create 时声明。设 `0` 退回"仅 `services` 声明端口"白名单模式(多租户生产更安全)。
-> - **`EXPOSE_TOKEN`**（默认空=公开）：设置后访问 `/s/` 必须带 token（`?token=xxx` / Cookie `sbx_token` / Header `X-Sbx-Token`）。生产多租户建议开启。
+> - **`ALLOW_ALL_PORTS`**（默认 `1`）：任意端口都可暴露,用户 guest 内起在任何端口都能经 `/s/{id}/{port}/` 访问,无需 create 时声明。设 `0` 退回"仅 `services` 声明端口"白名单模式(多租户生产更安全;未声明任何 `services` 时所有端口都拒绝)。
+> - **`EXPOSE_TOKEN`**（默认空=公开）：设置后访问 `/s/` 必须带 token（`?token=xxx` / Cookie `sbx_token` / Header `X-Sbx-Token`）。多租户部署必须开启。网关校验后会剥离这些凭证,不转发给 guest。
+> - **预览 URL 不按租户隔离**：`/s/` 不走 API key 鉴权,`EXPOSE_TOKEN` 对所有租户相同 —— 应把它视为共享凭证,知道 URL 与 token 的任何人都能访问任意沙盒的已暴露端口。
 > - **WebSocket** 已支持透传（Vite HMR / SSE / Web Terminal 均可）。
 > - **交互式终端 / Demo Web**：Portal 详情页"打开终端""启动 Demo Web"按钮,一键在 guest 内起服务(无需重建 rootfs)。
 > - **文件上传/下载**：`PUT/GET /sandboxes/{id}/files?path=`(base64 over exec,`MAX_FILE_BYTES` 默认 10MB);Portal 详情页有"文件传输"卡片。
@@ -751,7 +752,7 @@ curl -s $BASE_URL/sandboxes \
   -H "Authorization: Bearer ${API_KEY}" \
   -d '{"cpu":2,"mem_mib":4096,"tenant_id":"user-1","services":[{"port":8080}]}'
 
-# 等待就绪
+# 等待就绪（timeout: 整数秒 0~600，默认 30；非法值返回 400）
 curl -H "Authorization: Bearer ${API_KEY}" \
   "$BASE_URL/sandboxes/{id}/wait?state=running"
 

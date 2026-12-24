@@ -779,13 +779,18 @@ resource "aws_eks_fargate_profile" "sandbox_system" {
 
 # ---------- API Keys Secret（控制面鉴权）----------
 # api_keys 为空字符串时控制面启动后拒绝所有受保护请求（安全失败）
+# 格式: 逗号分隔的 "<key>:<tenant_id>" 条目；裸 "<key>" 等价于 "<key>:default"(admin)。
+#   - 客户端只发冒号前的 key: "Authorization: Bearer <key>"，绝不发 ":<tenant_id>" 后缀。
+#   - tenant_id=default 的 key 为 admin(可跨租户 + /admin/*)，只发给运维/Portal。
+#   - 租户 key 只能看/操作自己租户的沙盒，create 时 tenant_id 被强制为 key 绑定的租户。
+#   - 空 key / 空 tenant / 同一 key 绑定多个 tenant 的条目会被忽略(fail closed)。
 # 生产必须传入真实的随机密钥，例如:
-#   -var='api_keys=sk-abc123,sk-def456'
+#   -var='api_keys=<admin-key>,<key-a>:tenant-a,<key-b>:tenant-b'
 variable "api_keys" {
   type        = string
   default     = ""
   sensitive   = true
-  description = "逗号分隔的 Bearer token 列表，注入控制面 API_KEYS env（生产必填）"
+  description = "逗号分隔的 <key>:<tenant_id> 列表(裸 <key> = default/admin)，注入控制面 API_KEYS env（生产必填）。客户端只发 key: Authorization: Bearer <key>"
 }
 
 variable "node_agent_enable_test_hooks" {
