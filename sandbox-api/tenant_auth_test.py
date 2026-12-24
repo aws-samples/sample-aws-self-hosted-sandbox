@@ -38,7 +38,6 @@ _TEST_ENV = {
     "DYNAMODB_LOCKS_TABLE":  "sandbox_locks",
     "SANDBOX_DRIVER":        "firecracker",
     "FC_NODES":              "127.0.0.1:1",
-    "WARM_POOL_SIZE":        "0",
     "WARM_POOL_REFILL_S":    "9999",
     "RECONCILE_EVERY_S":     "9999",
     "AUTO_SLEEP_ENABLED":    "0",
@@ -132,6 +131,7 @@ def setUpModule() -> None:
     try:
         os.environ.update(_TEST_ENV)
         os.environ.pop("ALLOW_UNAUTHENTICATED", None)
+        os.environ.pop("NODE_AGENT_AUTH_KEY_FILE", None)  # 只用上面的内联 key
 
         global _MOCK, app, db, Capabilities
         _MOCK = mock_aws()
@@ -142,7 +142,11 @@ def setUpModule() -> None:
         from kubernetes import config as k8s_config
         from sandbox_api.reconcile import Reconciler
         from sandbox_api.warm_pool import WarmPool
+        from sandbox_api import node_agent_auth
+        # 签名密钥缓存是独立模块级状态:本 fixture 期间用自己的 key(None → 重新从 env 加载),
+        # 结束后 mock 自动还原原值,不污染后续套件。
         patches = [
+            mock.patch.object(node_agent_auth, "_KEY_CACHE", None),
             mock.patch.object(k8s_config, "load_incluster_config", _forbid_k8s),
             mock.patch.object(k8s_config, "load_kube_config", _forbid_k8s),
             mock.patch.object(Reconciler, "start_loop", lambda self: None),
@@ -673,7 +677,12 @@ class TenantAuthTest(unittest.TestCase):
 
     def test_proxy_strips_preview_credentials(self):
         up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CaptureUpstream)
-        threading.Thread(target=up.serve_forever, daemon=True).start()
+        up_thread = threading.Thread(target=up.serve_forever, daemon=True)
+        up_thread.start()
+        # 先注册清理(LIFO:shutdown → join → 关闭监听 socket),保证 seed 失败时也不泄漏
+        self.addCleanup(up.server_close)
+        self.addCleanup(up_thread.join, 5)
+        self.addCleanup(up.shutdown)
         _CaptureUpstream.seen.clear()
         _seed("sbx-bob-px", "bob", node=f"127.0.0.1:{up.server_address[1]}",
               services=[{"port": 80}])
@@ -714,7 +723,6 @@ class TenantAuthTest(unittest.TestCase):
             self.assertEqual(hdrs.get("cookie"), "sbx_token=app-own")
         finally:
             app.EXPOSE_TOKEN = orig
-            up.shutdown()
 
 
 if __name__ == "__main__":
