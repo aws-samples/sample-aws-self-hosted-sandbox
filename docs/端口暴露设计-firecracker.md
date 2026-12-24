@@ -188,7 +188,9 @@ tap 网段），再由它转进 guest。
   `?token=` > Cookie `sbx_token` > Header `X-Sbx-Token`。首次用 `?token=` 通过会种 Cookie,
   之后浏览器内子请求(JS/CSS/XHR)自动带,免重复。
 - 启用 `EXPOSE_TOKEN` 时,网关校验后会从转发请求中剥离 `?token=`、Cookie `sbx_token`、Header `X-Sbx-Token`
-  以及 Referer 里的 `token` 参数,guest 看不到访问凭证;未启用时这些字段原样透传给应用。
+  以及 Referer 里的 `token` 参数。保证的范围仅是**网关→guest 的上游请求过滤**:转发给 guest 的请求里不再带这些
+  网关凭证;未启用时这些字段原样透传给应用。它**不**保证浏览器侧保密 —— 用户用带 `?token=` 的链接打开页面时,
+  地址栏里仍有该 token,页面内脚本也能读到。
 - `/s/` 不按租户隔离:`EXPOSE_TOKEN` 是所有租户共享的凭证,多租户部署必须开启。
 - `/admin/cluster` 返回 `expose_token` 供 Portal 拼可点击链接。
 

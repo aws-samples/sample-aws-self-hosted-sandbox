@@ -26,6 +26,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import socket
 import time
 import uuid
@@ -1166,14 +1167,14 @@ WAIT_MAX_TIMEOUT_S = 600
 
 
 def _parse_wait_timeout(raw) -> int | None:
-    """wait 的 timeout:整数秒,0..WAIT_MAX_TIMEOUT_S。非法返回 None。"""
-    try:
-        val = int(str(raw).strip())
-    except (TypeError, ValueError):
+    """wait 的 timeout:仅接受 ASCII 十进制数字(无符号/空白/下划线/空串),
+    取值 0..WAIT_MAX_TIMEOUT_S。非法返回 None。"""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raw = str(raw)
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]{1,6}", raw):
         return None
-    if val < 0 or val > WAIT_MAX_TIMEOUT_S:
-        return None
-    return val
+    val = int(raw)
+    return val if val <= WAIT_MAX_TIMEOUT_S else None
 
 
 def wait_sandbox(sid: str, target_state: str, timeout: int = 30,
@@ -1600,9 +1601,10 @@ class Handler(BaseHTTPRequestHandler):
 
             # GET /sandboxes/{id}/wait?state=running&timeout=30
             if len(p) == 3 and p[2] == "wait":
-                qs      = self._qs()
-                target  = (qs.get("state") or ["running"])[0]
-                timeout = _parse_wait_timeout((qs.get("timeout") or ["30"])[0])
+                qs      = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                target  = (qs.get("state") or ["running"])[0] or "running"
+                # 缺省 → 30;显式给出(含空值)则必须是合法数字,否则 400
+                timeout = _parse_wait_timeout(qs["timeout"][0] if "timeout" in qs else "30")
                 if timeout is None:
                     return self._send(400, {
                         "error": f"timeout must be an integer in [0, {WAIT_MAX_TIMEOUT_S}]"})

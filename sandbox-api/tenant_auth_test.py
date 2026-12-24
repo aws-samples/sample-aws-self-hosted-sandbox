@@ -26,7 +26,7 @@ ALICE_KEY = "k1-alice-secret"
 BOB_KEY = "k2-bob-secret"
 ADMIN_KEY = "adm-secret"
 
-os.environ.update({
+_TEST_ENV = {
     "AWS_DEFAULT_REGION":    "us-east-1",
     "AWS_REGION":            "us-east-1",
     "AWS_ACCESS_KEY_ID":     "test",
@@ -50,14 +50,21 @@ os.environ.update({
         f" {ALICE_KEY}:alice , {BOB_KEY} : bob ,, {ADMIN_KEY} ,"
         " :orphan-tenant , dangling-key: "
     ),
-})
-os.environ.pop("ALLOW_UNAUTHENTICATED", None)
+    # 本 fixture 只用假 driver + Moto:显式关闭 CRD 控制,绝不走真实 CRD store / kubeconfig。
+    "CRD_CONTROL_ENABLED":   "0",
+}
 
 import boto3  # noqa: E402
 from moto import mock_aws  # noqa: E402
+from unittest import mock  # noqa: E402
 
-_MOCK = mock_aws()
-_MOCK.start()
+# 以下全局在 setUpModule 中赋值、tearDownModule 中清理;导入本模块不产生任何副作用
+# (不改环境变量、不启动 Moto、不导入/替换 app、不启动后台线程或 server)。
+app = None
+db = None
+Capabilities = None
+_MOCK = None
+_STATE: dict = {}
 
 
 def _create_tables() -> None:
@@ -105,21 +112,90 @@ def _create_tables() -> None:
         )
 
 
-_create_tables()
 
-# 必须在 env 设置之后才 import app;若同进程已被其他测试 import 过(env 不同),
-# 丢弃缓存模块**以及**包上缓存的 app 属性(否则 `from sandbox_api import app`
-# 会直接拿到旧模块),以重新执行启动解析。
-import importlib  # noqa: E402
-import sandbox_api  # noqa: E402
-sys.modules.pop("sandbox_api.app", None)
-if hasattr(sandbox_api, "app"):
-    delattr(sandbox_api, "app")
-app = importlib.import_module("sandbox_api.app")
-from sandbox_api import db  # noqa: E402
-from sandbox_api.driver import Capabilities  # noqa: E402
+class _CRDGuardError(AssertionError):
+    pass
 
-assert db.REGION == "us-east-1", f"db region {db.REGION!r} does not match the mock tables"
+
+def _forbid_k8s(*_a, **_kw):
+    raise _CRDGuardError("tenant_auth_test must never load Kubernetes configuration")
+
+
+def setUpModule() -> None:
+    import importlib
+
+    import sandbox_api
+
+    _STATE["env"] = dict(os.environ)
+    _STATE["app_mod"] = sys.modules.get("sandbox_api.app")
+    _STATE["app_attr"] = sandbox_api.__dict__.get("app")
+    try:
+        os.environ.update(_TEST_ENV)
+        os.environ.pop("ALLOW_UNAUTHENTICATED", None)
+
+        global _MOCK, app, db, Capabilities
+        _MOCK = mock_aws()
+        _MOCK.start()
+        _create_tables()
+
+        # 任何 Kubernetes 配置加载都视为测试缺陷;后台循环(reconcile / warm pool)不启动。
+        from kubernetes import config as k8s_config
+        from sandbox_api.reconcile import Reconciler
+        from sandbox_api.warm_pool import WarmPool
+        patches = [
+            mock.patch.object(k8s_config, "load_incluster_config", _forbid_k8s),
+            mock.patch.object(k8s_config, "load_kube_config", _forbid_k8s),
+            mock.patch.object(Reconciler, "start_loop", lambda self: None),
+            mock.patch.object(WarmPool, "start_replenish_loop", lambda self, *a, **k: None),
+        ]
+        for p in patches:
+            p.start()
+        _STATE["patches"] = patches
+
+        # 丢弃缓存模块**以及**包上缓存的 app 属性,以便在上面的 env 下重新执行启动解析。
+        sys.modules.pop("sandbox_api.app", None)
+        if "app" in sandbox_api.__dict__:
+            delattr(sandbox_api, "app")
+        app = importlib.import_module("sandbox_api.app")
+        from sandbox_api import db as _db
+        from sandbox_api.driver import Capabilities as _Caps
+        db, Capabilities = _db, _Caps
+
+        assert db.REGION == "us-east-1", f"db region {db.REGION!r} does not match the mock tables"
+        _assert_crd_off()
+    except BaseException:
+        tearDownModule()
+        raise
+
+
+def _assert_crd_off() -> None:
+    assert app._CRD_CONTROL_ENABLED is False, "CRD control must be off in this fixture"
+    assert app._crd_store is None, "fixture must not have a real CRD store"
+
+
+def tearDownModule() -> None:
+    import sandbox_api
+
+    for p in reversed(_STATE.pop("patches", [])):
+        p.stop()
+    global _MOCK, app, db, Capabilities
+    if _MOCK is not None:
+        _MOCK.stop()
+        _MOCK = None
+    sys.modules.pop("sandbox_api.app", None)
+    if "app" in sandbox_api.__dict__:
+        delattr(sandbox_api, "app")
+    if _STATE.get("app_mod") is not None:
+        sys.modules["sandbox_api.app"] = _STATE["app_mod"]
+    if _STATE.get("app_attr") is not None:
+        sandbox_api.app = _STATE["app_attr"]
+    if "env" in _STATE:
+        os.environ.clear()
+        os.environ.update(_STATE.pop("env"))
+    _STATE.pop("app_mod", None)
+    _STATE.pop("app_attr", None)
+    app = db = Capabilities = None
+
 
 
 class _FakeDriver:
@@ -190,18 +266,30 @@ class _CaptureUpstream(http.server.BaseHTTPRequestHandler):
 class TenantAuthTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        _assert_crd_off()
+        cls._orig_driver = app._driver
+        cls._orig_can_claim = app._warm_pool.__dict__.get("can_claim")
         cls.driver = _FakeDriver()
         app._driver = cls.driver
         app._warm_pool.can_claim = lambda *a, **kw: False
         cls.srv = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
         cls.port = cls.srv.server_address[1]
-        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls._srv_thread = threading.Thread(target=cls.srv.serve_forever, daemon=True)
+        cls._srv_thread.start()
 
     @classmethod
     def tearDownClass(cls) -> None:
         cls.srv.shutdown()
+        cls.srv.server_close()
+        cls._srv_thread.join(timeout=5)
+        app._driver = cls._orig_driver
+        if cls._orig_can_claim is None:
+            app._warm_pool.__dict__.pop("can_claim", None)
+        else:
+            app._warm_pool.can_claim = cls._orig_can_claim
 
     def setUp(self) -> None:
+        _assert_crd_off()
         for sid in ("sbx-alice", "sbx-bob", "sbx-bob-slept", "sbx-bob-px"):
             db.delete(sid)
         _seed("sbx-alice", "alice")
@@ -424,7 +512,8 @@ class TenantAuthTest(unittest.TestCase):
         self.assertEqual(resp["current_state"], "running")
 
     def test_wait_invalid_timeout_rejected(self):
-        for t in ("abc", "1.5", "%20", "-5", "1e3", str(app.WAIT_MAX_TIMEOUT_S + 1)):
+        for t in ("abc", "1.5", "%20", "-5", "1e3", "", "1_0", "+5", "%D9%A1", "0x10",
+                  str(app.WAIT_MAX_TIMEOUT_S + 1)):
             for sid in ("sbx-alice", "sbx-bob"):
                 with self.subTest(timeout=t, sid=sid):
                     code, resp = self.call(
