@@ -20,3 +20,29 @@ export function previewBase(base: string, extraPortalHosts?: string): string {
   if (!portalHosts.has(u.hostname.toLowerCase())) return base;
   return `${u.protocol}//localhost${u.port ? ":" + u.port : ""}${u.pathname.replace(/\/+$/, "")}`;
 }
+
+export interface PreviewResult {
+  url: string;
+  isolated: boolean;
+}
+
+/**
+ * 控制面签名端点(GET /sandboxes/{id}/preview)返回的 {url, isolated} 是唯一权威的预览结果。
+ * BFF 只做一件事:按 previewBase 的"预览主机须与 Portal cookie 主机不同"规则规范化主机名;
+ * 控制面未配置对外前缀时返回的相对路径(/s/{id}/{port}/...)补上 SANDBOX_API_URL。
+ * 浏览器侧不再用单独获取的 /api/cluster 状态重建 URL。
+ */
+export function canonicalPreview(
+  body: { url?: unknown; isolated?: unknown },
+  apiUrl: string,
+  extraPortalHosts?: string,
+): PreviewResult {
+  const raw = typeof body.url === "string" ? body.url : "";
+  if (!raw) throw new Error("preview response has no url");
+  const isolated = body.isolated === true;
+  if (raw.startsWith("/")) {
+    return { url: previewBase(apiUrl, extraPortalHosts) + raw, isolated };
+  }
+  const u = new URL(raw);
+  return { url: previewBase(u.origin, extraPortalHosts) + u.pathname + u.search + u.hash, isolated };
+}

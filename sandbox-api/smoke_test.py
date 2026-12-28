@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import socket
 import threading
@@ -871,7 +872,8 @@ class TestAdminAggregates(unittest.TestCase):
                 self.assertEqual(body["proxy_base"], "http://test-nlb.elb.amazonaws.com")
                 # 新增字段:任意端口模式 + 端口暴露 token
                 self.assertIn("allow_all_ports", body)
-                self.assertEqual(body["expose_token"], "sekret")
+                self.assertTrue(body["expose_auth"])
+                self.assertNotIn("sekret", json.dumps(body))   # 集群 token 不再下发(Continuum #7)
             finally:
                 srv.shutdown()
         finally:
@@ -880,7 +882,7 @@ class TestAdminAggregates(unittest.TestCase):
 
     @mock_aws
     def test_proxy_requires_token_when_set(self):
-        """EXPOSE_TOKEN 非空 → 无 token 访问 /s/ 返回 401;带正确 token 放行(到 resolve 阶段)。"""
+        """EXPOSE_TOKEN 非空且预览未完全隔离 → /s/ 一律 403(隔离 origin 下的 401/放行见 TestPreviewIsolation)。"""
         _create_tables()
         import sandbox_api.app as app_module
         from sandbox_api import db
@@ -891,15 +893,13 @@ class TestAdminAggregates(unittest.TestCase):
         try:
             srv, port = self._start_api()
             try:
-                # 无 token → 401
-                code, _ = self._call(port, "GET", "/s/tk1/9/")
-                self.assertEqual(code, 401)
-                # 错 token → 401
+                # 共享 origin 上不支持预览鉴权:明确拒绝并指向隔离部署(Continuum #7)
+                code, body = self._call(port, "GET", "/s/tk1/9/")
+                self.assertEqual(code, 403)
+                self.assertEqual(body["error"], "preview_auth_requires_isolated_origin")
+                self.assertIn("PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX", body["hint"])
                 code, _ = self._call(port, "GET", "/s/tk1/9/?token=wrong")
-                self.assertEqual(code, 401)
-                # 对 token → 通过鉴权(上游 discard:9 连不上,得到 502,但已过鉴权关)
-                code, _ = self._call(port, "GET", "/s/tk1/9/?token=sekret")
-                self.assertNotEqual(code, 401)
+                self.assertEqual(code, 403)
             finally:
                 srv.shutdown()
         finally:
@@ -950,6 +950,474 @@ class TestAdminAggregates(unittest.TestCase):
             app_module._API_KEYS = set()
             app_module._KEY_TENANT = {}
             app_module._ALLOW_UNAUTH = True
+
+
+class _HostileGuest(BaseHTTPRequestHandler):
+    """模拟恶意 guest 服务:回一堆想跨沙盒生效的响应头;记录收到的 (path, Cookie, Authorization)。"""
+    seen: list[tuple[str, str | None]] = []
+    auth_seen: list[str | None] = []
+
+    def log_message(self, *_): pass
+
+    def do_GET(self):
+        _HostileGuest.seen.append((self.path, self.headers.get("Cookie")))
+        _HostileGuest.auth_seen.append(self.headers.get("Authorization"))
+        body = b"<h1>guest</h1>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Set-Cookie", "sess=1; Path=/; Domain=evil.example; HttpOnly")
+        self.send_header("Set-Cookie", "deep=2; Path=/s/hx1/80/app")
+        self.send_header("Set-Cookie", "rel=3; Path=/app")
+        self.send_header("Set-Cookie", "__Host-h=4; Path=/; Secure")
+        self.send_header("Set-Cookie", "sbx_token=forged; Path=/")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Service-Worker-Allowed", "/")
+        self.send_header("X-Evil", "1")
+        self.send_header("Content-Security-Policy", "img-src 'self'")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+_WS_SEEN: list[bytes] = []   # WS guest 收到的握手请求头
+
+
+def _start_hostile_ws_guest() -> tuple[socket.socket, int]:
+    """原始 socket:对任何请求回带恶意头的 101,随后发几个字节模拟 WebSocket 帧。"""
+    ls = socket.socket()
+    ls.bind(("127.0.0.1", 0))
+    ls.listen(8)
+
+    def serve():
+        while True:
+            try:
+                c, _ = ls.accept()
+            except OSError:
+                return
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                d = c.recv(4096)
+                if not d:
+                    break
+                buf += d
+            _WS_SEEN.append(buf)
+            import base64 as _b64m, hashlib as _hl
+            key = ""
+            for ln in buf.decode("latin-1").split("\r\n")[1:]:
+                k, _, v = ln.partition(":")
+                if k.strip().lower() == "sec-websocket-key":
+                    key = v.strip()
+            accept = _b64m.b64encode(_hl.sha1(
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+            if b"/deny" in buf.split(b"\r\n", 1)[0]:
+                c.sendall(b"HTTP/1.1 403 Forbidden\r\nSet-Cookie: x=1; Path=/\r\n"
+                          b"Content-Length: 4\r\n\r\nguest")
+                c.close()
+                continue
+            if b"/cont" in buf.split(b"\r\n", 1)[0]:
+                # 先回 1xx 临时响应,企图把未过滤的头块藏在后面
+                c.sendall(b"HTTP/1.1 100 Continue\r\nX-A: 1\r\n\r\n")
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                      b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n"
+                      b"Set-Cookie: ws=1; Path=/; Domain=evil.example\r\n"
+                      b"X-Evil: 1\nSet-Cookie: smuggled=1\r\n\r\nFRAME")
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return ls, ls.getsockname()[1]
+
+
+def _status(raw: bytes) -> int:
+    return int(raw.split(b" ", 2)[1]) if raw.startswith(b"HTTP/") else 0
+
+
+class TestPreviewIsolation(unittest.TestCase):
+    """Continuum #7:预览反代不原样转发 guest 响应头,Set-Cookie 收窄+命名空间,附隔离头,
+    预览凭证只用绑定 (sid, port) 的短期能力,可选每沙盒 origin。
+
+    这里是 HTTP 层(手写 Cookie / 握手头)的覆盖;浏览器侧行为(opaque origin 下 Lax Cookie
+    是否随子资源/WS 发出、Clear-Site-Data 与 service worker 注销、PSL 下父域 Cookie 被拒)
+    需要真实浏览器验证,见 docs/deploy.md。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.guest = HTTPServer(("127.0.0.1", 0), _HostileGuest)
+        threading.Thread(target=cls.guest.serve_forever, daemon=True).start()
+        cls.ws_sock, cls.ws_port = _start_hostile_ws_guest()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.guest.shutdown()
+        cls.ws_sock.close()
+
+    def setUp(self):
+        import sandbox_api.app as app_module
+        from http.server import ThreadingHTTPServer
+        self.app = app_module
+        self._saved = (app_module.PREVIEW_DOMAIN, app_module.PREVIEW_SCHEME,
+                       app_module.PREVIEW_CSP, app_module.EXPOSE_TOKEN,
+                       app_module.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX)
+        self.upstream = f"127.0.0.1:{self.guest.server_address[1]}"
+        self.resolved: list[tuple[str, int]] = []
+
+        def resolve(sid, port):
+            self.resolved.append((sid, port))
+            return 200, self.upstream, f"/proxy/{sid}/{port}"
+        p = patch.object(app_module, "resolve_proxy_target", resolve)
+        p.start()
+        self.addCleanup(p.stop)
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), app_module.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        (self.app.PREVIEW_DOMAIN, self.app.PREVIEW_SCHEME, self.app.PREVIEW_CSP,
+         self.app.EXPOSE_TOKEN, self.app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX) = self._saved
+
+    def _isolated(self):
+        self.app.PREVIEW_DOMAIN = "preview.test"
+        self.app.PREVIEW_SCHEME = "https"
+        self.app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = True
+
+    def _cap(self, sid="hx1", port=80):
+        return self.app.issue_preview_cap(sid, port)[0]
+
+    def _get(self, path, host=None, headers=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        h = dict(headers or {})
+        if host:
+            h["Host"] = host
+        conn.request("GET", path, headers=h)
+        r = conn.getresponse()
+        r.body = r.read()
+        conn.close()
+        return r
+
+    def _ws(self, path: str, host: str = "x", extra: str = "") -> bytes:
+        self.upstream = f"127.0.0.1:{self.ws_port}"
+        c = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        c.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
+                  f"Upgrade: websocket\r\nSec-WebSocket-Key: k\r\n{extra}\r\n".encode())
+        data = b""
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            data += d
+        c.close()
+        return data
+
+    # ---------- 响应头 / Cookie ----------
+
+    def test_shared_origin_filters_guest_headers(self):
+        r = self._get("/s/hx1/80/")
+        self.assertEqual(r.status, 200)
+        for h in ("X-Evil", "Access-Control-Allow-Origin", "Service-Worker-Allowed"):
+            self.assertIsNone(r.getheader(h), h)
+        cookies = r.msg.get_all("Set-Cookie")
+        # 名字加本沙盒命名空间,Path 收窄/映射到本沙盒前缀
+        self.assertIn("sbx.hx1.80.sess=1; HttpOnly; Path=/s/hx1/80/", cookies)
+        self.assertIn("sbx.hx1.80.deep=2; Path=/s/hx1/80/app", cookies)
+        self.assertIn("sbx.hx1.80.rel=3; Path=/s/hx1/80/app", cookies)   # guest 相对根的路径
+        self.assertFalse(any("__Host-" in c for c in cookies))              # 共享 origin 下不可用 → 丢弃
+        self.assertFalse(any("Domain" in c or "forged" in c for c in cookies))
+        csp = r.msg.get_all("Content-Security-Policy")
+        self.assertIn(self.app._PREVIEW_CSP_SHARED_ORIGIN, csp)
+        self.assertNotIn("allow-same-origin", self.app._PREVIEW_CSP_SHARED_ORIGIN)
+        self.assertIn("img-src 'self'", csp)   # guest CSP 只会更严,允许保留
+        self.assertEqual(r.getheader("Cross-Origin-Opener-Policy"), "same-origin")
+        self.assertEqual(r.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+
+    def test_csp_invariant_per_mode(self):
+        cases = [("", False, "shared"), ("preview.test", False, "shared"),   # 未断言 PSL → fail closed
+                 ("preview.test", True, "isolated")]
+        for domain, psl, want in cases:
+            self.app.PREVIEW_DOMAIN, self.app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = domain, psl
+            invariant = (self.app._PREVIEW_CSP_PER_SANDBOX_ORIGIN if want == "isolated"
+                         else self.app._PREVIEW_CSP_SHARED_ORIGIN)
+            get = (lambda: self._get("/x", host="hx1-80.preview.test")) if domain else \
+                  (lambda: self._get("/s/hx1/80/"))
+            self.app.PREVIEW_CSP = ""
+            r = get()
+            self.assertEqual(r.msg.get_all("Content-Security-Policy"), ["img-src 'self'", invariant])
+            # CORS 只在完全隔离时放行
+            self.assertEqual(r.getheader("Access-Control-Allow-Origin"),
+                             "*" if want == "isolated" else None)
+            self.app.PREVIEW_CSP = "default-src *"   # 试图放宽:只能追加,不变量仍在
+            r = get()
+            self.assertEqual(r.msg.get_all("Content-Security-Policy"),
+                             ["img-src 'self'", invariant, "default-src *"])
+
+    def test_two_previews_cookie_isolation_shared_origin(self):
+        jar = ("sbx.aaa.80.sess=A; sbx.bbb.80.sess=B; sbx.aaa.800.sess=C; legacy=1; "
+               "api_session=x; sbx_token=whatever; __Host-sbx.aaa.80.h=H")
+        _HostileGuest.seen.clear()
+        for sid in ("aaa", "bbb"):
+            r = self._get(f"/s/{sid}/80/", headers={"Cookie": jar})
+            self.assertEqual(r.status, 200)
+            # 回给浏览器的 Cookie 只落在本沙盒的命名空间和路径下
+            for c in r.msg.get_all("Set-Cookie"):
+                self.assertTrue(c.startswith(f"sbx.{sid}.80."), c)
+                self.assertIn(f"Path=/s/{sid}/80/", c)
+        self.assertEqual(_HostileGuest.seen, [
+            ("/proxy/aaa/80/", "sess=A; __Host-h=H"),   # 旧的根路径 Cookie / API Cookie / token 不转发
+            ("/proxy/bbb/80/", "sess=B"),
+        ])
+
+    def test_preview_domain_without_psl_still_namespaces_cookies(self):
+        self.app.PREVIEW_DOMAIN = "preview.test"          # 未断言 PSL → fail closed
+        _HostileGuest.seen.clear()
+        r = self._get("/", host="aaa-80.preview.test",
+                      headers={"Cookie": "parent_app=x; sbx.aaa.80.sess=A; sbx.bbb.80.sess=B"})
+        self.assertEqual(_HostileGuest.seen, [("/proxy/aaa/80/", "sess=A")])
+        self.assertIn("sbx.aaa.80.sess=1; HttpOnly; Path=/", r.msg.get_all("Set-Cookie"))
+
+    def test_preview_domain_forwards_own_cookies_only(self):
+        self._isolated()
+        self.app.EXPOSE_TOKEN = "sekret"
+        cap = self._cap("aaa", 80)
+        _HostileGuest.seen.clear()
+        r = self._get("/", host="aaa-80.preview.test",
+                      headers={"Cookie": f"sess=A; sbx_token={cap}"})
+        self.assertEqual(r.status, 200)
+        self.assertEqual(_HostileGuest.seen, [("/proxy/aaa/80/", "sess=A")])
+        r2 = self._get(f"/?token={cap}", host="aaa-80.preview.test")
+        gw = [c for c in r2.msg.get_all("Set-Cookie") if c.startswith("sbx_token=")]
+        self.assertTrue(gw[0].endswith("; HttpOnly; Secure"), gw)
+        # 独立 origin:host-only,不加命名空间;__Host- 可用
+        cookies = r.msg.get_all("Set-Cookie")
+        self.assertIn("sess=1; HttpOnly; Path=/", cookies)
+        self.assertIn("__Host-h=4; Secure; Path=/", cookies)
+
+    # ---------- 预览能力(capability) ----------
+
+    def test_capability_bound_to_sandbox_port(self):
+        self._isolated()
+        self.app.EXPOSE_TOKEN = "sekret"
+        host = "hx1-80.preview.test"
+        ok = self._cap("hx1", 80)
+        r = self._get(f"/?token={ok}", host=host)
+        self.assertEqual(r.status, 200)
+        # 网关自己的 Cookie 里是绑定本沙盒端口的能力,不是集群 EXPOSE_TOKEN
+        gw = [c for c in r.msg.get_all("Set-Cookie") if c.startswith("sbx_token=")]
+        self.assertEqual(len(gw), 1)
+        self.assertTrue(gw[0].startswith(f"sbx_token={ok}; Path=/; Max-Age="), gw)
+        self.assertNotIn("sekret", " ".join(r.msg.get_all("Set-Cookie")))
+        for bad in ("sekret",                                    # 集群 token 不能放在 URL 里
+                    self._cap("hx2", 80), self._cap("hx1", 81),  # 其他沙盒 / 其他端口的能力
+                    ok[:-1] + ("0" if ok[-1] != "0" else "1"),   # 篡改
+                    "v1.9999999999.%C3%A9",                       # 非 ASCII mac 不能让校验抛异常
+                    self.app.issue_preview_cap("hx1", 80, now=time.time() - 10 ** 6)[0]):  # 过期
+            self.assertEqual(self._get(f"/?token={bad}", host=host).status, 401, bad)
+            self.assertEqual(self._get("/", host=host, headers={"Cookie": f"sbx_token={bad}"}).status,
+                             401, bad)
+        # 子资源只靠 Cookie 里的能力(隔离 origin 下浏览器会带 Cookie)
+        self.assertEqual(self._get("/app.js", host=host, headers={"Cookie": f"sbx_token={ok}"}).status, 200)
+        # 非浏览器客户端可在头里带集群 token
+        self.assertEqual(self._get("/", host=host, headers={"X-Sbx-Token": "sekret"}).status, 200)
+
+    def test_authenticated_preview_rejected_when_not_isolated(self):
+        """EXPOSE_TOKEN + 共享 origin / 未断言 PSL 的独立域名 → 明确 403,不再半可用地返回 HTML 后让子资源 401。"""
+        self.app.EXPOSE_TOKEN = "sekret"
+        cap = self._cap()
+        for domain in ("", "preview.test"):
+            self.app.PREVIEW_DOMAIN = domain
+            get = (lambda **kw: self._get("/x", host="hx1-80.preview.test", **kw)) if domain else \
+                  (lambda **kw: self._get(f"/s/hx1/80/?token={cap}", **kw))
+            for kw in ({}, {"headers": {"X-Sbx-Token": "sekret"}},
+                       {"headers": {"Cookie": f"sbx_token={cap}"}}):
+                r = get(**kw)
+                self.assertEqual(r.status, 403, (domain, kw))
+                body = json.loads(r.body)
+                self.assertEqual(body["error"], "preview_auth_requires_isolated_origin")
+                self.assertIn("PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1", body["hint"])
+            self.assertEqual(self.resolved, [])   # 不触达/唤醒 guest
+            # 旧的共享 origin /s/ 路径(HTTP 与 WS)在配置了 PREVIEW_DOMAIN 时也先 403,不先 308
+            for hdrs in ({}, {"X-Sbx-Token": "sekret"}):
+                r = self._get(f"/s/hx1/80/?token={cap}", headers=hdrs)
+                self.assertEqual(r.status, 403, (domain, hdrs))
+                self.assertIsNone(r.getheader("Location"))
+            r = self._ws("/s/hx1/80/ws", extra="Origin: null\r\n")
+            self.assertEqual(_status(r), 403)
+            self.assertEqual(self.resolved, [])
+            # 浏览器 WebSocket 同样拒绝
+            r = self._ws("/ws" if domain else "/s/hx1/80/ws",
+                         host="hx1-80.preview.test" if domain else "x",
+                         extra="Origin: null\r\n")
+            self.assertEqual(_status(r), 403)
+        # 未启用鉴权的公开预览在 CSP sandbox 下继续可用
+        self.app.EXPOSE_TOKEN = ""
+        self.app.PREVIEW_DOMAIN = ""
+        self.upstream = f"127.0.0.1:{self.guest.server_address[1]}"   # _ws 把上游切到了 WS guest
+        self.assertEqual(self._get("/s/hx1/80/").status, 200)
+
+    @mock_aws
+    def test_preview_url_endpoint_issues_scoped_capability(self):
+        _create_tables()
+        from sandbox_api import db as _db
+        _db.put({"id": "pv1", "tenant_id": "t1", "state": "running", "driver": "firecracker",
+                 "updated_at": _db._utcnow()})
+        self.app.EXPOSE_TOKEN = "sekret"
+        # 共享 origin + 鉴权:不签发,返回 409 与配置提示
+        code, body = self.app.preview_url("pv1", "8080", "t1")
+        self.assertEqual(code, 409)
+        self.assertEqual(body["error"], "preview_auth_requires_isolated_origin")
+        self.assertIn("PREVIEW_DOMAIN", body["hint"])
+        self.app.PREVIEW_DOMAIN = "preview.test"        # 未断言 PSL 同样拒绝
+        self.assertEqual(self.app.preview_url("pv1", "8080", "t1")[0], 409)
+        self._isolated()
+        code, body = self.app.preview_url("pv1", "8080", "t1")
+        self.assertEqual(code, 200)
+        self.assertTrue(body["isolated"])
+        self.assertIsNotNone(self.app.verify_preview_cap(body["token"], "pv1", 8080))
+        self.assertIsNone(self.app.verify_preview_cap(body["token"], "pv1", 80))
+        self.assertEqual(body["url"], f"https://pv1-8080.preview.test/?token={body['token']}")
+        self.assertNotIn("sekret", json.dumps(body))
+        self.assertEqual(self.app.preview_url("pv1", "8080", "t2")[0], 404 if
+                         self.app._check_tenant_access({"tenant_id": "t1"}, "t2")[0] == 404 else 403)
+        self.assertEqual(self.app.preview_url("pv1", "0", "t1")[0], 400)
+        self.assertEqual(self.app.preview_url("pv1", "x", "t1")[0], 400)
+        # 公开预览(无 EXPOSE_TOKEN):共享 origin 返回 /s/ 路径,isolated=false,无 token
+        self.app.EXPOSE_TOKEN = ""
+        self.app.PREVIEW_DOMAIN = ""
+        code, body = self.app.preview_url("pv1", "8080", "t1")
+        self.assertEqual((code, body["isolated"], body["token"]), (200, False, ""))
+        self.assertTrue(body["url"].endswith("/s/pv1/8080/"))
+
+    def test_admin_cluster_fields(self):
+        self.app.EXPOSE_TOKEN = "sekret"
+        self._isolated()
+        _, body = self.app.admin_cluster()
+        self.assertEqual(body["preview_url_template"], "https://{sid}-{port}.preview.test/")
+        self.assertTrue(body["preview_isolated"])
+        self.assertTrue(body["expose_auth"])
+        self.assertNotIn("sekret", json.dumps(body))   # 集群 token 不再下发
+        self.app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = False
+        self.assertFalse(self.app.admin_cluster()[1]["preview_isolated"])
+        self.app.PREVIEW_DOMAIN = ""
+        self.assertEqual(self.app.admin_cluster()[1]["preview_url_template"], "")
+
+    # ---------- 独立 origin 路由 ----------
+
+    def test_per_sandbox_origin_routing(self):
+        self._isolated()
+        r = self._get("/s/hx1/80/a/b?token=t&q=1")
+        self.assertEqual(r.status, 308)
+        self.assertEqual(r.getheader("Location"), "https://hx1-80.preview.test/a/b?token=t&q=1")
+        self.assertIn('"storage"', r.getheader("Clear-Site-Data"))   # 迁移:清旧 origin 状态
+        self.assertNotIn('"cookies"', r.getheader("Clear-Site-Data"))  # 不误伤同可注册域的 Cookie
+        # 非法 sid 不能被拼进 Location(开放重定向)
+        self.assertEqual(self._get("/s/evil.com%23/80/").status, 404)
+        self.assertEqual(self._get("/hello", host="hx1-80.preview.test:443").status, 200)
+        # 预览域名上绝不服务控制面 API
+        self.assertEqual(self._get("/admin/cluster", host="preview.test").status, 404)
+        self.assertEqual(self._get("/admin/cluster", host="bad.preview.test").status, 404)
+        self.assertEqual(self._get("/sandboxes", host="x.y-80.preview.test").status, 404)
+        self.assertEqual(self.app._preview_host_target("hx1-80.preview.test.:8443"), ("hx1", 80))
+        self.assertEqual(self._get("/admin/cluster", host="preview.test.:8443").status, 404)
+
+    def test_valid_preview_hosts_never_serve_api(self):
+        self._isolated()
+        _HostileGuest.seen.clear()
+        for host in ("aaa-80.preview.test", "bbb-8080.preview.test"):
+            for path in ("/admin/cluster", "/sandboxes", "/livez", "/metrics"):
+                r = self._get(path, host=host, headers={"Authorization": "Bearer x"})
+                self.assertEqual(r.body, b"<h1>guest</h1>", (host, path))   # 只走反代
+        self.assertEqual(len(_HostileGuest.seen), 8)
+
+    def test_service_worker_scripts_refused_unless_isolated(self):
+        r = self._get("/s/hx1/80/sw.js", headers={"Service-Worker": "script"})
+        self.assertEqual(r.status, 404)
+        self.assertEqual(r.getheader("Clear-Site-Data"), '"storage"')
+        self.assertEqual(self.resolved, [])   # 不触达 guest
+        self._isolated()
+        self.assertEqual(self._get("/sw.js", host="hx1-80.preview.test",
+                                   headers={"Service-Worker": "script"}).status, 200)
+
+    # ---------- WebSocket ----------
+
+    def test_ws_cross_origin_rejected_when_isolated(self):
+        self._isolated()
+        h = "hx1-80.preview.test"
+        for bad in ("https://evil-80.preview.test", "https://hx1-81.preview.test", "http://" + h,
+                    "https://[x", "null", f"https://{h}:8443", f"https://{h}.",
+                    "https://HX1-80.preview.test:abc"):
+            self.resolved.clear()
+            r = self._ws("/ws", host=h, extra=f"Origin: {bad}\r\n")
+            self.assertEqual(_status(r), 403, bad)
+            self.assertEqual(self.resolved, [], bad)   # 被拒的握手不唤醒/不触达 guest
+        self.assertEqual(_status(self._ws("/ws", host=h, extra=f"Origin: https://{h}\r\n")), 101)
+        self.assertEqual(_status(self._ws("/ws", host=f"{h}:443",
+                                          extra=f"Origin: https://{h}:443\r\n")), 101)
+
+    def test_opaque_origin_browser_ws_has_no_ambient_credentials(self):
+        # 公开预览(无 EXPOSE_TOKEN)的 opaque origin:浏览器握手不转发 Cookie / Authorization
+        for domain in ("", "preview.test"):          # 共享 origin,及独立域名但未断言 PSL
+            self.app.PREVIEW_DOMAIN = domain
+            path, host = ("/ws", "hx1-80.preview.test") if domain else ("/s/hx1/80/ws", "x")
+            amb = "Cookie: sbx.hx1.80.sess=A; sess=A\r\nAuthorization: Basic eDp5\r\n"
+            _WS_SEEN.clear()
+            r = self._ws(path, host=host, extra="Origin: null\r\n" + amb)
+            self.assertEqual(_status(r), 101, domain)
+            self.assertNotIn(b"cookie:", _WS_SEEN[-1].lower())
+            self.assertNotIn(b"authorization:", _WS_SEEN[-1].lower())
+        # 非浏览器客户端(无 Origin)只拿到本沙盒命名空间的 Cookie
+        self.app.PREVIEW_DOMAIN = ""
+        _WS_SEEN.clear()
+        r = self._ws("/s/hx1/80/ws", extra="Cookie: sbx.hx1.80.sess=A; other=1\r\n")
+        self.assertEqual(_status(r), 101)
+        self.assertIn(b"Cookie: sess=A\r\n", _WS_SEEN[-1])
+
+    def test_ws_interim_1xx_not_relayed(self):
+        # 1xx 临时响应不是 101:不进隧道、不透传其后的任何 guest 头块(Continuum #9 的握手校验)
+        data = self._ws("/s/hx1/80/cont")
+        self.assertEqual(_status(data), 502)
+        self.assertNotIn(b"evil.example", data)
+        self.assertNotIn(b"X-A", data)
+
+    def test_ws_non_101_not_relayed(self):
+        data = self._ws("/s/hx1/80/deny")
+        self.assertEqual(_status(data), 502)
+        self.assertNotIn(b"x=1", data)
+        body = json.loads(data.partition(b"\r\n\r\n")[2])   # 网关自己的错误体,不是 guest 内容
+        self.assertEqual(body["status"], 403)
+
+    def test_ws_handshake_headers_filtered(self):
+        data = self._ws("/s/hx1/80/ws")
+        head, _, rest = data.partition(b"\r\n\r\n")
+        text = head.decode()
+        self.assertTrue(text.startswith("HTTP/1.1 101"))
+        self.assertIn("Sec-WebSocket-Accept: ", text)
+        self.assertIn("Set-Cookie: sbx.hx1.80.ws=1; Path=/s/hx1/80/", text)
+        self.assertNotIn("evil.example", text)
+        self.assertNotIn("X-Evil", text)
+        # 裸 LF 夹带的"头"随所在的头一起丢弃(值里含换行一律不转发)
+        self.assertNotIn("smuggled", text)
+        self.assertIn("Cross-Origin-Opener-Policy: same-origin", text)
+        self.assertEqual(rest, b"FRAME")
+
+    def test_ws_101_recorded_as_101(self):
+        statuses = []
+        orig = self.app.record_http
+
+        def rec(method, path, status, duration):
+            statuses.append(status)
+            return orig(method, path, status, duration)
+        with patch.object(self.app, "record_http", rec):
+            self._ws("/s/hx1/80/ws")
+            deadline = time.monotonic() + 10
+            while 101 not in statuses and time.monotonic() < deadline:
+                time.sleep(0.05)  # nosemgrep: arbitrary-sleep -- 测试:等 handler 线程收尾记指标
+        self.assertIn(101, statuses)
+
+    def test_preview_host_metrics_route_bounded(self):
+        self.app.PREVIEW_DOMAIN = "preview.test"
+        h = type("H", (), {"headers": {"Host": "hx1-80.preview.test"}, "path": "/rand/abc123"})()
+        self.assertEqual(self.app.Handler._route_path(h), "/s/{id}/{port}/")
+        self.app.PREVIEW_DOMAIN = ""
+        self.assertEqual(self.app.Handler._route_path(h), "/rand/abc123")
 
 
 class TestCustomImage(unittest.TestCase):
@@ -1820,10 +2288,11 @@ class TestProxyResponseStreaming(unittest.TestCase):
 
     def test_small_response_passthrough(self):
         path = self.target("st-small", lambda c, _: c.sendall(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"))
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nCache-Control: no-store\r\nX-A: b\r\n\r\nhello"))
         r = self.na.http_get(self.port, path)
         self.assertEqual((r["status"], r["body"], r["complete"]), (200, b"hello", True))
-        self.assertEqual(r["headers"]["x-a"], "b")
+        self.assertEqual(r["headers"]["cache-control"], "no-store")
+        self.assertNotIn("x-a", r["headers"])   # 非白名单 guest 头不透传(Continuum #7)
 
     def test_declared_oversize_rejected_with_502(self):
         def h(c, _):
@@ -2002,7 +2471,7 @@ if __name__ == "__main__":
     suite  = unittest.TestSuite()
 
     for cls in [TestDB, TestFirecrackerDriver,
-                TestAPIEndToEnd, TestAdminAggregates, TestCustomImage, TestPortExposure,
+                TestAPIEndToEnd, TestAdminAggregates, TestPreviewIsolation, TestCustomImage, TestPortExposure,
                 TestFileTransfer, TestWarmPool, TestAPIAuth,
                 TestNodeRegistry, TestObservability, TestLeaderLock,
                 TestReconcile, TestAutoSleep, TestProxyResponseStreaming]:

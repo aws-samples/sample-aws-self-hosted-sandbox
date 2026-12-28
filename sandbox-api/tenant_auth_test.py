@@ -667,9 +667,12 @@ class TenantAuthTest(unittest.TestCase):
         finally:
             app.ALLOW_ALL_PORTS = orig
 
-    def _proxy_get(self, path, headers):
+    def _proxy_get(self, path, headers, host=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        conn.request("GET", path, headers=headers)
+        h = dict(headers)
+        if host:
+            h["Host"] = host
+        conn.request("GET", path, headers=h)
         resp = conn.getresponse()
         resp.read()
         conn.close()
@@ -686,43 +689,52 @@ class TenantAuthTest(unittest.TestCase):
         _CaptureUpstream.seen.clear()
         _seed("sbx-bob-px", "bob", node=f"127.0.0.1:{up.server_address[1]}",
               services=[{"port": 80}])
-        orig = app.EXPOSE_TOKEN
+        saved = (app.EXPOSE_TOKEN, app.PREVIEW_DOMAIN, app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX)
         try:
             app.EXPOSE_TOKEN = "pv-secret"
+            # 预览鉴权只在完全隔离的预览 origin 上受支持(Continuum #7);共享 origin 一律拒绝
+            self.assertEqual(self._proxy_get("/s/sbx-bob-px/80/x", {}), 403)
+            app.PREVIEW_DOMAIN, app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = "preview.test", True
+            host = "sbx-bob-px-80.preview.test"
+            # URL 里只接受绑定 (sid, port) 的预览能力,不接受集群 token
+            cap = app.issue_preview_cap("sbx-bob-px", 80)[0]
+            self.assertEqual(self._proxy_get("/x?token=pv-secret", {}, host), 401)
             status = self._proxy_get(
-                "/s/sbx-bob-px/80/x?token=pv-secret&a=1",
-                {"Cookie": "sbx_token=pv-secret; keep=1", "X-Sbx-Token": "pv-secret",
-                 "Referer": "http://gw/s/sbx-bob-px/80/?token=pv-secret&b=2"})
+                f"/x?token={cap}&a=1",
+                {"Cookie": "sbx_token=pv-secret; keep=1",
+                 "X-Sbx-Token": "pv-secret",
+                 "Referer": f"http://gw/?token={cap}&b=2"}, host)
             self.assertEqual(status, 200)
             path, hdrs = _CaptureUpstream.seen[-1]
             self.assertEqual(path, "/proxy/sbx-bob-px/80/x?a=1")
             self.assertNotIn("x-sbx-token", hdrs)
             self.assertEqual(hdrs.get("cookie"), "keep=1")
-            self.assertEqual(hdrs.get("referer"), "http://gw/s/sbx-bob-px/80/?b=2")
+            self.assertEqual(hdrs.get("referer"), "http://gw/?b=2")
             self.assertNotIn("pv-secret", repr(hdrs))
+            self.assertNotIn(cap, repr(hdrs))
             # 编码过的参数名同样被剥离
-            status = self._proxy_get("/s/sbx-bob-px/80/z?tok%65n=pv-secret&c=3", {})
+            status = self._proxy_get(f"/z?tok%65n={cap}&c=3", {}, host)
             self.assertEqual(status, 200)
             path, _ = _CaptureUpstream.seen[-1]
             self.assertEqual(path, "/proxy/sbx-bob-px/80/z?c=3")
             # 仅凭 header 通过时,header 也不被转发;cookie 只剩预览凭证 → 整个丢弃
-            status = self._proxy_get("/s/sbx-bob-px/80/",
-                                     {"X-Sbx-Token": "pv-secret",
-                                      "Cookie": "sbx_token=pv-secret"})
+            status = self._proxy_get("/", {"X-Sbx-Token": "pv-secret",
+                                           "Cookie": "sbx_token=pv-secret"}, host)
             self.assertEqual(status, 200)
             path, hdrs = _CaptureUpstream.seen[-1]
             self.assertNotIn("x-sbx-token", hdrs)
             self.assertNotIn("cookie", hdrs)
+            app.PREVIEW_DOMAIN, app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = saved[1], saved[2]
             # 未启用 EXPOSE_TOKEN:token/sbx_token 属于应用自身,原样透传
             app.EXPOSE_TOKEN = ""
             status = self._proxy_get("/s/sbx-bob-px/80/y?token=app-own",
-                                     {"Cookie": "sbx_token=app-own"})
+                                     {"Cookie": "sbx.sbx-bob-px.80.sbx_token=app-own"})
             self.assertEqual(status, 200)
             path, hdrs = _CaptureUpstream.seen[-1]
             self.assertEqual(path, "/proxy/sbx-bob-px/80/y?token=app-own")
             self.assertEqual(hdrs.get("cookie"), "sbx_token=app-own")
         finally:
-            app.EXPOSE_TOKEN = orig
+            app.EXPOSE_TOKEN, app.PREVIEW_DOMAIN, app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = saved
 
 
 if __name__ == "__main__":

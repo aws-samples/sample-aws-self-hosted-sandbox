@@ -241,6 +241,7 @@ POST /sandboxes/{id}/exec
 
 # 端口暴露（vibe coding / web 预览）—— 任意端口,经反代访问沙盒内服务
 ANY  /s/{id}/{port}/{path}   # → 反代进 guest;路径路由,支持多沙盒暴露同一端口;支持 WebSocket
+GET  /sandboxes/{id}/preview?port=N   # 获取该端口的预览 URL(启用 EXPOSE_TOKEN 时带短期预览能力)
 
 # 文件上传 / 下载（base64 over exec,适合中小文件 ≤10MB）
 PUT  /sandboxes/{id}/files?path=/root/app.py   {"content_b64": "..."}
@@ -257,11 +258,14 @@ GET  /admin/images                        # 可用镜像列表(供 Portal 下拉
 > - **任意端口**（`ALLOW_ALL_PORTS`,默认开）：用户在 guest 内起在任何端口都能访问,无需预声明。
 > - **WebSocket 透传**：Vite HMR / SSE / 交互式终端均可。
 > - **响应限制**：HTTP 响应按块流式转发,默认单个响应体上限 1 GiB、整次请求总时限 900 秒(不适用于 WebSocket);超限会返回 502 或中途断开连接,可经环境变量调整(见部署文档)。
-> - **交互式 Web Terminal**：Portal 详情页"打开终端"一键在 guest 内起 PTY-over-WebSocket 终端(xterm.js),无需重建 rootfs。终端带独立鉴权(每次打开生成一次性 secret + Origin 校验),secret 单次有效;终端端口 7682,网关始终拒绝旧版无鉴权终端的 7681(`PROXY_DENY_PORTS` 只能追加拒绝端口);非回环入口需 HTTPS(`PROXY_BASE_URL`)。在终端拥有独立 origin 前默认禁用,运维方确认风险后设 `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 开启。
+> - **交互式 Web Terminal**：Portal 详情页"打开终端"一键在 guest 内起 PTY-over-WebSocket 终端(xterm.js),无需重建 rootfs。终端带独立鉴权(每次打开生成一次性 secret + Origin 校验),secret 单次有效;终端端口 7682,网关始终拒绝旧版无鉴权终端的 7681(`PROXY_DENY_PORTS` 只能追加拒绝端口);非回环入口需 HTTPS(`PROXY_BASE_URL`)。终端需要完全隔离的预览 origin(`PREVIEW_DOMAIN` + `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1`,见下文"预览来源隔离");否则 Portal 提示原因、不启动(`NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 也无法绕过)。
 > - **文件上传/下载**：`PUT/GET /sandboxes/{id}/files?path=`(base64 over exec),Portal 详情页有拖拽上传/下载卡片。
-> - **可选鉴权**（`EXPOSE_TOKEN`）：设置后访问需带 `?token=`。网关校验后会剥离该凭证,不转发给 guest。
-> - ⚠️ **预览 URL 不按租户隔离**：`/s/` 不走 API key 鉴权,任何知道 URL 的人都可访问(未设 `EXPOSE_TOKEN` 时完全公开)。
->   多租户部署必须设置 `EXPOSE_TOKEN`,并把它视为**所有租户共享**的凭证;建议同时设 `ALLOW_ALL_PORTS=0`(仅放行 `services` 声明端口,未声明则全部拒绝)。
+> - **可选鉴权**（`EXPOSE_TOKEN`）：设置后访问需带凭证。浏览器链接里的 `?token=` 只接受控制面按 `(沙盒, 端口)` 签发的短期预览能力(`GET /sandboxes/{id}/preview?port=N`,租户 API key 鉴权;有效期 `PREVIEW_CAP_TTL_S`,默认 8 小时),泄露只影响这一个沙盒端口;集群共享的 `EXPOSE_TOKEN` 不能再放进 URL,仅可由非浏览器客户端放在 `X-Sbx-Token` 头里。网关校验后会剥离这些凭证,不转发给 guest。
+> - ⚠️ **预览不走 API key 鉴权**：未设 `EXPOSE_TOKEN` 时完全公开。多租户部署必须设置 `EXPOSE_TOKEN`;建议同时设 `ALLOW_ALL_PORTS=0`(仅放行 `services` 声明端口,未声明则全部拒绝)。
+> - **预览来源隔离**：**推荐/受支持:完全隔离的预览域名(见下)**;未设 `PREVIEW_DOMAIN` 时所有沙盒共用控制面一个 origin(demo-only)。网关只放行白名单响应头;guest 的 `Set-Cookie` 去掉 `Domain`、`Path` 收窄/映射到 `/s/{id}/{port}/`,名字加命名空间前缀 `sbx.{id}.{port}.`,请求方向只转发本沙盒命名空间内的 Cookie(去前缀后);浏览器发起的 WebSocket 握手不带任何环境凭证(不转发 Cookie / `Authorization`)。始终附加 `Content-Security-Policy: sandbox allow-scripts allow-forms …; frame-ancestors 'none'`、`Cross-Origin-Opener-Policy: same-origin`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`。代价:页面是 opaque origin,依赖 `fetch`/XHR 同源接口、`document.cookie`、`localStorage`、ES module 脚本或 service worker 的应用在共享 origin 下会失效。
+>   多租户生产建议设 **`PREVIEW_DOMAIN`**(如 `preview.example.net`,通配 DNS + 证书指向控制面):预览改为每沙盒独立 origin `{PREVIEW_SCHEME}://{id}-{port}.{PREVIEW_DOMAIN}/`(`PREVIEW_SCHEME` 默认 `https`),`/s/` 自动 308 跳转过去,预览子域名上只服务反代,不服务 API。**只有在运维方确认 `PREVIEW_DOMAIN` 是公共后缀边界**(列入 [Public Suffix List](https://publicsuffix.org/),或每沙盒独立可注册站点)并设 `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1` 后,网关才去掉 CSP sandbox、放行 guest 的 `Access-Control-*` 头、并要求浏览器 WebSocket 的 `Origin` 与本沙盒规范 origin(scheme、主机名、有效端口)完全一致;未断言则 fail closed,仍按 opaque origin 处理,Cookie 也照样按 `sbx.{id}.{port}.` 命名空间过滤——仅与 API/Portal 分开不够,guest JS 能给父域种 Cookie,影响兄弟沙盒。内置 Web 终端需要这种完全隔离的 origin。
+>   `PREVIEW_CSP` 只能追加一条额外的 CSP(多条取交集,只会更严),不能去掉隔离所需的 CSP。
+>   **共享 origin 仅作 demo**:`EXPOSE_TOKEN` 非空而预览未完全隔离时,`/s/` 一律返回 `403 preview_auth_requires_isolated_origin`(opaque origin 页面发不出本站 Cookie,子资源会 401,所以明确拒绝而不是半可用),`GET /sandboxes/{id}/preview` 返回 409,并提示配置隔离预览域名;未设 `EXPOSE_TOKEN` 的公开预览仍可在 CSP sandbox 下使用。**受支持的部署是完全隔离的 `PREVIEW_DOMAIN`**(通配 DNS、TLS、Ingress、PSL 步骤见 [docs/deploy.md](docs/deploy.md) Step 6.5,含升级迁移:旧链接、旧 Cookie、旧 origin 上的 service worker)。
 >
 > 启用见 [docs/deploy.md](docs/deploy.md) Step 6.5，设计见 [docs/端口暴露设计-firecracker.md](docs/端口暴露设计-firecracker.md)。
 
@@ -511,7 +515,7 @@ python3 node-agent/balloon_test.py
 python3 node-agent/pinning_test.py
 python3 node-agent/exec_limits_test.py
 python3 -m sandbox_api.exec_limits_test
-# 期望(Python 3.12)：控制面 63/63 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
+# 期望(Python 3.12)：控制面 100/100 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
 #      + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20 PASS
 ```
 

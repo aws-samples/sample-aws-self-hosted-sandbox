@@ -323,18 +323,46 @@ curl -s -X DELETE $BASE_URL/sandboxes/{id}
 # Any port works by default (ALLOW_ALL_PORTS); WebSocket tunneling supported (Vite HMR / terminal).
 # Chain: NLB → ingress-nginx → control-plane proxy → node-agent → guest. Uses the NLB's
 # own hostname (no custom DNS). Enable it in docs/deploy.md Step 6.5.
-# Optional auth: set EXPOSE_TOKEN → access needs ?token= (stripped by the gateway, never forwarded to the guest).
-# Note: preview URLs are NOT tenant-scoped. /s/ does not use API keys, so anyone with the URL can reach
-# the service (fully public when EXPOSE_TOKEN is unset). Multi-tenant deployments must set EXPOSE_TOKEN and
-# treat it as a credential shared by all tenants; also consider ALLOW_ALL_PORTS=0 (only declared services ports,
-# everything denied when none are declared).
+# Optional auth: set EXPOSE_TOKEN. Browser links carry ?token=<capability>: a short-lived HMAC bound to one
+# (sandbox, port), issued by GET /sandboxes/{id}/preview?port=N (tenant API key; PREVIEW_CAP_TTL_S, default 8h),
+# so a leaked link opens only that sandbox port. The cluster-wide EXPOSE_TOKEN is no longer accepted in URLs
+# (guest pages can read location); non-browser clients may send it in the X-Sbx-Token header. The gateway strips
+# these credentials before forwarding to the guest. Without EXPOSE_TOKEN previews are public; multi-tenant
+# deployments must set it, and should also consider ALLOW_ALL_PORTS=0 (only declared services ports).
+# Preview origin isolation. The supported deployment is a fully isolated PREVIEW_DOMAIN (below); without it every
+# sandbox shares the control-plane origin, which is demo-only (public previews, no preview auth). There the gateway only
+# relays allowlisted guest response headers; guest Set-Cookie loses Domain, gets its Path scoped/mapped under
+# /s/{id}/{port}/ and a sbx.{id}.{port}. name prefix, and only cookies in the target sandbox's namespace are
+# forwarded (prefix removed). Browser WebSocket handshakes carry no ambient credentials (no Cookie or
+# Authorization forwarded). The gateway always adds CSP
+# "sandbox allow-scripts allow-forms ...; frame-ancestors 'none'", COOP same-origin, X-Frame-Options DENY and
+# nosniff. Pages run as an opaque origin, so apps that rely on same-origin fetch/XHR, document.cookie,
+# localStorage, ES module scripts or service workers break here.
+# Multi-tenant production should set PREVIEW_DOMAIN (e.g. preview.example.net, wildcard DNS + cert to the control
+# plane): previews move to a per-sandbox origin {PREVIEW_SCHEME}://{id}-{port}.{PREVIEW_DOMAIN}/ (PREVIEW_SCHEME
+# defaults to https), /s/ 308-redirects there and preview hosts never serve the API. Only after the operator
+# confirms PREVIEW_DOMAIN is a public-suffix boundary (on the Public Suffix List, or one registrable site per
+# sandbox) and sets PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1 does the gateway drop the CSP sandbox, relay guest
+# Access-Control-* headers and require a browser WebSocket's Origin to exactly match the sandbox's canonical
+# origin (scheme, host, effective port). Without that assertion it fails closed and keeps treating pages as
+# opaque and namespacing cookies with sbx.{id}.{port}. as above: a domain merely separate from the API/portal is
+# not enough, because guest JavaScript could set parent-domain cookies that reach sibling sandboxes. The built-in
+# web terminal needs this full isolation.
+# PREVIEW_CSP only appends an extra CSP (policies intersect, so it can only tighten); it cannot drop the isolation CSP.
+# Shared origin is demo-only: with EXPOSE_TOKEN set and the preview not fully isolated, /s/ answers
+# 403 preview_auth_requires_isolated_origin (an opaque-origin page cannot send our Lax cookie on subresource
+# requests, so assets would 401), GET /sandboxes/{id}/preview answers 409, and the control plane logs a startup
+# WARNING telling the operator to configure the isolated preview domain. Public previews without EXPOSE_TOKEN keep
+# working under the CSP sandbox. Isolated setup (wildcard DNS, wildcard TLS, ingress host rule, PSL listing):
+# docs/deploy.md Step 6.5.
+# Migration/rollout (old links, old cookies, service workers left on the old origin): see docs/deploy.md Step 6.5.
 # Response limits: HTTP responses are streamed in chunks; by default each response body is capped at 1 GiB and
 # each request at 900s total (WebSocket excluded). Exceeding a limit yields a 502 or a dropped connection
 # mid-response. Tunable via env vars (see docs/deploy.md Step 6.5).
 
 # Interactive Web Terminal: Portal detail page "Open Terminal" button starts a
 # PTY-over-WebSocket terminal in-guest (xterm.js) — no rootfs rebuild needed. The terminal has its own auth
-# (one-time secret per launch + Origin check); the secret is single-use; the terminal listens on 7682, and the gateway always denies the legacy unauthenticated port 7681 (`PROXY_DENY_PORTS` can only add more denied ports); non-loopback origins require HTTPS (`PROXY_BASE_URL`). Until the terminal has a dedicated origin it is disabled by default; operators opt in with `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` after accepting the risk.
+# (one-time secret per launch + Origin check); the secret is single-use; the terminal listens on 7682, and the gateway always denies the legacy unauthenticated port 7681 (`PROXY_DENY_PORTS` can only add more denied ports); non-loopback origins require HTTPS (`PROXY_BASE_URL`). The terminal requires a fully isolated preview origin (`PREVIEW_DOMAIN` + `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1`, see preview origin isolation above); otherwise the Portal shows why and does not launch it (`NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` cannot bypass this).
 
 # File upload / download (base64 over exec, small files ≤10MB)
 curl -s -X PUT "$BASE_URL/sandboxes/{id}/files?path=/root/app.py" -d '{"content_b64":"..."}'
@@ -602,7 +630,7 @@ python3 node-agent/balloon_test.py
 python3 node-agent/pinning_test.py
 python3 node-agent/exec_limits_test.py
 python3 -m sandbox_api.exec_limits_test
-# Expected (Python 3.12): control plane 63/63 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
+# Expected (Python 3.12): control plane 100/100 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
 #           + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + control-plane exec limits 20/20 PASS
 ```
 

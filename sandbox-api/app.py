@@ -154,6 +154,29 @@ PROXY_HTTP10_SPOOL_BYTES = int(os.environ.get("PROXY_HTTP10_SPOOL_BYTES", str(4 
 # 总时限覆盖:连上游、发请求、收响应头与响应体、向客户端写响应头与响应体(每次写都用剩余时限);
 # 不含此前读取客户端请求体(另有 body 上限与 socket 超时),也不含 101 之后的 WebSocket 隧道。
 
+# 预览来源隔离(Continuum #7):默认所有沙盒的 /s/ 预览共用控制面一个 origin,
+# 因此网关只放行白名单响应头、把 guest 的 Set-Cookie 收窄到本沙盒路径并加命名空间前缀
+# (请求方向只转发本沙盒命名空间内的 Cookie),浏览器发起的 WebSocket 握手不带任何环境凭证,并附加
+# CSP sandbox(页面成为 opaque origin,读不到同源其他沙盒的 DOM/Cookie/storage/响应)、
+# COOP、frame-ancestors 等隔离头。
+# PREVIEW_DOMAIN 非空 → 启用每沙盒独立 origin:{sid}-{port}.{PREVIEW_DOMAIN}
+# (需通配 DNS/证书指向控制面;PREVIEW_DOMAIN 必须是公共后缀边界(列入 Public Suffix List)
+#  或每个沙盒用独立的可注册站点,否则 guest JS 可给父域种 Cookie,影响兄弟沙盒)。
+# 此时 /s/{sid}/{port}/ 会 308 跳转到对应子域名,预览子域名上只服务反代、绝不服务 API。
+PREVIEW_DOMAIN = os.environ.get("PREVIEW_DOMAIN", "").strip().strip(".").lower()
+PREVIEW_SCHEME = os.environ.get("PREVIEW_SCHEME", "https").strip().lower() or "https"
+# 额外的预览 Content-Security-Policy,作为第二条 CSP 头追加(只会更严);
+# 隔离所需的 CSP(见 _preview_security_headers)始终单独下发,不能被它去掉。
+PREVIEW_CSP = os.environ.get("PREVIEW_CSP")
+# 运维方明确断言 PREVIEW_DOMAIN 是公共后缀边界(已列入 Public Suffix List,兄弟子域名不能给父域种
+# Cookie)后才设为 1。只有此时才去掉 CSP sandbox、放行 guest CORS、按 Origin 校验 WebSocket;
+# 未断言则 fail closed:独立域名下仍保留 CSP sandbox(页面为 opaque origin)。
+PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = os.environ.get(
+    "PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX", "").lower() in ("1", "true")
+# 预览访问能力(capability)有效期:EXPOSE_TOKEN 启用时,浏览器 URL / Cookie 里只放绑定
+# (sid, port) 的短期 HMAC 能力,不放集群共享的 EXPOSE_TOKEN(guest 页面可读 URL)。
+PREVIEW_CAP_TTL_S = int(os.environ.get("PREVIEW_CAP_TTL_S", str(8 * 3600)))
+
 # ---------- 自动休眠 / 唤醒(auto-sleep / auto-wake,对齐 fly.io)----------
 # 没流量 → 自动 sleep(打快照释放 RAM,进独立状态 slept);来请求 → 网关层透明 resume。
 # 与手动 /suspend 严格区分:手动挂起标 suspended,网关【不会】自动唤醒它;只有自动休眠
@@ -688,11 +711,16 @@ def admin_cluster() -> tuple[int, dict]:
         # 端口暴露访问前缀:{prefix}/s/{sid}/{port}/。优先用已校验的 PROXY_BASE_URL(https/回环);
         # 否则沿用 NLB 明文入口(Portal 不会经非回环明文入口打开终端);都未配置时前端用相对路径。
         "proxy_base": PROXY_BASE_URL or (f"http://{NLB_HOSTNAME}" if NLB_HOSTNAME else ""),
+        # 每沙盒独立预览 origin(PREVIEW_DOMAIN):非空时前端用它替换 {sid}/{port} 拼 URL。
+        "preview_url_template": (f"{PREVIEW_SCHEME}://{{sid}}-{{port}}.{PREVIEW_DOMAIN}/"
+                                 if PREVIEW_DOMAIN else ""),
         # 任意端口模式:前端据此提供"输入任意端口打开"的入口,而非只列 declared 端口。
         "allow_all_ports": ALLOW_ALL_PORTS,
-        # 端口暴露鉴权:非空则访问 URL 需附 ?token=。此接口本身要求 admin key,
-        # 返回 token 供 Portal 拼接可点击链接(admin 视角,可接受)。
-        "expose_token": EXPOSE_TOKEN,
+        # 预览页是否完全隔离(独立 origin + 已断言 PSL);否则预览页是 CSP sandbox 的 opaque origin。
+        "preview_isolated": _preview_fully_isolated(),
+        # 端口暴露鉴权是否启用。集群共享的 EXPOSE_TOKEN 不再下发给浏览器:预览链接改由
+        # GET /sandboxes/{id}/preview?port= 签发绑定 (sid, port) 的短期能力(Continuum #7)。
+        "expose_auth": bool(EXPOSE_TOKEN),
     }
 
 
@@ -756,6 +784,239 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
 #   2) 需支持"多沙盒暴露同一内部端口"——路由键是 sid,与宿主端口/Host 解耦。
 # 解析出 (sid, port) → 查 DynamoDB 拿沙盒所在 node → 转发到该 node-agent 的
 # /proxy/{sid}/{port}/{rest}(node-agent 再转进 guest 172.18.x.2:port)。
+
+# ---- 预览来源隔离(Continuum #7)----
+# guest 响应头只放行白名单;其余(含 guest 自带的 CORS / Set-Cookie 原文 / 任意自定义头)丢弃。
+# guest 的 CSP 只会与网关 CSP 取交集(更严),故允许透传。
+_PREVIEW_RESP_HEADERS = frozenset({
+    "content-type", "content-encoding", "content-language", "content-disposition",
+    "content-range", "accept-ranges", "cache-control", "expires", "last-modified",
+    "etag", "vary", "location", "retry-after", "allow", "www-authenticate",
+    "content-security-policy",
+})
+# WebSocket 握手响应(101)额外需要的头。
+_PREVIEW_WS_RESP_HEADERS = _PREVIEW_RESP_HEADERS | frozenset({
+    "upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol",
+    "sec-websocket-extensions",
+})
+# 共享 origin:CSP sandbox 不带 allow-same-origin → 页面是 opaque origin,与其他沙盒隔离。
+_PREVIEW_CSP_SHARED_ORIGIN = ("sandbox allow-scripts allow-forms allow-popups allow-modals "
+                              "allow-downloads; frame-ancestors 'none'")
+# 每沙盒独立 origin:浏览器同源策略已隔离,只禁止被嵌入(防点击劫持)。
+_PREVIEW_CSP_PER_SANDBOX_ORIGIN = "frame-ancestors 'none'"
+_PREVIEW_HOST_LABEL_RE = re.compile(r"^([a-z0-9][a-z0-9-]*)-([0-9]{1,5})$")
+_PREVIEW_SID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,56}$")  # 须能放进一个 DNS label
+
+
+def _preview_shared_origin() -> bool:
+    """True = 所有沙盒共用控制面 origin 的 /s/ 路径预览;False = PREVIEW_DOMAIN 每沙盒独立 origin。"""
+    return not PREVIEW_DOMAIN
+
+
+def _preview_fully_isolated() -> bool:
+    """独立 origin 且运维方已断言公共后缀边界 → 浏览器同源策略足以隔离,可不加 CSP sandbox。
+    否则(共享 origin,或独立域名但未断言 PSL)预览页一律 CSP sandbox 成 opaque origin。"""
+    return bool(PREVIEW_DOMAIN) and PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX
+
+
+_OPAQUE_AUTH_MSG = (
+    "authenticated previews (EXPOSE_TOKEN) require the fully isolated preview setup: set "
+    "PREVIEW_DOMAIN to a wildcard domain on the Public Suffix List and PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1 "
+    "(see docs/deploy.md Step 6.5). On the shared origin or an unasserted domain the sandboxed "
+    "preview page cannot send credentials on its subresource requests, so assets would fail with 401")
+
+
+def _preview_auth_unsupported() -> bool:
+    """启用了预览鉴权(EXPOSE_TOKEN),但预览不是完全隔离:CSP sandbox 的 opaque origin 页面发不出
+    本站 Cookie,只有首个 URL 带得上凭证,后续 JS/CSS 子资源必 401。显式拒绝而不是半可用。"""
+    return bool(EXPOSE_TOKEN) and not _preview_fully_isolated()
+
+
+if EXPOSE_TOKEN and not (PREVIEW_DOMAIN and PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX):
+    print("[config] WARNING: EXPOSE_TOKEN is set but the preview origin is not fully isolated; "
+          "/s/ requests will be refused with 403. " + _OPAQUE_AUTH_MSG, flush=True)
+
+
+def _preview_cap_key() -> bytes:
+    return hmac.new(EXPOSE_TOKEN.encode(), b"sbx-preview-cap-v1", "sha256").digest()
+
+
+def issue_preview_cap(sid: str, port: int, now: float | None = None) -> tuple[str, int]:
+    """签发绑定 (sid, port) 的短期预览能力:v1.<exp>.<hmac>。泄露只影响这一个沙盒端口。"""
+    exp = int(now if now is not None else time.time()) + max(60, PREVIEW_CAP_TTL_S)
+    mac = hmac.new(_preview_cap_key(), f"v1|{sid}|{port}|{exp}".encode(), "sha256").hexdigest()
+    return f"v1.{exp}.{mac}", exp
+
+
+def verify_preview_cap(cap: str, sid: str, port: int) -> int | None:
+    """有效 → 过期时间戳;否则 None。"""
+    if not EXPOSE_TOKEN or not cap:
+        return None
+    ver, _, rest = cap.partition(".")
+    exp_s, _, mac = rest.partition(".")
+    if ver != "v1" or not exp_s.isascii() or not exp_s.isdigit() or len(exp_s) > 12:
+        return None
+    exp = int(exp_s)
+    if exp < time.time():
+        return None
+    want = hmac.new(_preview_cap_key(), f"v1|{sid}|{port}|{exp}".encode(), "sha256").hexdigest()
+    # 按字节比较:compare_digest 对含非 ASCII 的 str 会抛 TypeError
+    return exp if hmac.compare_digest(want.encode(), mac.encode("utf-8", "replace")) else None
+
+
+def _preview_security_headers() -> list[tuple[str, str]]:
+    # 隔离所需的 CSP 是不变量,单独一条头,PREVIEW_CSP 只能再追加一条(多条 CSP 取交集,只会更严)。
+    invariant = (_PREVIEW_CSP_PER_SANDBOX_ORIGIN if _preview_fully_isolated()
+                 else _PREVIEW_CSP_SHARED_ORIGIN)
+    out = [("X-Content-Type-Options", "nosniff"),
+           ("Cross-Origin-Opener-Policy", "same-origin"),
+           ("X-Frame-Options", "DENY"),
+           ("Content-Security-Policy", invariant)]
+    if PREVIEW_CSP and PREVIEW_CSP.strip():
+        out.append(("Content-Security-Policy", PREVIEW_CSP.strip()))
+    return out
+
+
+def _preview_cookie_ns(sid: str, port: int) -> str:
+    """非完全隔离时 guest Cookie 的命名空间前缀('.' 不会出现在 sid 里,不会与其他沙盒混淆)。
+    独立域名但未断言 PSL 时同样过滤:父域上其他应用种的 Domain= Cookie 不能被转发给 guest。"""
+    return "" if _preview_fully_isolated() else f"sbx.{sid}.{port}."
+
+
+_COOKIE_NAME_PREFIXES = ("__Host-", "__Secure-")   # 浏览器语义前缀,须保持在名字最前
+
+
+def _ns_cookie_name(name: str, ns: str) -> str:
+    for pfx in _COOKIE_NAME_PREFIXES:
+        if name.startswith(pfx):
+            return pfx + ns + name[len(pfx):]
+    return ns + name
+
+
+def _un_ns_cookie_name(name: str, ns: str) -> str | None:
+    """带本沙盒命名空间 → 去掉前缀后的原名;否则 None(不转发)。"""
+    for pfx in _COOKIE_NAME_PREFIXES:
+        if name.startswith(pfx + ns):
+            return pfx + name[len(pfx) + len(ns):]
+    if name.startswith(ns):
+        return name[len(ns):] or None
+    return None
+
+
+def _preview_host_target(host_header: str) -> tuple[str, int] | None:
+    """Host 属于 PREVIEW_DOMAIN → (sid, port);属于该域但格式非法 → ("", 0);否则 None。"""
+    if not PREVIEW_DOMAIN:
+        return None
+    host = (host_header or "").strip().lower()
+    host = host.rsplit(":", 1)[0] if ":" in host else host   # 先去端口再去尾点
+    host = host.rstrip(".")
+    if host == PREVIEW_DOMAIN:
+        return "", 0
+    suffix = "." + PREVIEW_DOMAIN
+    if not host.endswith(suffix):
+        return None
+    m = _PREVIEW_HOST_LABEL_RE.match(host[: -len(suffix)])
+    if not m:
+        return "", 0
+    return m.group(1), int(m.group(2))
+
+
+def _effective_port(port_s: str | None) -> int | None:
+    if not port_s:
+        return 443 if PREVIEW_SCHEME == "https" else 80
+    return int(port_s) if port_s.isascii() and port_s.isdigit() else None
+
+
+def _is_own_preview_origin(origin: str, sid: str, port: int, host_header: str) -> bool:
+    """Origin 必须与本沙盒的规范 origin 完全一致:scheme == PREVIEW_SCHEME、主机名 ==
+    {sid}-{port}.{PREVIEW_DOMAIN}、有效端口 == 请求 Host 的有效端口(缺省按 scheme 取 80/443)。"""
+    try:
+        u = urlparse(origin.strip())
+        o_port = u.port
+    except ValueError:
+        return False
+    if u.scheme != PREVIEW_SCHEME or u.path or u.query or u.username or u.password:
+        return False
+    expected_host = f"{sid}-{port}.{PREVIEW_DOMAIN}"
+    if (u.hostname or "") != expected_host:
+        return False
+    h = (host_header or "").strip().lower()
+    _, sep, h_port = h.rpartition(":")
+    req_port = _effective_port(h_port if sep else None)
+    origin_port = o_port if o_port is not None else _effective_port(None)
+    return req_port is not None and origin_port == req_port
+
+
+def _rewrite_set_cookie(value: str, path_prefix: str, ns: str = "") -> str | None:
+    """把 guest 的 Set-Cookie 收窄到本沙盒:去掉 Domain(只发回本 host),Path 强制在
+    path_prefix 之下,名字加本沙盒命名空间 ns(共享 origin);网关自己的 sbx_token 不允许被
+    guest 设置/覆盖。非法则返回 None 丢弃。"""
+    parts = value.split(";")
+    name_val = parts[0].strip()
+    name, _, cval = name_val.partition("=")
+    name = name.strip()
+    if "=" not in name_val or not name or name == Handler._EXPOSE_COOKIE:
+        return None
+    if path_prefix != "/" and name.startswith("__Host-"):
+        # __Host- 要求 Path=/,共享 origin 下 Path 必然被收窄,浏览器会拒收 → 直接丢弃
+        return None
+    path = path_prefix
+    attrs = [f"{_ns_cookie_name(name, ns)}={cval.strip()}"]
+    for a in parts[1:]:
+        a = a.strip()
+        k, _, v = a.partition("=")
+        k = k.strip().lower()
+        if k == "domain" or not a:
+            continue
+        if k == "path":
+            v = v.strip()
+            if v.startswith(path_prefix):
+                path = v            # guest 已感知挂载前缀
+            elif v.startswith("/"):
+                # guest 以为自己挂在根上:/app → /s/{sid}/{port}/app
+                path = path_prefix.rstrip("/") + v
+            continue
+        attrs.append(a)
+    attrs.append(f"Path={path}")
+    return "; ".join(attrs)
+
+
+def _filter_preview_headers(headers, path_prefix: str,
+                            allowed: frozenset = _PREVIEW_RESP_HEADERS,
+                            cookie_ns: str = "") -> list[tuple[str, str]]:
+    """guest 响应头 → 允许回给浏览器的头(白名单 + 收窄 Set-Cookie + 隔离头)。"""
+    out: list[tuple[str, str]] = []
+    for k, v in headers:
+        lk = k.strip().lower()
+        if "\r" in v or "\n" in v:
+            continue
+        if lk == "set-cookie":
+            if (c := _rewrite_set_cookie(v, path_prefix, cookie_ns)) is not None:
+                out.append(("Set-Cookie", c))
+        elif lk in allowed or (_preview_fully_isolated() and lk.startswith("access-control-")):
+            # 每沙盒独立 origin 下 guest 的 CORS 头只作用于它自己的 origin,可放行;
+            # 共享 origin 下放行会让 guest 授权其他沙盒的(opaque origin)页面读它的响应。
+            out.append((k.strip(), v.strip()))
+    out.extend(_preview_security_headers())
+    return out
+
+
+def _filter_ws_handshake(raw: bytes, cookie_path: str, cookie_ns: str = "") -> bytes:
+    """已校验的上游 101 握手(_read_ws_handshake 的返回:响应头 + 其后已到达的帧)→ 过滤后的字节:
+    状态行原样,头按 WebSocket 白名单过滤、Set-Cookie 收窄、附隔离头,其后的帧原样保留。"""
+    end = raw.find(b"\r\n\r\n")
+    lines = raw[:end].decode("latin-1").split("\r\n")
+    headers = []
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        if not k or k != k.strip():
+            continue  # obs-fold 续行等一律丢弃
+        headers.append((k, v.strip()))
+    out = [lines[0]] + [f"{k}: {v}" for k, v in
+                        _filter_preview_headers(headers, cookie_path, _PREVIEW_WS_RESP_HEADERS,
+                                                cookie_ns)]
+    return ("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + raw[end + 4:]
+
 
 def _raw_tunnel(a, b, on_activity=None, heartbeat_s: float = 5.0) -> None:
     """两个已连接 socket 间双向透传字节,任一方关闭即结束(WebSocket 隧道用)。"""
@@ -1192,6 +1453,32 @@ def upload_file(sid: str, path: str, content_b64: str,
     return 200, {"id": sid, "path": path, "bytes": len(raw), "result": stdout.strip()}
 
 
+def preview_url(sid: str, port_s: str, caller_tenant: str | None = None) -> tuple[int, dict]:
+    """租户鉴权后签发预览 URL。EXPOSE_TOKEN 启用时 URL 带 ?token=<能力>,能力只对这一个
+    (sid, port) 有效且会过期,不暴露集群共享的 EXPOSE_TOKEN(Continuum #7)。"""
+    if not (port_s.isascii() and port_s.isdigit() and 0 < int(port_s) < 65536):
+        return 400, {"error": "port must be an integer in [1, 65535]"}
+    port = int(port_s)
+    record = db.get(sid)
+    if not record:
+        return 404, {"error": "not found"}
+    if (denied := _check_tenant_access(record, caller_tenant)):
+        return denied
+    if _preview_auth_unsupported():
+        return 409, {"error": "preview_auth_requires_isolated_origin", "hint": _OPAQUE_AUTH_MSG}
+    if PREVIEW_DOMAIN:
+        base = f"{PREVIEW_SCHEME}://{sid}-{port}.{PREVIEW_DOMAIN}/"
+    else:
+        prefix = PROXY_BASE_URL or (f"http://{NLB_HOSTNAME}" if NLB_HOSTNAME else "")
+        base = f"{prefix}/s/{sid}/{port}/"
+    out: dict = {"url": base, "token": "", "isolated": _preview_fully_isolated(),
+                 "expires_at": None}
+    if EXPOSE_TOKEN:
+        cap, exp = issue_preview_cap(sid, port)
+        out.update(url=f"{base}?token={cap}", token=cap, expires_at=exp)
+    return 200, out
+
+
 def download_file(sid: str, path: str,
                   caller_tenant: str | None = None) -> tuple[int, dict]:
     record = db.get(sid)
@@ -1402,12 +1689,19 @@ class _NullSock:
 
 class Handler(BaseHTTPRequestHandler):
 
+    def _route_path(self) -> str:
+        """指标/trace 用的路径:预览子域名上的 guest 路径归一为 /s/ 路由,避免标签基数无限增长。"""
+        headers = getattr(self, "headers", None)
+        if headers is not None and _preview_host_target(headers.get("Host", "")) is not None:
+            return "/s/{id}/{port}/"
+        return getattr(self, "path", "")
+
     def parse_request(self) -> bool:
         parsed = super().parse_request()
         if parsed:
             self.request_id = new_request_id(self.headers.get("X-Request-ID"))
             self._otel_span, self._otel_token = start_server_span(
-                self.headers, self.command, self.path
+                self.headers, self.command, self._route_path()
             )
         return parsed
 
@@ -1424,7 +1718,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(self, "command", None) and getattr(self, "path", None):
                 duration = time.monotonic() - started
                 route = record_http(
-                    self.command, self.path, self._response_status, duration
+                    self.command, self._route_path(), self._response_status, duration
                 )
                 if route not in {"/livez", "/readyz", "/metrics"}:
                     log_event(
@@ -1493,7 +1787,7 @@ class Handler(BaseHTTPRequestHandler):
         log_event(
             "error", "request_failed",
             method=getattr(self, "command", ""),
-            route=normalize_route(getattr(self, "path", "")),
+            route=normalize_route(self._route_path() or ""),
             error_type=type(exc).__name__,
         )
         self._send(500, {"error": str(exc)})
@@ -1507,23 +1801,28 @@ class Handler(BaseHTTPRequestHandler):
     # 端口暴露鉴权(#5):EXPOSE_TOKEN 非空时校验 token。
     # 来源优先级:query ?token= > Cookie sbx_token= > Header X-Sbx-Token。
     # 返回 (ok, set_cookie_token)。set_cookie_token 非空表示应把它种进 Cookie。
-    def _check_expose_token(self, parsed) -> tuple[bool, str]:
+    def _check_expose_token(self, parsed, sid: str, port: int,
+                            allow_cookie: bool = True) -> tuple[bool, str]:
+        """URL ?token= 与 Cookie 只接受绑定本 (sid, port) 的预览能力(guest 页面可读 URL,
+        集群共享的 EXPOSE_TOKEN 不能出现在那里);X-Sbx-Token 头(非浏览器客户端)另接受 EXPOSE_TOKEN。
+        返回 (ok, 要种进 Cookie 的能力)。"""
         if not EXPOSE_TOKEN:
             return True, ""  # 未启用 → 公开
         q = parse_qs(parsed.query)
         qtok = (q.get("token") or [""])[0]
         if qtok:
-            ok = _token_eq(qtok, EXPOSE_TOKEN)
+            ok = verify_preview_cap(qtok, sid, port) is not None
             return ok, (qtok if ok else "")
-        # Cookie
-        cookie = self.headers.get("Cookie", "")
+        # Cookie(环境凭证;opaque origin 页面发起的浏览器 WebSocket 握手不接受,见 _maybe_proxy)
+        cookie = self.headers.get("Cookie", "") if allow_cookie else ""
         for kv in cookie.split(";"):
             if "=" in kv:
                 k, v = kv.strip().split("=", 1)
-                if k == "sbx_token" and _token_eq(v, EXPOSE_TOKEN):
+                if k == "sbx_token" and verify_preview_cap(v, sid, port) is not None:
                     return True, ""
         # Header
-        if _token_eq(self.headers.get("X-Sbx-Token", ""), EXPOSE_TOKEN):
+        htok = self.headers.get("X-Sbx-Token", "")
+        if _token_eq(htok, EXPOSE_TOKEN) or verify_preview_cap(htok, sid, port) is not None:
             return True, ""
         return False, ""
 
@@ -1554,8 +1853,13 @@ class Handler(BaseHTTPRequestHandler):
             return url
         return u._replace(query=Handler._strip_expose_query(u.query)).geturl()
 
-    def _forward_headers(self) -> list[tuple[str, str]]:
-        """待转发的客户端请求头(未做 hop-by-hop 过滤),已剥离预览凭证。"""
+    def _forward_headers(self, cookie_ns: str | None = "",
+                         ambient: bool = True) -> list[tuple[str, str]]:
+        """待转发的客户端请求头(未做 hop-by-hop 过滤),已剥离预览凭证。
+        cookie_ns:None = 不转发任何 Cookie;"" = 转发全部(网关 sbx_token 除外);
+        非空 = 只转发带本沙盒命名空间前缀的 Cookie(去掉前缀后),其余(旧的根路径 Cookie、
+        控制面/其他应用/其他沙盒的 Cookie)一律丢弃。
+        ambient=False:不转发浏览器自动附带的凭证(Cookie、Authorization)。"""
         out: list[tuple[str, str]] = []
         for k, v in self.headers.items():
             lk = k.lower()
@@ -1565,7 +1869,21 @@ class Handler(BaseHTTPRequestHandler):
                 v = self._strip_expose_from_url(v)
                 if not v:
                     continue
-            if EXPOSE_TOKEN and lk == "cookie":
+            if lk in ("cookie", "authorization") and not ambient:
+                continue
+            if lk == "cookie" and cookie_ns is None:
+                continue
+            if lk == "cookie" and cookie_ns:
+                kept = []
+                for p in v.split(";"):
+                    name, sep, val = p.strip().partition("=")
+                    orig = _un_ns_cookie_name(name.strip(), cookie_ns) if sep else None
+                    if orig is not None:
+                        kept.append(f"{orig}={val}")
+                v = "; ".join(kept)
+                if not v:
+                    continue
+            elif EXPOSE_TOKEN and lk == "cookie":
                 parts = [p for p in v.split(";")
                          if p.strip().split("=", 1)[0] != self._EXPOSE_COOKIE]
                 v = ";".join(parts).strip()
@@ -1579,20 +1897,84 @@ class Handler(BaseHTTPRequestHandler):
     # 改由 EXPOSE_TOKEN 可选把关(见 _check_expose_token):留空=公开(demo),设置=需 token。
     def _maybe_proxy(self) -> bool:
         parsed = urlparse(self.path)
-        parts  = parsed.path.strip("/").split("/")
-        if len(parts) < 3 or parts[0] != "s":
-            return False
-        sid, port_s = parts[1], parts[2]
-        rest = "/".join(parts[3:])
-        try:
-            port = int(port_s)
-        except ValueError:
-            self._send(400, {"error": "bad port"}); return True
+        preview = _preview_host_target(self.headers.get("Host", ""))
+        if preview is not None:
+            # 每沙盒独立 origin:预览子域名上的一切请求只走反代,绝不落到控制面 API。
+            sid, port = preview
+            if not sid:
+                self._send(404, {"error": "not found"}); return True
+            # 不用 parsed.path:以 // 开头的路径会被 urlparse 当成 netloc 而丢一段
+            rest = self.path.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+            cookie_path = "/"
+        else:
+            parts = parsed.path.strip("/").split("/")
+            if len(parts) < 3 or parts[0] != "s":
+                return False
+            sid, port_s = parts[1], parts[2]
+            rest = "/".join(parts[3:])
+            try:
+                port = int(port_s)
+            except ValueError:
+                self._send(400, {"error": "bad port"}); return True
+            if _preview_auth_unsupported():
+                # 先于 308:预览鉴权在未完全隔离时不受支持,不能把浏览器(含 WS)重定向到注定失败的 origin
+                self._send(403, {"error": "preview_auth_requires_isolated_origin",
+                                 "hint": _OPAQUE_AUTH_MSG})
+                return True
+            if PREVIEW_DOMAIN:
+                # 已配置独立预览域名:共享 origin 的 /s/ 不再提供内容,跳转到该沙盒自己的 origin。
+                if not _PREVIEW_SID_RE.match(sid) or not 0 < port < 65536:
+                    self._send(404, {"error": "not found"}); return True
+                prefix = f"/s/{sid}/{port_s}"
+                tail = parsed.path[len(prefix):] if parsed.path.startswith(prefix) else "/"
+                tail = "/" + tail.lstrip("/")
+                qs = f"?{parsed.query}" if parsed.query else ""
+                self.send_response(308)
+                self.send_header("Location", f"{PREVIEW_SCHEME}://{sid}-{port}."
+                                             f"{PREVIEW_DOMAIN}{tail}{qs}")
+                # 迁移:清掉旧共享 origin 上残留的浏览器状态(含旧版可能装下的 service worker)。
+                # 浏览器只在安全上下文(HTTPS/localhost)处理该头,见 docs/deploy.md。
+                # 不清 "cookies":它作用于整个可注册域,会误伤同域的其他应用登录态。
+                self.send_header("Clear-Site-Data", '"cache", "storage"')
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return True
+            cookie_path = f"/s/{sid}/{port}/"
 
-        ok, set_cookie = self._check_expose_token(parsed)
+        isolated = _preview_fully_isolated()
+        if _preview_auth_unsupported():
+            self._send(403, {"error": "preview_auth_requires_isolated_origin",
+                             "hint": _OPAQUE_AUTH_MSG})
+            return True
+        if not isolated and self.headers.get("Service-Worker", "").lower() == "script":
+            # opaque origin 页面本就注册不了 service worker;这里拦的是升级前在共享 origin 上
+            # 装下的旧 worker 的更新检查:404 让浏览器注销它,并清掉该 origin 的存储。
+            self.send_response(404)
+            self.send_header("Clear-Site-Data", '"storage"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+
+        is_ws = "upgrade" in self.headers.get("Connection", "").lower() and \
+            self.headers.get("Upgrade", "").lower() == "websocket"
+        origin = self.headers.get("Origin")
+        # 完全隔离(独立 origin + 已断言 PSL):浏览器握手的 Origin 必须是本沙盒规范 origin。
+        # 放在 resolve_proxy_target 之前:被拒的握手不能唤醒 guest。
+        if is_ws and isolated and origin is not None and \
+           not _is_own_preview_origin(origin, sid, port, self.headers.get("Host", "")):
+            self._send(403, {"error": "cross-origin websocket rejected"}); return True
+        # 否则预览页是 opaque origin(Origin: null,无法区分是哪个沙盒的页面),CSP 也管不住
+        # WebSocket:浏览器发起的握手不带任何环境凭证(不接受 sbx_token Cookie,不转发 Cookie /
+        # Authorization),须显式带绑定本 (sid, port) 的能力(?token= / X-Sbx-Token)。
+        # 于是跨沙盒页面发起的握手拿不到受害者的任何凭证,与攻击者直接连接无异。
+        opaque_browser_ws = is_ws and not isolated and origin is not None
+        cookie_ns = _preview_cookie_ns(sid, port)
+
+        ok, set_cookie = self._check_expose_token(parsed, sid, port,
+                                                  allow_cookie=not opaque_browser_ws)
         if not ok:
             self._send(401, {"error": "unauthorized",
-                             "hint": "append ?token=<EXPOSE_TOKEN> to the URL"})
+                             "hint": "open the preview via GET /sandboxes/{id}/preview?port="})
             return True
 
         target = resolve_proxy_target(sid, port)
@@ -1605,9 +1987,9 @@ class Handler(BaseHTTPRequestHandler):
         upstream_path = f"{up_prefix}/{rest}{qs}"
 
         # WebSocket / Upgrade:开原始 socket 到 node-agent,重放请求后双向透传。
-        if "upgrade" in self.headers.get("Connection", "").lower() and \
-           self.headers.get("Upgrade", "").lower() == "websocket":
-            return self._tunnel_ws(sid, node_host, upstream_path)
+        if is_ws:
+            return self._tunnel_ws(sid, node_host, upstream_path, cookie_path,
+                                   cookie_ns, not opaque_browser_ws)
 
         try:
             n = int(self.headers.get("Content-Length", 0))
@@ -1617,7 +1999,7 @@ class Handler(BaseHTTPRequestHandler):
 
         hop = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailers", "transfer-encoding", "upgrade", "host"}
-        fwd = {k: v for k, v in self._forward_headers()
+        fwd = {k: v for k, v in self._forward_headers(cookie_ns)
                if k.lower() not in hop and k.lower() not in node_agent_auth.AUTH_HEADERS}
         fwd["X-Request-ID"] = getattr(self, "request_id", "")
         inject_trace_headers(fwd)
@@ -1660,9 +2042,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.protocol_version = "HTTP/1.1"
             self.close_connection = True
             self.send_response(resp.status)
-            for k, v in resp.getheaders():
-                if k.lower() in hop or k.lower() in ("content-length", "connection"):
-                    continue
+            # 不原样转发 guest 响应头:白名单 + Set-Cookie 收窄到本沙盒 + 隔离头(Continuum #7)
+            for k, v in _filter_preview_headers(resp.getheaders(), cookie_path,
+                                                cookie_ns=cookie_ns):
                 self.send_header(k, v)
             if length is not None:
                 self.send_header("Content-Length", str(length))
@@ -1671,7 +2053,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             # 首次用 ?token= 通过校验 → 种 Cookie,后续子请求(JS/CSS/XHR)自动带,免重复带 token。
             if set_cookie:
-                self.send_header("Set-Cookie", f"sbx_token={set_cookie}; Path=/s/{sid}/; HttpOnly")
+                # Cookie 里也只放绑定本 (sid, port) 的能力,路径限定在本沙盒端口
+                max_age = max(0, (verify_preview_cap(set_cookie, sid, port) or 0) - int(time.time()))
+                secure = "; Secure" if preview is not None and PREVIEW_SCHEME == "https" else ""
+                self.send_header("Set-Cookie", f"sbx_token={set_cookie}; Path={cookie_path}; "
+                                               f"Max-Age={max_age}; HttpOnly{secure}")
             _write_deadline = deadline - time.monotonic()
             if _write_deadline <= 0:
                 raise TimeoutError("proxy response deadline exceeded")
@@ -1698,7 +2084,9 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
         return True
 
-    def _tunnel_ws(self, sid: str, node_host: str, upstream_path: str) -> bool:
+    def _tunnel_ws(self, sid: str, node_host: str, upstream_path: str,
+                   cookie_path: str, cookie_ns: str = "",
+                   ambient: bool = True) -> bool:
         """WebSocket 反代:向 node-agent 建原始 TCP,重放请求(含 Upgrade 头),再双向透传。"""
         key = self.headers.get("Sec-WebSocket-Key", "")
         if not key:
@@ -1716,7 +2104,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, {"error": "ws node-agent unreachable", "hint": str(e)})
             return True
         lines = [f"{self.command} {upstream_path} HTTP/1.1"]
-        for k, v in self._forward_headers():
+        for k, v in self._forward_headers(cookie_ns, ambient=ambient):
             if k.lower() in {"host", "x-request-id"} or k.lower() in node_agent_auth.AUTH_HEADERS:
                 continue
             lines.append(f"{k}: {v}")
@@ -1748,8 +2136,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise TimeoutError("websocket handshake timed out")
             # 101 响应头(及其后已读到的字节)在握手时限内回给 client,再双向透传;
             # 隧道期间两侧保持有限写超时
+            # 101 响应头同样按白名单过滤、收窄 Set-Cookie、附隔离头(Continuum #7)
+            head = _filter_ws_handshake(head, cookie_path, cookie_ns)
             self.connection.settimeout(remaining)
             self.connection.sendall(head)
+            self._response_status = 101   # 绕过了 send_response,手动记下供访问日志/指标
             up.settimeout(WS_TUNNEL_WRITE_TIMEOUT_S)
             self.connection.settimeout(WS_TUNNEL_WRITE_TIMEOUT_S)
             with _idle_detector.connection(sid):
@@ -1910,6 +2301,11 @@ class Handler(BaseHTTPRequestHandler):
                 state = _driver.get_runtime_state(sid, record)
                 return self._send(200, {**record, "runtime_state": state})
 
+            # GET /sandboxes/{id}/preview?port=N  签发该沙盒端口的预览 URL(含绑定 sid+port 的短期能力)
+            if len(p) == 3 and p[2] == "preview":
+                code, result = preview_url(sid, (self._qs().get("port") or [""])[0], ct)
+                return self._send(code, result)
+
             # GET /sandboxes/{id}/files?path=/abs/path  下载(返回 content_b64)
             if len(p) == 3 and p[2] == "files":
                 path = (self._qs().get("path") or [""])[0]
@@ -1942,6 +2338,7 @@ class Handler(BaseHTTPRequestHandler):
                 "POST   /sandboxes/{id}/resume",
                 "POST   /sandboxes/{id}/exec",
                 "GET    /sandboxes/{id}/locate",
+                "GET    /sandboxes/{id}/preview?port=",
                 "GET    /capabilities",
                 "GET    /admin/sandboxes",
                 "GET    /admin/nodes",
