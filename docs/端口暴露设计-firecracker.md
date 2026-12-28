@@ -202,7 +202,7 @@ tap 网段），再由它转进 guest。
 - **鉴权**(`/s/` 不按租户隔离,不能当访问控制):每次点击由 Portal 生成一次性 256-bit secret,经已鉴权的 exec 通道
   以环境变量传入 guest;WS 握手必须带 Origin 且等于预览 origin,握手后首帧必须是该 secret(常量时间比较,10s 超时)才会 fork
   PTY。secret 只放在新标签页 URL 的 `#fragment`(不发给反代/日志),页面 JS 读取后即清除。缺 secret/origin 时服务拒绝启动;
-  secret 单次有效(认证成功即作废)、120s 未用即退出、会话结束服务退出;再次点击会结束旧进程并换新 secret。启动命令会等待真正监听,绑定失败即报错。终端端口 7682;旧版无鉴权终端用的 7681 由网关 `PROXY_DENY_PORTS`(默认 7681)拒绝,覆盖已部署/已恢复 guest 里残留的旧进程。非回环预览入口必须 HTTPS(`NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1` 可显式自担风险放行明文)。终端页与租户预览同源的问题属 #7(预览域隔离),此处以单次 secret + frame-ancestors/no-store/no-referrer 缩小窗口。服务默认绑 127.0.0.1,Portal 因经 `/s/` 反代(宿主机经 guest IP 连入)显式传 0.0.0.0。
+  secret 单次有效(认证成功即作废)、120s 未用即退出、会话结束服务退出;再次点击会结束旧进程并换新 secret。启动命令会等待真正监听,绑定失败即报错。终端端口 7682;旧版无鉴权终端用的 7681 由网关 `PROXY_DENY_PORTS`(默认 7681)拒绝,覆盖已部署/已恢复 guest 里残留的旧进程。非回环预览入口必须 HTTPS(`NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1` 可显式自担风险放行明文)。终端页与租户预览同源的问题属 #7(预览域隔离):在此之前终端默认禁用,需在 Portal 设 `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 显式开启;开启后仍有单次 secret + frame-ancestors/no-store/no-referrer 缩小窗口。HTTPS 入口经控制面 `PROXY_BASE_URL`(启动校验)下发。7681 在网关始终被拒绝(`PROXY_DENY_PORTS` 只能追加)。脚本原子安装,就绪行须带本次 launchId。服务默认绑 127.0.0.1,Portal 因经 `/s/` 反代(宿主机经 guest IP 连入)显式传 0.0.0.0。
 - 真机验证:浏览器内 `uname` → `Linux`,PTY 双向交互经两层代理正常。
 
 > Portal 本地运行(无 NLB)时,`/api/cluster` 的 BFF 把空 `proxy_base` 回退为控制面地址

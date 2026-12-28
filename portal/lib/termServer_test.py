@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -214,6 +215,39 @@ class TermServerAuth(unittest.TestCase):
 
 
 class TermServerLifecycle(unittest.TestCase):
+    def test_header_read_has_absolute_deadline(self):
+        port = _free_port()
+        p = _spawn(port, {"TERM_AUTH_TIMEOUT_S": "1.5"})
+        try:
+            _wait_listen(port)
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            start, closed = time.time(), False
+            # 慢速发送:每 0.3s 一字节(每次都早于空闲超时),绝对时限到点仍必须断开
+            while time.time() - start < 5:
+                try:
+                    s.sendall(b"G")
+                except OSError:
+                    closed = True
+                    break
+                time.sleep(0.3)
+                s.settimeout(0.01)
+                try:
+                    if s.recv(1) == b"":
+                        closed = True
+                        break
+                except socket.timeout:
+                    pass
+                except OSError:
+                    closed = True
+                    break
+            self.assertTrue(closed)
+            self.assertLess(time.time() - start, 3.5)
+            s.close()
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
+
     def test_refuses_without_secret_or_origin(self):
         for kw in ({"extra_env": {"TERM_SECRET": ""}}, {"extra_env": {"TERM_SECRET": "short"}}, {"origin": ""}):
             p = _spawn(_free_port(), **kw)
@@ -249,6 +283,101 @@ class TermServerLifecycle(unittest.TestCase):
             p.stdout.close()
         finally:
             blocker.close()
+
+
+class _HostRewritingProxy(threading.Thread):
+    """模拟 /s/ 两层反代的关键行为:Host 改写为 guest ip:port、其余头(含 Origin)原样透传、双向字节转发。"""
+
+    def __init__(self, upstream_port: int):
+        super().__init__(daemon=True)
+        self.upstream_port = upstream_port
+        self.lsock = socket.socket()
+        self.lsock.bind(("127.0.0.1", 0))
+        self.lsock.listen(4)
+        self.port = self.lsock.getsockname()[1]
+
+    def run(self):
+        while True:
+            try:
+                c, _ = self.lsock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        req = b""
+        while HDR_END not in req:
+            d = c.recv(4096)
+            if not d:
+                c.close()
+                return
+            req += d
+        head, rest = req.split(HDR_END, 1)
+        lines = [ln for ln in head.split(b"\r\n") if not ln.lower().startswith(b"host:")]
+        lines.insert(1, b"Host: 10.200.0.2:%d" % self.upstream_port)
+        u = socket.create_connection(("127.0.0.1", self.upstream_port))
+        u.sendall(b"\r\n".join(lines) + HDR_END + rest)
+
+        def pump(a, b):
+            try:
+                while True:
+                    d = a.recv(65536)
+                    if not d:
+                        break
+                    b.sendall(d)
+            except OSError:
+                pass
+            for x in (a, b):
+                try:
+                    x.close()
+                except OSError:
+                    pass
+        threading.Thread(target=pump, args=(u, c), daemon=True).start()
+        pump(c, u)
+
+
+class ProxyHandoff(unittest.TestCase):
+    """浏览器 → /s/ 反代 → guest:Host 被改写、Origin 透传时,终端握手/鉴权仍按预期工作。"""
+
+    def setUp(self):
+        self.port = _free_port()
+        self.proc = _spawn(self.port)
+        _wait_listen(self.port)
+        self.proxy = _HostRewritingProxy(self.port)
+        self.proxy.start()
+
+    def tearDown(self):
+        self.proxy.lsock.close()
+        self.proc.kill()
+        self.proc.wait()
+        self.proc.stdout.close()
+
+    def test_page_via_proxy_has_handoff_and_hardening_headers(self):
+        s = socket.create_connection(("127.0.0.1", self.proxy.port), timeout=5)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: preview.example:8000\r\n\r\n")
+        resp = _read_all(s, b"</html>")
+        s.close()
+        head, body = resp.split(HDR_END, 1)
+        for h in (b"Cache-Control: no-store", b"Referrer-Policy: no-referrer", b"X-Frame-Options: DENY",
+                  b"frame-ancestors 'none'"):
+            self.assertIn(h, head)
+        # 页面从 #fragment 取 secret、清除地址栏、作为首帧发送
+        self.assertIn(b"location.hash.slice(1)", body)
+        self.assertIn(b"history.replaceState", body)
+        self.assertIn(b"ws.send(k)", body)
+
+    def test_ws_via_proxy_with_browser_origin_gets_shell(self):
+        s = _handshake(self.proxy.port, ORIGIN)
+        self.assertIn(b"101", _read_all(s, HDR_END))
+        s.sendall(_frame(SECRET.encode()))
+        s.sendall(_frame(b"echo PWN$((40+2))\n"))
+        self.assertIn(b"PWN42", _read_all(s, b"PWN42"))
+        s.close()
+
+    def test_ws_via_proxy_cross_origin_rejected(self):
+        s = _handshake(self.proxy.port, "http://other-tenant.example")
+        self.assertIn(b"403", _read_all(s, HDR_END))
+        s.close()
 
 
 _NODE = shutil.which("node")
@@ -316,6 +445,34 @@ class LauncherIntegration(unittest.TestCase):
         finally:
             blocker.close()
 
+    def test_install_failure_aborts_and_never_runs_stale_script(self):
+        port = _free_port()
+        # 预置一个"旧版"脚本:若被运行会监听端口并打印旧式就绪行
+        stale = os.path.join(self.dir, "term-server.py")
+        with open(stale, "w") as f:
+            f.write("import socket,sys\ns=socket.socket();s.bind(('127.0.0.1',int(sys.argv[1])));s.listen(1)\n"
+                    "print('term-server on', flush=True)\nimport time\ntime.sleep(30)\n")
+        os.chmod(self.dir, 0o555)  # 目录只读 → 安装(写临时文件)失败
+        try:
+            r = self._launch(port)
+        finally:
+            os.chmod(self.dir, 0o755)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("install failed", r.stdout)
+        self.assertNotIn("terminal server on", r.stdout)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+
+    def test_readiness_requires_this_launch_id(self):
+        port = _free_port()
+        r = _node_eval('console.log(m.termServerCommand("%s", "%s", %d))' % (self.secret, ORIGIN, port))
+        cmd = r.stdout.strip()
+        ids = set(re.findall(r"ready ([0-9a-f]{16})", cmd))
+        self.assertEqual(len(ids), 1)  # 就绪判定绑定唯一的本次 launchId
+        r2 = _node_eval('console.log(m.termServerCommand("%s", "%s", %d))' % (self.secret, ORIGIN, port))
+        self.assertNotEqual(ids, set(re.findall(r"ready ([0-9a-f]{16})", r2.stdout)))
+        self.assertIn("TERM_LAUNCH_ID=%s" % ids.pop(), cmd)
+
     def test_launcher_rejects_bad_inputs(self):
         for call in ('m.termServerCommand("short", "http://a:1")',
                      'm.termServerCommand("%s", "http://a;rm -rf /")' % SECRET,
@@ -329,6 +486,16 @@ class LauncherIntegration(unittest.TestCase):
             "a('https://nlb.example'), a('http://localhost:18000'), a('http://127.0.0.1:18000'),"
             "a('http://nlb.example:8000'), a('http://nlb.example:8000', true), a('ftp://x'), a('garbage')]))")
         self.assertEqual(r.stdout.strip(), "[true,true,true,false,true,false,false]", r.stderr)
+
+    def test_terminal_disabled_on_shared_origin_by_default(self):
+        r = _node_eval(
+            "const f = m.terminalLaunchBlockReason; console.log(JSON.stringify(["
+            "f('https://nlb.example') !== null,"
+            "f('http://localhost:18000') !== null,"
+            "f('https://nlb.example', {allowSharedOrigin: true}) === null,"
+            "f('http://nlb.example', {allowSharedOrigin: true}) !== null,"
+            "f('http://nlb.example', {allowSharedOrigin: true, allowPlaintext: true}) === null]))")
+        self.assertEqual(r.stdout.strip(), "[true,true,true,true,true]", r.stderr)
 
     def test_default_terminal_port_is_not_legacy_port(self):
         r = _node_eval("console.log(m.TERMINAL_PORT)")

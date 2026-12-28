@@ -98,10 +98,42 @@ NLB_HOSTNAME    = os.environ.get("NLB_HOSTNAME", "")
 # 无需 create 时预先声明(对齐 E2B/Fly"想暴露什么端口都行"的体验)。
 # 设为 0/false 则退回"仅 services 声明端口可暴露"的白名单模式(更安全,适合多租户生产)。
 ALLOW_ALL_PORTS = os.environ.get("ALLOW_ALL_PORTS", "1").lower() in ("1", "true")
-# 网关拒绝代理的端口(逗号分隔,空=不拦)。默认 7681:旧版 Portal 在 guest 内起的无鉴权 root PTY 终端
-# 监听该端口(Continuum #4),已部署/已休眠恢复的 guest 里可能仍在运行;新版终端改用 7682 + 鉴权。
-PROXY_DENY_PORTS = frozenset(
-    int(p) for p in os.environ.get("PROXY_DENY_PORTS", "7681").replace(" ", "").split(",") if p)  # 非法值直接启动报错(fail-closed)
+# 网关拒绝代理的端口。7681 永远保留:旧版 Portal 在 guest 内起的无鉴权 root PTY 终端监听该端口
+# (Continuum #4),已部署/已休眠恢复的 guest 里可能仍在运行;新版终端改用 7682 + 鉴权。
+# PROXY_DENY_PORTS(逗号分隔)只能在此基础上追加;非数字或越界(1-65535)直接启动报错(fail-closed)。
+LEGACY_TERMINAL_PORT = 7681
+
+
+def _parse_deny_ports(raw: str) -> frozenset[int]:
+    ports = {LEGACY_TERMINAL_PORT}
+    for item in raw.replace(" ", "").split(","):
+        if not item:
+            continue
+        port = int(item)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"PROXY_DENY_PORTS: port out of range: {item}")
+        ports.add(port)
+    return frozenset(ports)
+
+
+PROXY_DENY_PORTS = _parse_deny_ports(os.environ.get("PROXY_DENY_PORTS", ""))
+
+
+def _parse_proxy_base(raw: str) -> str:
+    """PROXY_BASE_URL:Portal 拼端口暴露链接用的前缀。只接受 https://host[:port] 或回环 http,
+    其余直接启动报错 —— 避免 secret/终端流量经非回环明文入口传输。"""
+    v = raw.strip().rstrip("/")
+    if not v:
+        return ""
+    u = urlparse(v)
+    ok_shape = u.hostname and not u.path and not u.query and not u.fragment and not u.username
+    if ok_shape and (u.scheme == "https" or
+                     (u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1"))):
+        return v
+    raise ValueError("PROXY_BASE_URL must be https://host[:port] (or http on loopback)")
+
+
+PROXY_BASE_URL = _parse_proxy_base(os.environ.get("PROXY_BASE_URL", ""))
 
 # 端口暴露鉴权(#5):EXPOSE_TOKEN 非空时,访问 /s/{id}/{port}/ 必须带该 token
 # (query ?token=xxx 或 Cookie sbx_token=xxx 或 Header X-Sbx-Token)。首次带 query token
@@ -640,8 +672,9 @@ def admin_cluster() -> tuple[int, dict]:
     """集群级信息,供 Portal 拼接端口暴露 URL。"""
     return 200, {
         "nlb_hostname": NLB_HOSTNAME,
-        # 端口暴露访问前缀:{prefix}/s/{sid}/{port}/;NLB 未配置时前端用相对路径。
-        "proxy_base": f"http://{NLB_HOSTNAME}" if NLB_HOSTNAME else "",
+        # 端口暴露访问前缀:{prefix}/s/{sid}/{port}/。优先用已校验的 PROXY_BASE_URL(https/回环);
+        # 否则沿用 NLB 明文入口(Portal 不会经非回环明文入口打开终端);都未配置时前端用相对路径。
+        "proxy_base": PROXY_BASE_URL or (f"http://{NLB_HOSTNAME}" if NLB_HOSTNAME else ""),
         # 任意端口模式:前端据此提供"输入任意端口打开"的入口,而非只列 declared 端口。
         "allow_all_ports": ALLOW_ALL_PORTS,
         # 端口暴露鉴权:非空则访问 URL 需附 ?token=。此接口本身要求 admin key,

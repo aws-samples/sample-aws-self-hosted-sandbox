@@ -22,7 +22,8 @@ PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7682
 ALLOWED_ORIGIN = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
 BIND = sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1"
 SECRET = os.environ.pop("TERM_SECRET", "").encode()  # pop:不让 bash 子进程继承
-AUTH_TIMEOUT_S = 10
+LAUNCH_ID = os.environ.pop("TERM_LAUNCH_ID", "")  # 启动器据此确认"就绪的是本次启动的进程"
+AUTH_TIMEOUT_S = float(os.environ.pop("TERM_AUTH_TIMEOUT_S", "10"))
 TTL_S = int(os.environ.pop("TERM_TTL_S", "120"))  # secret 有效期:超时未被使用 → 进程退出
 _used = False  # secret 单次有效:一旦有连接认证成功即作废
 _lock = threading.Lock()
@@ -103,9 +104,12 @@ def ws_recv_frames(conn, buf):
 def handle(conn):
     global _used
     req = b""
-    conn.settimeout(AUTH_TIMEOUT_S)  # 读请求头也要有时限
+    hdr_deadline = time.time() + AUTH_TIMEOUT_S  # 读请求头的绝对时限(非空闲超时),防慢速发送
     try:
         while b"\r\n\r\n" not in req:
+            left = hdr_deadline - time.time()
+            if left <= 0: conn.close(); return
+            conn.settimeout(left)
             c = conn.recv(4096)
             if not c: conn.close(); return
             req += c
@@ -219,7 +223,7 @@ def main():
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((BIND, PORT))
     s.listen(8)
-    print("term-server on", BIND, PORT, flush=True)
+    print("term-server on", BIND, PORT, "ready", LAUNCH_ID, flush=True)
 
     def _expire():
         with _lock:
@@ -251,7 +255,8 @@ export function newTermSecret(): string {
  * (如 http://nlb:8000),WS 握手 Origin 必须与之完全一致。重复启动会先结束旧进程,
  * 保证新 secret 生效。服务经 /s/ 反代访问,故显式绑 0.0.0.0(反代经 guest IP 连入)。
  * secret 单次有效、120s 内未使用即退出;会话结束服务即退出。命令会等待服务真正监听:
- * 绑定失败(端口占用等)时打印日志并以非零退出,不会假报成功。
+ * 绑定失败(端口占用等)时打印日志并以非零退出,不会假报成功。脚本先写临时文件再 mv 原子安装,
+ * 安装失败立即非零退出;就绪判定要求日志里出现本次 launchId,旧脚本/旧进程无法满足。
  */
 export function termServerCommand(secret: string, allowedOrigin: string, port = TERMINAL_PORT): string {
   if (!/^[A-Za-z0-9_-]{32,}$/.test(secret)) throw new Error("invalid terminal secret");
@@ -259,18 +264,25 @@ export function termServerCommand(secret: string, allowedOrigin: string, port = 
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid terminal port");
   const b64 = Buffer.from(TERM_PY, "utf-8").toString("base64");
   const py = "/usr/local/bin/python3";
+  const launchId = newTermSecret().slice(0, 16);  // 本次启动标识:就绪行必须带它,旧脚本/旧进程无法冒充
+  const tmp = `/tmp/.term-server.${launchId}.py`;
+  const log = `/tmp/term-${port}.log`;
   // 先结束旧 term-server(含旧版无鉴权进程):按 cmdline 以解释器路径开头精确匹配,不会误杀本 shell。
   const killOld =
     `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^${py} /tmp/term-server.py' && kill \${p#/proc/}; done 2>/dev/null; sleep 0.3; `;
   return (
-    `echo ${b64} | base64 -d > /tmp/term-server.py && ${killOld}` +
-    `rm -f /tmp/term-${port}.log; ` +
-    `(TERM_SECRET=${secret} setsid ${py} /tmp/term-server.py ${port} ${allowedOrigin} 0.0.0.0 ` +
-    `>/tmp/term-${port}.log 2>&1 &) ; ` +
+    // 原子安装:先写本次专用临时文件再 mv;任何一步失败即中止,绝不回退去跑旧脚本
+    `umask 077; ` +
+    `{ echo ${b64} | base64 -d > ${tmp} && mv -f ${tmp} /tmp/term-server.py; } || ` +
+    `{ rm -f ${tmp}; echo "terminal server install failed"; exit 1; }; ` +
+    killOld +
+    `rm -f ${log}; ` +
+    `(TERM_SECRET=${secret} TERM_LAUNCH_ID=${launchId} setsid ${py} /tmp/term-server.py ${port} ${allowedOrigin} 0.0.0.0 ` +
+    `>${log} 2>&1 &) ; ` +
     `for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do ` +
-    `grep -q 'term-server on' /tmp/term-${port}.log 2>/dev/null && break; sleep 0.25; done; ` +
-    `if grep -q 'term-server on' /tmp/term-${port}.log 2>/dev/null; then echo "terminal server on :${port}"; ` +
-    `else echo "terminal server failed to start:"; cat /tmp/term-${port}.log; exit 1; fi`
+    `grep -q 'ready ${launchId}' ${log} 2>/dev/null && break; sleep 0.25; done; ` +
+    `if grep -q 'ready ${launchId}' ${log} 2>/dev/null; then echo "terminal server on :${port}"; ` +
+    `else echo "terminal server failed to start:"; cat ${log}; exit 1; fi`
   );
 }
 
@@ -284,6 +296,28 @@ export const TERMINAL_PORT = 7682;
  * 终端 secret 与 PTY 流量都在该 origin 上传输,非本机回环必须 HTTPS/WSS。
  * 明文 HTTP 仅在回环(port-forward)放行;确需明文(自担风险)设 NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1。
  */
+/**
+ * 终端页目前与所有租户的预览页共用 /s/ 同一 origin:同源的预览页面(service worker、同源脚本)
+ * 可读取终端页 URL 中的一次性 secret。在提供独立终端 origin(Continuum #7)前默认禁用终端;
+ * 运维方确认风险后显式设 NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1 开启。
+ * 返回 null 表示允许启动,否则返回给用户看的原因。
+ */
+export function terminalLaunchBlockReason(
+  origin: string,
+  opts: { allowSharedOrigin?: boolean; allowPlaintext?: boolean } = {},
+): string | null {
+  if (!opts.allowSharedOrigin) {
+    return (
+      "终端默认禁用:终端页与租户预览共用同一 origin(/s/),同源预览页面(如 service worker)可窃取终端凭证。" +
+      "提供独立终端 origin 前,运维方确认风险后可在 Portal 环境设 NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1 开启。"
+    );
+  }
+  if (!terminalOriginAllowed(origin, opts.allowPlaintext)) {
+    return "终端需要 HTTPS(预览入口为明文 HTTP 且非本机回环);请在控制面设 PROXY_BASE_URL=https://…,或经 localhost port-forward 访问。";
+  }
+  return null;
+}
+
 export function terminalOriginAllowed(origin: string, allowPlaintext = false): boolean {
   let u: URL;
   try {

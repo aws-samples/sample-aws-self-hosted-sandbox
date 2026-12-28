@@ -1045,6 +1045,36 @@ class TestPortExposure(unittest.TestCase):
         finally:
             app._ensure_awake = old_wake
 
+    def test_deny_ports_parsing_keeps_legacy_terminal_port(self):
+        from sandbox_api import app
+        self.assertEqual(app._parse_deny_ports(""), frozenset({7681}))
+        self.assertEqual(app._parse_deny_ports("22, 8022"), frozenset({7681, 22, 8022}))  # 自定义不能移除 7681
+        for bad in ("7681;7682", "abc", "0", "65536", "-1"):
+            with self.assertRaises(ValueError, msg=bad):
+                app._parse_deny_ports(bad)
+
+    def test_proxy_base_url_validation(self):
+        from sandbox_api import app
+        self.assertEqual(app._parse_proxy_base(""), "")
+        self.assertEqual(app._parse_proxy_base("https://sbx.example.com/"), "https://sbx.example.com")
+        self.assertEqual(app._parse_proxy_base("https://sbx.example.com:8443"), "https://sbx.example.com:8443")
+        self.assertEqual(app._parse_proxy_base("http://localhost:18000"), "http://localhost:18000")
+        for bad in ("http://nlb.example.com", "ftp://x", "https://", "https://a/path", "https://u@a", "nlb.example"):
+            with self.assertRaises(ValueError, msg=bad):
+                app._parse_proxy_base(bad)
+
+    def test_admin_cluster_prefers_validated_proxy_base(self):
+        from sandbox_api import app
+        old = (app.PROXY_BASE_URL, app.NLB_HOSTNAME)
+        try:
+            app.NLB_HOSTNAME = "nlb.example"
+            app.PROXY_BASE_URL = ""
+            self.assertEqual(app.admin_cluster()[1]["proxy_base"], "http://nlb.example")
+            app.PROXY_BASE_URL = "https://sbx.example.com"
+            self.assertEqual(app.admin_cluster()[1]["proxy_base"], "https://sbx.example.com")
+        finally:
+            app.PROXY_BASE_URL, app.NLB_HOSTNAME = old
+
     @mock_aws
     def test_resolve_undeclared_port_forbidden_when_whitelist(self):
         """关闭 ALLOW_ALL_PORTS → 白名单模式,未声明端口 403。"""
