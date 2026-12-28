@@ -328,6 +328,9 @@ curl -s -X DELETE $BASE_URL/sandboxes/{id}
 # the service (fully public when EXPOSE_TOKEN is unset). Multi-tenant deployments must set EXPOSE_TOKEN and
 # treat it as a credential shared by all tenants; also consider ALLOW_ALL_PORTS=0 (only declared services ports,
 # everything denied when none are declared).
+# Response limits: HTTP responses are streamed in chunks; by default each response body is capped at 1 GiB and
+# each request at 900s total (WebSocket excluded). Exceeding a limit yields a 502 or a dropped connection
+# mid-response. Tunable via env vars (see docs/deploy.md Step 6.5).
 
 # Interactive Web Terminal: Portal detail page "Open Terminal" button starts a
 # PTY-over-WebSocket terminal in-guest (xterm.js) — no rootfs rebuild needed. The terminal has its own auth
