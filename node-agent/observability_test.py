@@ -514,6 +514,111 @@ class TestNodeAgentObservability(unittest.TestCase):
         self.assertFalse(source_dir.exists())
         self.assertFalse(real_dir.exists())
 
+    def test_resume_ignores_vsock_paths_embedded_in_snapshot(self):
+        # Continuum #3 (CWE-73): a hostile snapshot that embeds another
+        # sandbox's {SBX_BASE}/<id>/v.sock must not make resume unlink,
+        # bind-mount or symlink that sandbox's directory.
+        base = pathlib.Path(self.tmp.name)
+        victim_dir = base / "aaaa0001"
+        attacker_dir = base / "bbbb0002"
+        (attacker_dir / "snap").mkdir(parents=True)
+        victim_dir.mkdir()
+        victim_sock = victim_dir / "v.sock"
+        victim_sock.write_text("victim")
+        (attacker_dir / "rootfs.ext4").write_text("")
+        (attacker_dir / "snap" / "vm.snapshot").write_bytes(
+            b"\x00junk" + f"{victim_sock}".encode() + b"\x00"
+        )
+        (attacker_dir / "snap" / "vm.mem").write_bytes(b"\x00" * 16)
+        stale_link = attacker_dir / "v.sock"
+        os.symlink(str(victim_sock), str(stale_link))
+        launch_calls: list[dict] = []
+        fc_calls: list[tuple] = []
+
+        def fake_launch(sid, sock_name, mem_mib, **kwargs):
+            launch_calls.append(kwargs)
+            return 1234, str(attacker_dir / sock_name), ""
+
+        def fake_fc(sock, method, path, body=None, **kwargs):
+            fc_calls.append((method, path, body))
+            return {}
+
+        try:
+            with patch.object(self.main, "_record_snapshot_verification"), \
+                 patch.object(self.main, "_reserve_vcpus"), \
+                 patch.object(self.main, "_launch_vmm", side_effect=fake_launch), \
+                 patch.object(self.main, "_wait_sock", return_value=True), \
+                 patch.object(self.main, "_prepin_vmm"), \
+                 patch.object(self.main, "_setup_tap",
+                              return_value=("fctap77", "h", "172.18.77.2")), \
+                 patch.object(self.main, "_fc", side_effect=fake_fc), \
+                 patch.object(self.main, "_pin_vcpu_threads", return_value=[]):
+                self.main.op_resume({
+                    "id": "bbbb0002",
+                    "snapshot_local_path": str(attacker_dir / "snap"),
+                    "rootfs_path": str(attacker_dir / "rootfs.ext4"),
+                    "tap_idx": 77,
+                    "cpu": 1,
+                })
+
+            self.assertEqual(victim_sock.read_text(), "victim")
+            self.assertFalse(stale_link.is_symlink())
+            bind_dirs = launch_calls[0]["bind_dirs"]
+            self.assertNotIn(str(victim_dir), bind_dirs)
+            loads = [b for m, p, b in fc_calls if p == "/snapshot/load"]
+            self.assertEqual(
+                loads[0]["vsock_override"],
+                {"uds_path": f"{attacker_dir}/v.sock"},
+            )
+            self.assertEqual(
+                self.main._VMS["bbbb0002"]["owned_dirs"], [str(attacker_dir)]
+            )
+        finally:
+            self.main._VMS.pop("bbbb0002", None)
+
+    def test_recovered_owned_dirs_ignores_vsock_symlink(self):
+        base = pathlib.Path(self.tmp.name)
+        victim_dir = base / "cccc0003"
+        sandbox_dir = base / "dddd0004"
+        warm_dir = base / "warm-dddd"
+        for path in (victim_dir, sandbox_dir, warm_dir):
+            path.mkdir()
+        os.symlink(str(victim_dir / "v.sock"), str(sandbox_dir / "v.sock"))
+        (sandbox_dir / "runtime.json").write_text(
+            '{"version": 1, "owned_dirs": ["%s", "%s"]}'
+            % (sandbox_dir, warm_dir)
+        )
+        self.assertEqual(
+            self.main._recovered_owned_dirs(str(sandbox_dir)),
+            sorted([str(sandbox_dir), str(warm_dir)]),
+        )
+
+    def test_resume_after_restart_keeps_runtime_json_ownership(self):
+        # Suspended warm-claimed sandbox, node-agent restarted (_VMS empty):
+        # the next resume must not drop the warm source from runtime.json.
+        base = pathlib.Path(self.tmp.name)
+        sandbox_dir = base / "eeee0005"
+        warm_dir = base / "warm-eeee"
+        (sandbox_dir / "snap").mkdir(parents=True)
+        warm_dir.mkdir()
+        (sandbox_dir / "runtime.json").write_text(
+            '{"version": 1, "owned_dirs": ["%s", "%s"]}'
+            % (sandbox_dir, warm_dir)
+        )
+        try:
+            self.main._register_resumed_vm(
+                "eeee0005",
+                {"state": "running", "pid": None, "tap": "",
+                 "dir": str(sandbox_dir)},
+                str(sandbox_dir / "snap"),
+            )
+            self.assertEqual(
+                self.main._load_runtime_metadata("eeee0005")["owned_dirs"],
+                sorted([str(sandbox_dir), str(warm_dir)]),
+            )
+        finally:
+            self.main._VMS.pop("eeee0005", None)
+
     def test_warm_resume_rejects_active_snapshot_source(self):
         source_dir = pathlib.Path(self.tmp.name) / "warm-active"
         (source_dir / "snap").mkdir(parents=True)

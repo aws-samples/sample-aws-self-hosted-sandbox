@@ -606,6 +606,11 @@ FC 官方文档印证:"Guest network connectivity is not guaranteed to be preser
 - **修复**（`node-agent/main.py`）：新增 `_vsock_uds_in_snapshot()`，直接从 `vm.snapshot` 二进制里正则扫出**固化的真实 UDS 路径**，
   并入 resume 前的清理集合（冷建/暖池两种来源统一覆盖）。已用真机快照验证正则能抠出 `…/warm-xxxx/v.sock`；修复后该错误不再出现。
 - **验证闭环**：故意在固化 warm 路径植入 stale socket → 旧代码必失败；新代码自动清理该路径，错误消失（越过 vsock 阶段）。
+- **后续替换（安全修复，Continuum #3 / CWE-73）**：从快照字节解析宿主路径不可信（guest 可控寄存器字节或存储篡改可植入
+  其他沙盒的 `{SBX_BASE}/<id>/v.sock`，导致删除/劫持他人 socket、destroy 时 rmtree 他人目录）。`_vsock_uds_in_snapshot()`
+  已删除：resume 改为在 `/snapshot/load` 传 `vsock_override` 把 UDS 固定为 `{SBX_BASE}/{sid}/v.sock`（与模板创建一致），
+  只清理本沙盒的 `v.sock`；额外 bind 目录只取节点自己记录的 `owned_dirs`（`_VMS` / runtime.json）；
+  `_recovered_owned_dirs()` 不再跟随 `v.sock` symlink，只读 runtime.json。
 
 ### ⚠️ 修复 2：resume 并发限流（避免单卷 EBS 被 merge I/O 打爆）
 - **量化实测**（同一批 47 个冷沙盒，先全 suspend 再按不同并发 resume，300s 超时，单块 1000MB/s gp3）：
@@ -632,7 +637,7 @@ FC 官方文档印证:"Guest network connectivity is not guaranteed to be preser
   更新 `node`、置回 `suspended` 并触发 resume（可复用 `migrate` 能力）。这是 EBS detach/attach 编排 + reconciler 的衔接。
 
 ### 本轮落地的代码改动
-- `node-agent/main.py`：`_vsock_uds_in_snapshot()` + resume 清理集合并入固化 UDS 路径。
+- `node-agent/main.py`：`_vsock_uds_in_snapshot()` + resume 清理集合并入固化 UDS 路径（已被上文 `vsock_override` 方案取代）。
 - `sandbox-api/app.py`：`RESUME_CONCURRENCY` 信号量（默认 12）限流 resume。
 - 两项均随新镜像部署、真机回归通过。
 

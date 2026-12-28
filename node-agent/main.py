@@ -1907,6 +1907,9 @@ def _register_resumed_vm(sid: str, vm: dict, snap_dir: str) -> None:
         path for path in (sandbox_dir, source_dir)
         if path is not None
     }
+    # After a node-agent restart a suspended warm-claimed sandbox is absent
+    # from _VMS; keep the warm source recorded in runtime.json as well.
+    owned_dirs.update(_node_owned_dirs(sid))
     with _LOCK:
         # A warm-claimed sandbox can later suspend into real_id/snap and
         # resume again. That second resume no longer exposes warm_id through
@@ -2483,29 +2486,22 @@ def _merge_diff_into_base(base_mem: str, diff_mem: str, merged: str) -> None:
         os.fsync(fm.fileno())
 
 
-def _vsock_uds_in_snapshot(snapshot_path: str) -> list[str]:
-    """
-    从 Firecracker 的 vm.snapshot 里解析出【固化的 vsock host UDS 路径】。
+def _node_owned_dirs(sid: str) -> list[str]:
+    """本节点为 sid 记录过的目录(内存 _VMS ∪ runtime.json),绝不取自快照内容。
 
-    为什么需要:load 时 FC 会绑定快照里写死的那个 UDS 路径,不是我们约定的路径。
-    暖池领取(claim)的沙盒,快照固化的是【暖池源目录】的 v.sock
-    (如 {SBX_BASE}/warm-xxxx/v.sock),≠ 本沙盒 sid 目录。若那个路径残留 stale
-    socket(上次失败的 FC 尝试留下的),bind 报 "Address in use (os error 98)"
-    → resume 必失败。仅按 sid/dirname 猜路径清不掉它(实测 bug)。
-    故直接从快照里把真实路径抠出来清理,冷建/暖池两种来源统一覆盖。
-
-    快照是 bincode 二进制,但 UDS 路径以可读字符串内嵌,按 SBX_BASE 前缀正则扫描即可。
+    warm claim 后的再次 resume:快照里的 drive 路径仍指向 warm 源目录,需把它
+    bind 进 jail;但这类目录只能来自节点自己写下的归属记录(_register_resumed_vm),
+    不能从(可能被 guest 或存储篡改的)vm.snapshot 字节里解析,否则可指向别的沙盒。
     """
-    try:
-        with open(snapshot_path, "rb") as f:
-            blob = f.read()
-    except OSError:
-        return []
-    pat = re.escape(SBX_BASE.encode()) + rb"/([A-Za-z0-9._\-]+)/v\.sock"
-    # 快照文件可能来自 S3(不完全可信):目录段必须是合法沙盒 id,拒绝 "." / ".." 之类,
-    # 否则后续 os.remove / os.symlink 会作用到 SBX_BASE 之外。
-    owners = {m.decode("ascii", "ignore") for m in re.findall(pat, blob)}
-    return sorted(f"{SBX_BASE}/{o}/v.sock" for o in owners if _SANDBOX_ID_RE.fullmatch(o))
+    with _LOCK:
+        recorded = list((_VMS.get(sid) or {}).get("owned_dirs") or [])
+    recorded.extend(_load_runtime_metadata(sid).get("owned_dirs") or [])
+    result: list[str] = []
+    for path in recorded:
+        managed = _managed_sandbox_dir(str(path))
+        if managed and managed not in result:
+            result.append(managed)
+    return result
 
 
 def _existing_resume_result(sid: str, snap_dir: str = "") -> dict | None:
@@ -2616,19 +2612,12 @@ def _op_resume_impl(body: dict) -> dict:
     os.makedirs(d, exist_ok=True)
 
     # 快照来源目录:暖池 claim 时 snap_dir=SBX_BASE/{warm_id}/snap,其父目录
-    # (warm_id 目录)是快照固化的 vsock UDS 所在(v.sock 路径写死在快照里,
-    # load 时 FC 会重新绑定它)。当 sid(real_id)≠ 快照来源 id 时,vsock 仍绑
-    # 在来源目录,需清理来源目录的 v.sock,并在 sid 目录建 symlink 供 exec 用。
+    # (warm_id 目录)含快照引用的 rootfs/内存文件,需 bind 进 jail。
+    # vsock 一律用 vsock_override 绑到 {d}/v.sock(与 op_create_from_template 一致),
+    # 不再从 vm.snapshot 字节里解析 UDS 路径:快照内容不可信(guest 可控寄存器字节/
+    # 存储篡改),解析出的路径可能属于同节点其他沙盒(CWE-73)。
     src_dir = os.path.dirname(snap_dir)
-    guessed_vsock = f"{src_dir}/v.sock"
-    # 权威来源:直接从快照里抠出固化的 vsock UDS 路径。warm claim 后再次
-    # suspend 时，snap_dir 已是 real_id/snap，但设备仍绑定 warm_id/v.sock；
-    # 只按 snap_dir 推测会漏建 real_id -> warm_id symlink，导致 resume 后 exec 失联。
-    snapshot_vsocks = _vsock_uds_in_snapshot(f"{snap_dir}/vm.snapshot")
-    vsock_bound = snapshot_vsocks[0] if snapshot_vsocks else guessed_vsock
-    # 合并成待清理集合，避免 load 时因残留 socket 报 Address in use。
-    stale_vsocks = {f"{d}/v.sock", vsock_bound}
-    stale_vsocks.update(snapshot_vsocks)
+    vsock_path = f"{d}/v.sock"
 
     # rootfs 准备:方案C 下 rootfs 就在状态 EBS 的 {sid}/rootfs.ext4(随卷迁移,含装的软件)。
     # 回退:本地已有→直接用;快照目录里有→复制;都没有→基础镜像 CoW。
@@ -2666,17 +2655,15 @@ def _op_resume_impl(body: dict) -> dict:
 
     # resume 前清理旧 vsock socket(快照含 vsock 设备,残留的 v.sock 会导致
     # "Address in use" → snapshot load 失败)。这是 Firecracker 快照恢复已知坑。
-    # 清理集合含:sid 目录、目录约定路径、以及从快照抠出的固化真实路径(暖池来源)。
-    for stale in stale_vsocks:
-        try:
-            os.remove(stale)
-        except FileNotFoundError:
-            pass
+    # 只清理本沙盒自己的 v.sock(旧版本可能留下指向 warm 源的 symlink,一并删)。
+    try:
+        os.remove(vsock_path)
+    except FileNotFoundError:
+        pass
 
     runtime_bind_dirs = [d, src_dir]
-    for path in stale_vsocks:
-        managed = _managed_sandbox_dir(os.path.dirname(path))
-        if managed:
+    for managed in _node_owned_dirs(sid):
+        if managed not in runtime_bind_dirs and os.path.isdir(managed):
             runtime_bind_dirs.append(managed)
     snapshot_mem_mib = max(
         1,
@@ -2703,11 +2690,10 @@ def _op_resume_impl(body: dict) -> dict:
     # 快照本身已含 vsock 设备配置（含 host UDS 路径 v.sock）。load 时 Firecracker
     # 会自动重建 vsock 并绑定该 UDS；若旧 v.sock 文件残留会导致
     # "Address in use (os error 98)" → 必须先删旧 socket 文件。
-    for stale in stale_vsocks:
-        try:
-            os.remove(stale)
-        except FileNotFoundError:
-            pass
+    try:
+        os.remove(vsock_path)
+    except FileNotFoundError:
+        pass
 
     # 先重建 tap,再 load 快照。
     # 顺序关键:snapshot/load(resume_vm=True) 会立即恢复快照里保存的网络设备并
@@ -2728,6 +2714,7 @@ def _op_resume_impl(body: dict) -> dict:
             },
             "track_dirty_pages": True,
             "resume_vm": True,
+            "vsock_override": {"uds_path": vsock_path},
         })
         dt = time.monotonic() - t0
         pinned = _pin_vcpu_threads(sid, pid)
@@ -2765,16 +2752,7 @@ def _op_resume_impl(body: dict) -> dict:
             pass  # 转正失败不影响本次已 resume 成功的 VM;下轮 suspend 会降级 Full 兜底
 
     # 注:tap 已在 snapshot/load 之前重建(见上,顺序关键,避免 Resource busy)。
-    # 暖池 claim(sid=real_id ≠ 快照来源):FC 已把 vsock 绑到来源目录的
-    # v.sock(快照固化路径),但 exec 按 sid 目录找 {d}/v.sock。建 symlink 让
-    # exec 的 vsock 主通道能连上,否则 exec 掉到 SSH 兜底甚至失败。
-    if os.path.abspath(vsock_bound) != os.path.abspath(f"{d}/v.sock"):
-        try:
-            if os.path.lexists(f"{d}/v.sock"):
-                os.remove(f"{d}/v.sock")
-            os.symlink(vsock_bound, f"{d}/v.sock")
-        except OSError:
-            pass
+    # vsock 已由 vsock_override 直接绑到 {d}/v.sock,无需再建 symlink。
 
     resumed_vm = {
         "state":   "running",
@@ -3742,15 +3720,19 @@ def start_heartbeat_loop() -> None:
 # ---------- 启动自恢复(P0-1:重建 _VMS,防重启后状态漂移) ----------
 
 def _recovered_owned_dirs(sandbox_dir: str) -> list[str]:
-    """Infer warm-source ownership from the recovered vsock symlink."""
+    """Recover warm-source ownership from node-written runtime.json only.
+
+    Never follow the v.sock symlink: older releases pointed it at a path parsed
+    from vm.snapshot, which a hostile guest could steer at another sandbox's
+    directory, turning destroy into a cross-sandbox rmtree.
+    """
     owned = {_managed_sandbox_dir(sandbox_dir)}
-    vsock = os.path.join(sandbox_dir, "v.sock")
-    if os.path.islink(vsock):
-        source_dir = _managed_sandbox_dir(
-            os.path.dirname(os.path.realpath(vsock))
-        )
-        if source_dir:
-            owned.add(source_dir)
+    try:
+        metadata = _load_runtime_metadata(os.path.basename(sandbox_dir))
+    except Exception:
+        metadata = {}
+    for path in metadata.get("owned_dirs") or []:
+        owned.add(_managed_sandbox_dir(str(path)))
     return sorted(path for path in owned if path)
 
 
@@ -3815,9 +3797,9 @@ def _recover_vms() -> int:
                         str(runtime.get("unit", ""))
                         if runtime.get("active") else ""
                     ),
-                    # Warm-claimed VMs keep a symlink to the snapshot source
-                    # vsock. Recover that source directory so a later destroy
-                    # still removes all locally-owned state after restart.
+                    # Warm-claimed VMs own their snapshot source directory.
+                    # Recover it from runtime.json so a later destroy still
+                    # removes all locally-owned state after restart.
                     "owned_dirs": sorted(set(
                         _recovered_owned_dirs(d)
                         + [
