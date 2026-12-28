@@ -2,6 +2,13 @@
 #
 # 架构：
 #   /workspace  = JuiceFS 客户端在 guest 内运行，数据落 S3，元数据落 ElastiCache Redis
+#
+# 隔离(Continuum #2 / CWE-653)：这里的 Redis/桶是共享基础设施，绝不下发给 guest。
+#   node-agent 只给 guest 注入"本沙盒专属卷"的 rediss:// 元数据 URL(带 AUTH 口令)，
+#   来源是宿主上的 {JUICEFS_VOLUME_DIR}/{sandbox_id}.url，由宿主侧 provisioner 为每个
+#   租户/沙盒单独 format 的卷(独立元数据引擎 + 独立 S3 前缀/凭据)。没有该文件就不挂。
+#   Redis ACL 无法按 DB 号隔离，所以租户间不能共用同一个 Redis 元数据引擎。
+#   详见 docs/deploy.md「JuiceFS 安全配置」。
 #   快照只含 vm.mem + vm.snapshot（不含 rootfs/workspace 磁盘）
 #   跨机 resume 后 JuiceFS 自动重连 S3（无需复制磁盘文件）
 #
@@ -65,7 +72,8 @@ resource "aws_security_group" "juicefs_redis" {
     from_port = 6379
     to_port   = 6379
     protocol  = "tcp"
-    # 只允许 .metal 节点子网访问（guest 内 JuiceFS client 通过 TAP 走宿主 IP）
+    # guest 流量 MASQUERADE 成宿主 IP，SG 区分不了 guest 与宿主；
+    # 访问控制靠 AUTH(auth_token)+TLS，且该口令从不进入 guest。
     cidr_blocks = [data.aws_vpc.cluster.cidr_block]
   }
 
@@ -92,9 +100,17 @@ resource "aws_elasticache_replication_group" "juicefs" {
   security_group_ids         = [aws_security_group.juicefs_redis[0].id]
   at_rest_encryption_enabled = true
   transit_encryption_enabled = true # 生产默认开启（防同 VPC 旁路窃听 /workspace 元数据）
-  # 注：开启 TLS 后 JuiceFS mount 命令需加 --tls 参数，且节点需信任 ElastiCache 证书
+  # Redis AUTH：没有口令的连接一律拒绝（guest 经 NAT 能连到这个端口）。
+  # 客户端用 rediss://:<token>@<endpoint>:6379/<db>。
+  auth_token = random_password.juicefs_redis_auth[0].result
 
   tags = { Project = "claude-sbx-poc" }
+}
+
+resource "random_password" "juicefs_redis_auth" {
+  count   = var.enable_juicefs ? 1 : 0
+  length  = 48
+  special = false # ElastiCache auth_token 不允许 @ " / 等字符
 }
 
 # ---------- node-agent IAM：加 JuiceFS S3 访问权限 ----------
@@ -126,10 +142,10 @@ resource "kubernetes_config_map" "juicefs" {
     name      = "juicefs-config"
     namespace = kubernetes_namespace.sandbox_system.metadata[0].name
   }
+  # 不放共享 Redis URL/桶：node-agent 不会把它们下发给 guest，按沙盒卷见 JUICEFS_VOLUME_DIR。
   data = {
     JUICEFS_ENABLED    = "true"
-    JUICEFS_BUCKET     = aws_s3_bucket.juicefs[0].id
-    JUICEFS_REDIS_ADDR = "redis://${aws_elasticache_replication_group.juicefs[0].primary_endpoint_address}:6379/1"
+    JUICEFS_VOLUME_DIR = "/etc/sbx/juicefs-volumes"
     AWS_REGION         = var.region
   }
 }
@@ -142,4 +158,10 @@ output "juicefs_bucket" {
 
 output "juicefs_redis_endpoint" {
   value = var.enable_juicefs ? aws_elasticache_replication_group.juicefs[0].primary_endpoint_address : "disabled"
+}
+
+# 仅供宿主侧 provisioner / 运维使用，绝不能写进 guest 的 cmdline 或 rootfs。
+output "juicefs_redis_auth_token" {
+  value     = var.enable_juicefs ? random_password.juicefs_redis_auth[0].result : ""
+  sensitive = true
 }

@@ -54,15 +54,10 @@ ip link set eth0 up 2>/dev/null || true
 ip route add default via 172.18.1.1 2>/dev/null || true
 echo "nameserver 8.8.8.8" > /etc/resolv.conf
 
-# JuiceFS workspace 挂载（boot_args 注入 JFS_REDIS/JFS_BUCKET）
-if [ -n "${JFS_REDIS:-}" ] && [ -n "${JFS_BUCKET:-}" ]; then
-  JFS_NAME="${JFS_NAME:-sbxfs}"
-  AWS_REGION="${AWS_REGION:-us-east-1}"
-  juicefs format --storage s3 \
-    --bucket "https://${JFS_BUCKET}.s3.${AWS_REGION}.amazonaws.com" \
-    "${JFS_REDIS}" "${JFS_NAME}" 2>/dev/null || true
+# JuiceFS workspace 挂载（boot_args 只注入本沙盒专属卷 JFS_META;卷由宿主侧预先 format）
+if [ -n "${JFS_META:-}" ]; then
   mkdir -p /workspace /var/jfscache
-  juicefs mount "${JFS_REDIS}" /workspace \
+  juicefs mount "${JFS_META}" /workspace \
     --writeback --cache-dir /var/jfscache \
     --cache-size 10240 --buffer-size 1024 -d 2>/dev/null \
     || echo "[sbxinit] JuiceFS mount failed, no /workspace"

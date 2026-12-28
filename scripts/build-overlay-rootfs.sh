@@ -3,9 +3,11 @@
 #
 # 与 build-min-rootfs.sh 的区别:
 #   - rootfs 内装 juicefs 客户端 + fuse
-#   - sbxinit 改为: 配网 → juicefs mount /persist(连共享 Redis + S3) →
+#   - sbxinit 改为: 配网 → juicefs mount /persist(本沙盒专属卷) →
 #     overlay 合并(lower=只读基础根 / upper=/persist/upper) → pivot_root → sshd + 心跳
-#   - guest 通过内核 cmdline 读 JFS_REDIS / JFS_BUCKET / JFS_NAME / AWS 凭据(node-agent 注入)
+#   - guest 只从内核 cmdline 读 JFS_META(node-agent 注入,仅属于本沙盒的 rediss:// + AUTH
+#     元数据 URL)。卷由宿主侧 provisioner 预先 format(独立元数据库 + 独立 S3 前缀/凭据),
+#     guest 不 format、不拿共享 Redis/桶/AWS 凭据(见 docs/deploy.md「JuiceFS 安全配置」)
 #
 # 产出 overlay-rootfs.tar.gz 上传 S3,供节点拉取。
 # 用法: bash scripts/build-overlay-rootfs.sh <s3-bucket>
@@ -46,21 +48,14 @@ fi
 echo "nameserver 169.254.169.253" > /etc/resolv.conf 2>/dev/null
 echo "nameserver 8.8.8.8" >> /etc/resolv.conf 2>/dev/null
 
-# --- 从 cmdline 读 JuiceFS 参数 + AWS 凭据 ---
-JFS_REDIS=\$(cat /proc/cmdline | tr ' ' '\n' | sed -n 's/^JFS_REDIS=//p')
-JFS_BUCKET=\$(cat /proc/cmdline | tr ' ' '\n' | sed -n 's/^JFS_BUCKET=//p')
-JFS_NAME=\$(cat /proc/cmdline | tr ' ' '\n' | sed -n 's/^JFS_NAME=//p')
-export AWS_ACCESS_KEY_ID=\$(cat /proc/cmdline | tr ' ' '\n' | sed -n 's/^AWS_AK=//p')
-export AWS_SECRET_ACCESS_KEY=\$(cat /proc/cmdline | tr ' ' '\n' | sed -n 's/^AWS_SK=//p')
-export AWS_REGION=us-east-1
+# --- 从 cmdline 读本沙盒专属卷的元数据 URL(含口令,不要打印) ---
+JFS_META=\$(cat /proc/cmdline | tr ' ' '\n' | sed -n 's/^JFS_META=//p')
 
 OVERLAY_OK=0
-if [ -n "\$JFS_REDIS" ] && [ -n "\$JFS_BUCKET" ] && [ -n "\$JFS_NAME" ]; then
-  log "juicefs mount: name=\$JFS_NAME redis=\$JFS_REDIS"
+if [ -n "\$JFS_META" ]; then
+  log "juicefs mount: per-sandbox volume"
   mkdir -p /persist
-  # format 幂等(已 format 会跳过);再 mount
-  juicefs format --storage s3 --bucket "\$JFS_BUCKET" "\$JFS_REDIS" "\$JFS_NAME" > /dev/console 2>&1
-  juicefs mount "\$JFS_REDIS" /persist -d --no-usage-report > /dev/console 2>&1
+  juicefs mount "\$JFS_META" /persist -d --no-usage-report > /dev/console 2>&1
   # 等挂载就绪
   i=0; while [ \$i -lt 20 ]; do mountpoint -q /persist && break; i=\$((i+1)); sleep 0.5; done
   if mountpoint -q /persist; then
