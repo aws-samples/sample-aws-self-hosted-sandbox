@@ -80,10 +80,15 @@ test("both headers present: both must pass", () => {
   );
 });
 
-test("script credential headers count as same-origin evidence (value is checked by checkAuth)", () => {
-  assert.equal(checkRequest(H({ host: "127.0.0.1:3000", "x-portal-token": "t" })), null);
-  assert.equal(checkRequest(H({ host: "127.0.0.1:3000", authorization: "Bearer t" })), null);
-  // 但不能压过浏览器给出的跨站信号
+test("script credential counts as same-origin evidence only when checkAuth verified it", () => {
+  const h = H({ host: "127.0.0.1:3000", "x-portal-token": "t" });
+  assert.equal(checkRequest(h, "http:", undefined, true), null);
+  // 头存在但未被校验(例如 cookie 兜底放行时带了无效凭据头)→ 不算证据
+  assert.equal(checkRequest(h)?.status, 403);
+  assert.equal(checkRequest(H({ host: "127.0.0.1:3000", authorization: "Bearer bad" }))?.status, 403);
+  // 已验证的凭据也不能压过浏览器给出的跨站信号
   assert.equal(
-    checkRequest(H({ host: "127.0.0.1:3000", "x-portal-token": "t", "sec-fetch-site": "cross-site" }))?.status, 403);
+    checkRequest(H({ host: "127.0.0.1:3000", "x-portal-token": "t", "sec-fetch-site": "cross-site" }), "http:", undefined, true)?.status,
+    403,
+  );
 });

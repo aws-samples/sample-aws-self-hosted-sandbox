@@ -20,7 +20,7 @@ export interface Rejection {
  *  4. 必须有正向同源证据,缺失则拒绝(fail closed),三者之一:
  *     Sec-Fetch-Site: same-origin;匹配的 Origin;自定义头 X-Portal-Request(UI 经 apiFetch 总是携带,
  *     跨站页面带它必须先过 CORS 预检而 BFF 不响应预检);脚本凭据头 X-Portal-Token / Authorization
- *     (同样是自定义头,值由 checkAuth 校验)。纯 http 的自定义主机名(如 portal.lan)
+ *     ——仅当 checkAuth 确实用该头里的凭据放行时才算(credentialVerified);无效凭据头加有效 cookie 不算证据。纯 http 的自定义主机名(如 portal.lan)
  *     浏览器不发 Sec-Fetch-Site,同源 GET 也不带 Origin,靠自定义头放行。
  *     curl 等非浏览器客户端加 `-H 'X-Portal-Request: 1'`。
  */
@@ -28,6 +28,7 @@ export function checkRequest(
   headers: Headers,
   protocol: string = "http:",
   extraAllowedHosts: string | undefined = process.env.PORTAL_ALLOWED_HOSTS,
+  credentialVerified: boolean = false,
 ): Rejection | null {
   const host = (headers.get("host") || "").trim();
   if (!hostAllowed(host, extraAllowedHosts)) {
@@ -36,10 +37,7 @@ export function checkRequest(
 
   const site = headers.get("sec-fetch-site");
   const origin = headers.get("origin");
-  const custom =
-    headers.get("x-portal-request") === "1" ||
-    headers.has("x-portal-token") ||
-    headers.has("authorization");
+  const custom = headers.get("x-portal-request") === "1" || credentialVerified;
   if (site === null && origin === null && !custom) {
     return { status: 403, error: "forbidden: missing same-origin evidence" };
   }

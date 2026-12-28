@@ -22,7 +22,12 @@ export function guarded<C = unknown>(
       process.env.PORTAL_ALLOWED_HOSTS,
     );
     if (!auth.ok) return reject(auth.status, auth.error);
-    const rejection = checkRequest(req.headers, new URL(req.url).protocol);
+    const rejection = checkRequest(
+      req.headers,
+      new URL(req.url).protocol,
+      process.env.PORTAL_ALLOWED_HOSTS,
+      auth.via === "credential",
+    );
     if (rejection) return reject(rejection.status, rejection.error);
     return handler(req, ctx);
   };

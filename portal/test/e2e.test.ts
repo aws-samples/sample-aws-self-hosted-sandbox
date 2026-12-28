@@ -226,6 +226,8 @@ test("authenticated session without same-origin evidence / cross-site / navigati
   const cases: Array<[string, string, string, Record<string, string>, string | undefined, number[]]> = [
     ["no evidence GET", "GET", "/api/stats", {}, undefined, [403]],
     ["no evidence download GET", "GET", `/api/sandboxes/${ID}/files?path=/etc/passwd`, {}, undefined, [403]],
+    ["cookie + invalid x-portal-token, no other evidence", "GET", `/api/sandboxes/${ID}/files?path=/etc/passwd`, { "x-portal-token": "wrong" }, undefined, [403]],
+    ["cookie + invalid Bearer, no other evidence", "POST", `/api/sandboxes/${ID}/exec`, { authorization: "Bearer wrong", ...jsonCT }, '{"cmd":"id"}', [403]],
     ["no evidence POST json", "POST", "/api/sandboxes", jsonCT, create, [403]],
     ["navigation (none) download GET", "GET", `/api/sandboxes/${ID}/files?path=/etc/passwd`, { "sec-fetch-site": "none" }, undefined, [403]],
     ["cross-site download GET", "GET", `/api/sandboxes/${ID}/files?path=/etc/passwd`, { "sec-fetch-site": "cross-site" }, undefined, [401, 403]],
@@ -285,6 +287,19 @@ test("invalid / encoded sandbox IDs are rejected at the BFF and never reach upst
     }
   }
   assert.equal(forwarded(), before, `upstream saw: ${JSON.stringify(seen.slice(before))}`);
+});
+
+test("/api/events: an empty or invalid id is rejected, omission still works", async () => {
+  const cookie = await sessionCookie();
+  const before = forwarded();
+  for (const q of ["?id=", "?id=&limit=5", "?limit=5&id=", "?id=%20", "?id=zzzz"]) {
+    const r = await call("GET", `/api/events${q}`, { cookie, ...same });
+    assert.equal(r.status, 400, q);
+  }
+  assert.equal(forwarded(), before);
+  assert.equal((await call("GET", "/api/events?limit=5", { cookie, ...same })).status, 200);
+  assert.equal((await call("GET", "/api/events", { cookie, ...same })).status, 200);
+  assert.deepEqual(seen.slice(before).map((x) => x.url), ["/admin/events?limit=5", "/admin/events?limit=100"]);
 });
 
 test("valid ID requests with same-origin evidence are forwarded with the admin key", async () => {

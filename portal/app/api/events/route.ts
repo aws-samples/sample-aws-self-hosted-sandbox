@@ -5,7 +5,8 @@ import { guarded, rejectBadId } from "../_lib/guard";
 export const GET = guarded(async (req) => {
   const { searchParams } = new URL(req.url);
   const id = searchParams.get("id");
-  if (id) {
+  // 只要带了 id 参数(哪怕为空)就必须合法;不带才走不过滤的全量查询。
+  if (id !== null) {
     const bad = rejectBadId(id);
     if (bad) return bad;
   }
