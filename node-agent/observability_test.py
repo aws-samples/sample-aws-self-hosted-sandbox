@@ -110,6 +110,8 @@ class TestNodeAgentObservability(unittest.TestCase):
             patch.object(
                 self.main, "_host_control", side_effect=fake_host_control
             ),
+            patch.object(self.main, "_firecracker_compatible",
+                         return_value=True),
         ):
             pid, socket_path, unit = self.main._launch_vmm(
                 sandbox_id,
@@ -614,27 +616,28 @@ class TestNodeAgentObservability(unittest.TestCase):
         for path in (victim_dir, sandbox_dir, warm_dir):
             path.mkdir()
         os.symlink(str(victim_dir / "v.sock"), str(sandbox_dir / "v.sock"))
+        # Legacy v1 extras are unprovable: quarantined, never trusted.
         (sandbox_dir / "runtime.json").write_text(
-            '{"version": 1, "owned_dirs": ["%s", "%s"]}'
-            % (sandbox_dir, warm_dir)
+            '{"version": 1, "owned_dirs": ["%s", "%s", "%s"]}'
+            % (sandbox_dir, warm_dir, victim_dir)
         )
-        self.assertEqual(
-            self.main._recovered_owned_dirs(str(sandbox_dir)),
-            sorted([str(sandbox_dir), str(warm_dir)]),
-        )
+        try:
+            self.assertEqual(
+                self.main._recovered_owned_dirs(str(sandbox_dir)),
+                [str(sandbox_dir)],
+            )
+        finally:
+            self.main._remove_ownership("dddd0004")
 
-    def test_resume_after_restart_keeps_runtime_json_ownership(self):
+    def test_resume_after_restart_keeps_ledger_ownership(self):
         # Suspended warm-claimed sandbox, node-agent restarted (_VMS empty):
-        # the next resume must not drop the warm source from runtime.json.
+        # the next resume keeps the warm source recorded in the ledger.
         base = pathlib.Path(self.tmp.name)
         sandbox_dir = base / "eeee0005"
         warm_dir = base / "warm-eeee"
         (sandbox_dir / "snap").mkdir(parents=True)
         warm_dir.mkdir()
-        (sandbox_dir / "runtime.json").write_text(
-            '{"version": 1, "owned_dirs": ["%s", "%s"]}'
-            % (sandbox_dir, warm_dir)
-        )
+        self.main._write_ownership("eeee0005", [str(sandbox_dir), str(warm_dir)])
         try:
             self.main._register_resumed_vm(
                 "eeee0005",
@@ -643,19 +646,22 @@ class TestNodeAgentObservability(unittest.TestCase):
                 str(sandbox_dir / "snap"),
             )
             self.assertEqual(
-                self.main._load_runtime_metadata("eeee0005")["owned_dirs"],
+                self.main._read_ownership("eeee0005")["owned_dirs"],
                 sorted([str(sandbox_dir), str(warm_dir)]),
             )
         finally:
             self.main._VMS.pop("eeee0005", None)
+            self.main._remove_ownership("eeee0005")
 
     def _legacy_runtime_json(self, sandbox_dir, owned_dirs):
         (sandbox_dir / "runtime.json").write_text(json.dumps(
             {"version": 1, "owned_dirs": [str(p) for p in owned_dirs]}))
 
-    def test_contaminated_v1_ownership_is_not_trusted(self):
+    def test_contaminated_v1_ownership_is_quarantined(self):
         # Pre-fix releases could persist a victim directory (taken from the
-        # snapshot-derived v.sock symlink) into a v1 runtime.json.
+        # snapshot-derived v.sock symlink) into a v1 runtime.json. Even a
+        # plausible, idle warm-* entry is unprovable after restart, so every
+        # legacy extra is quarantined (leak rather than trust).
         base = pathlib.Path(self.tmp.name)
         attacker = base / "f0000001"
         victim = base / "f0000002"
@@ -663,41 +669,24 @@ class TestNodeAgentObservability(unittest.TestCase):
         for path in (attacker, victim, warm):
             path.mkdir()
         (victim / "data").write_text("victim")
+        (warm / "data").write_text("pool slot")
         self._legacy_runtime_json(attacker, [attacker, victim, warm])
         try:
-            owned = self.main._node_owned_dirs("f0000001")
-            self.assertEqual(owned, sorted([str(attacker), str(warm)]))
-            # Migrated once into the root-owned ledger; later runtime.json
-            # edits (VMM-writable directory) are ignored.
-            self._legacy_runtime_json(attacker, [attacker, victim])
-            self.assertEqual(self.main._node_owned_dirs("f0000001"), owned)
+            self.assertEqual(self.main._node_owned_dirs("f0000001"),
+                             [str(attacker)])
+            # Pinned in the root-owned ledger; later runtime.json edits
+            # (VMM-writable directory) are ignored.
+            self._legacy_runtime_json(attacker, [attacker, victim, warm])
+            self.assertEqual(self.main._node_owned_dirs("f0000001"),
+                             [str(attacker)])
             with patch.object(self.main, "_live_runtime_socket",
                               return_value=None):
                 self.main.op_destroy({"id": "f0000001"})
             self.assertEqual((victim / "data").read_text(), "victim")
+            self.assertEqual((warm / "data").read_text(), "pool slot")
             self.assertFalse(attacker.exists())
-            self.assertFalse(warm.exists())
         finally:
             self.main._remove_ownership("f0000001")
-
-    def test_legacy_warm_claim_conflict_and_live_source_are_rejected(self):
-        base = pathlib.Path(self.tmp.name)
-        first = base / "f1000001"
-        second = base / "f1000002"
-        shared = base / "warm-f1000003"
-        live = base / "warm-f1000004"
-        for path in (first, second, shared, live):
-            path.mkdir()
-        self._legacy_runtime_json(first, [first, shared])
-        self._legacy_runtime_json(second, [second, shared, live])
-        self.main._VMS["warm-f1000004"] = {"state": "suspended", "pid": None}
-        try:
-            self.assertEqual(self.main._node_owned_dirs("f1000002"),
-                             [str(second)])
-        finally:
-            self.main._VMS.pop("warm-f1000004", None)
-            for sid in ("f1000001", "f1000002"):
-                self.main._remove_ownership(sid)
 
     def test_tampered_ownership_ledger_is_rejected(self):
         base = pathlib.Path(self.tmp.name)
@@ -710,8 +699,11 @@ class TestNodeAgentObservability(unittest.TestCase):
         try:
             self.assertEqual(self.main._read_ownership("f2000001")["owned_dirs"],
                              [str(sandbox)])
-            path.write_text(json.dumps({"version": 2, "vsock": True,
+            path.write_text(json.dumps({"version": 2,
                                         "owned_dirs": [str(victim)]}))
+            self.assertIsNone(self.main._read_ownership("f2000001"))
+            path.write_text(json.dumps({"version": 2, "extra": 1,
+                                        "owned_dirs": [str(sandbox)]}))
             self.assertIsNone(self.main._read_ownership("f2000001"))
             self.main._write_ownership("f2000001", [str(sandbox)])
             path.chmod(0o666)
@@ -719,18 +711,18 @@ class TestNodeAgentObservability(unittest.TestCase):
         finally:
             self.main._remove_ownership("f2000001")
 
-    def test_exec_refuses_unverified_legacy_vsock_link(self):
+    def test_exec_refuses_any_legacy_vsock_link(self):
         base = pathlib.Path(self.tmp.name)
         sandbox = base / "f3000001"
-        victim = base / "f3000002"
         warm = base / "warm-f3000003"
-        for path in (sandbox, victim, warm):
+        for path in (sandbox, warm):
             path.mkdir()
-        (victim / "v.sock").write_text("")
         (warm / "v.sock").write_text("")
         link = sandbox / "v.sock"
-        os.symlink(str(victim / "v.sock"), str(link))
-        self._legacy_runtime_json(sandbox, [sandbox, victim])
+        # Even a link into a ledger-owned warm source is refused: no trusted
+        # record proves the link target, and new resumes never create links.
+        os.symlink(str(warm / "v.sock"), str(link))
+        self.main._write_ownership("f3000001", [str(sandbox), str(warm)])
         self.main._VMS["f3000001"] = {"state": "running", "dir": str(sandbox),
                                       "ip": ""}
         try:
@@ -738,20 +730,46 @@ class TestNodeAgentObservability(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "exec failed"):
                     self.main.op_exec({"id": "f3000001", "cmd": "id"})
             vsock_exec.assert_not_called()
-            self.main._drop_unverified_vsock_link("f3000001", str(sandbox))
-            self.assertFalse(os.path.lexists(link))
-
-            # A legacy link into the sandbox's verified warm source still works.
-            self.main._remove_ownership("f3000001")
-            self._legacy_runtime_json(sandbox, [sandbox, warm])
-            os.symlink(str(warm / "v.sock"), str(link))
-            with patch.object(self.main, "_vsock_exec",
-                              return_value={"rc": 0}) as vsock_exec:
-                self.main.op_exec({"id": "f3000001", "cmd": "id"})
-            self.assertEqual(vsock_exec.call_args[0][0], str(warm / "v.sock"))
         finally:
             self.main._VMS.pop("f3000001", None)
             self.main._remove_ownership("f3000001")
+
+    def test_recovery_entry_point_quarantines_legacy_state_without_deadlock(self):
+        # Live, unledgered VM with an extra v1 path and a legacy v.sock link:
+        # _recover_vms must finish (no re-entrant _LOCK), drop the link and
+        # quarantine the extra directory.
+        base = pathlib.Path(self.tmp.name)
+        sandbox = base / "f5000001"
+        victim = base / "f5000002"
+        sandbox.mkdir()
+        victim.mkdir()
+        (sandbox / "api.sock").write_text("")
+        os.symlink(str(victim / "v.sock"), str(sandbox / "v.sock"))
+        self._legacy_runtime_json(sandbox, [sandbox, victim])
+        result: dict = {}
+
+        def fake_wait(sock, timeout=0):
+            return str(sock).startswith(str(sandbox))
+
+        def run():
+            with patch.object(self.main, "_wait_sock", side_effect=fake_wait), \
+                 patch.object(self.main, "_runtime_status", return_value={}), \
+                 patch.object(self.main, "_adopt_pinning"), \
+                 patch.object(self.main, "_legacy_vmm_pid", return_value=0):
+                result["n"] = self.main._recover_vms()
+
+        try:
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            worker.join(10)
+            self.assertFalse(worker.is_alive(), "_recover_vms deadlocked")
+            self.assertGreaterEqual(result.get("n", 0), 1)
+            self.assertFalse(os.path.lexists(sandbox / "v.sock"))
+            self.assertEqual(self.main._VMS["f5000001"]["owned_dirs"],
+                             [str(sandbox)])
+        finally:
+            self.main._VMS.pop("f5000001", None)
+            self.main._remove_ownership("f5000001")
 
     def _fake_resume(self, sid, snap_owner_dir, fc_calls):
         def fake_launch(launch_sid, sock_name, mem_mib, **kwargs):
@@ -779,7 +797,7 @@ class TestNodeAgentObservability(unittest.TestCase):
             })
         return [b for m, p, b in fc_calls if p == "/snapshot/load"][0]
 
-    def test_resume_omits_vsock_override_only_for_recorded_vsockless_vm(self):
+    def test_resume_always_sends_vsock_override(self):
         base = pathlib.Path(self.tmp.name)
         warm = base / "warm-f4000001"
         real = base / "f4000002"
@@ -788,32 +806,89 @@ class TestNodeAgentObservability(unittest.TestCase):
         (warm / "rootfs.ext4").write_text("")
         (warm / "snap" / "vm.snapshot").write_bytes(b"\x00")
         (warm / "snap" / "vm.mem").write_bytes(b"\x00" * 16)
-        # Cold create recorded that PUT /vsock failed for the warm source.
-        self.main._write_ownership("warm-f4000001", vsock=False)
+        self.main._write_ownership("warm-f4000001")
         self.main._VMS["warm-f4000001"] = {"state": "suspended", "pid": None}
         try:
             load = self._fake_resume("f4000002", warm, [])
-            self.assertNotIn("vsock_override", load)
-            self.assertIs(self.main._ownership_vsock("f4000002"), False)
+            self.assertEqual(load["vsock_override"],
+                             {"uds_path": f"{real}/v.sock"})
             self.assertIsNone(self.main._read_ownership("warm-f4000001"))
+            self.assertEqual(self.main._read_ownership("f4000002")["owned_dirs"],
+                             sorted([str(real), str(warm)]))
         finally:
             self.main._VMS.pop("f4000002", None)
             self.main._VMS.pop("warm-f4000001", None)
             self.main._remove_ownership("f4000002")
 
-        # Unknown (legacy) capability defaults to the safe override.
-        other = base / "f4000003"
-        (other / "snap").mkdir(parents=True)
-        (other / "rootfs.ext4").write_text("")
-        (other / "snap" / "vm.snapshot").write_bytes(b"\x00")
-        (other / "snap" / "vm.mem").write_bytes(b"\x00" * 16)
+    def test_cold_create_fails_when_vsock_cannot_be_configured(self):
+        sandbox = pathlib.Path(self.tmp.name) / "f6000001"
+        sandbox.mkdir()
+        stopped = []
+
+        def fake_fc(sock, method, path, body=None, **kwargs):
+            if path == "/vsock":
+                raise RuntimeError("vsock unavailable")
+            return {}
+
+        with patch.object(self.main, "_launch_vmm",
+                          return_value=(99, str(sandbox / "api.sock"), "")), \
+             patch.object(self.main, "_wait_sock", return_value=True), \
+             patch.object(self.main, "_prepin_vmm"), \
+             patch.object(self.main, "_fc", side_effect=fake_fc), \
+             patch.object(self.main, "_stop_vmm",
+                          side_effect=lambda sid, vm: stopped.append(sid)):
+            with self.assertRaisesRegex(RuntimeError, "vsock unavailable"):
+                self.main._start_fc("f6000001", str(sandbox / "rootfs.ext4"),
+                                    "fctap79", 1, 256, "", {})
+        self.assertEqual(stopped, ["f6000001"])
+
+    def test_incompatible_firecracker_blocks_launch(self):
+        self.main._FC_COMPAT_CACHE["ok_until"] = 0.0
         try:
-            load = self._fake_resume("f4000003", other, [])
-            self.assertEqual(load["vsock_override"],
-                             {"uds_path": f"{other}/v.sock"})
+            with patch.object(self.main, "_firecracker_version",
+                              return_value="1.15.1"):
+                with self.assertRaisesRegex(RuntimeError, "older than v1.16.0"):
+                    self.main._launch_vmm("f7000001", "api.sock", 256)
+                self.assertFalse(self.main._firecracker_compatible())
+            with patch.object(self.main, "_firecracker_version",
+                              return_value="1.16.1"):
+                self.assertTrue(self.main._firecracker_compatible())
         finally:
-            self.main._VMS.pop("f4000003", None)
-            self.main._remove_ownership("f4000003")
+            self.main._FC_COMPAT_CACHE["ok_until"] = 0.0
+
+    def test_destroy_still_works_on_incompatible_host(self):
+        sandbox = pathlib.Path(self.tmp.name) / "f7000002"
+        sandbox.mkdir()
+        self.main._FC_COMPAT_CACHE["ok_until"] = 0.0
+        with patch.object(self.main, "_firecracker_version",
+                          return_value="1.15.1"), \
+             patch.object(self.main, "_live_runtime_socket", return_value=None):
+            self.assertTrue(self.main.op_destroy({"id": "f7000002"})["deleted"])
+        self.assertFalse(sandbox.exists())
+
+    def test_heartbeat_publishes_incompatible_node_as_draining(self):
+        captured = []
+
+        def fake_run(args, **kwargs):
+            captured.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        self.main._FC_COMPAT_CACHE["ok_until"] = 0.0
+        with patch.object(self.main, "_firecracker_version",
+                          return_value=""), \
+             patch.object(self.main, "_node_recovery_identity",
+                          return_value=("spot", "g", True)), \
+             patch.object(self.main, "_state_volume_id", return_value=""), \
+             patch.object(self.main, "_advertise_ip", return_value="10.0.0.1"), \
+             patch.object(self.main, "_free_mem_mib", return_value=1), \
+             patch.object(self.main, "_detect_pool", return_value="spot"), \
+             patch.object(self.main, "_instance_id", return_value="i-1"), \
+             patch.object(self.main, "_availability_zone", return_value="az"), \
+             patch.object(self.main.subprocess, "run", side_effect=fake_run):
+            self.main._heartbeat_once()
+        argv = captured[-1]
+        values = json.loads(argv[argv.index("--expression-attribute-values") + 1])
+        self.assertEqual(values[":draining"], {"BOOL": True})
 
     def test_warm_resume_rejects_active_snapshot_source(self):
         source_dir = pathlib.Path(self.tmp.name) / "warm-active"

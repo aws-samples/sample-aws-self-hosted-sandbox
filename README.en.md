@@ -129,7 +129,10 @@ The current implementation also has two important boundaries:
   checkpointed/drained before replacing node-agent. Roll out phase3 host helpers and jailer first.
   node-agent also requires Firecracker ≥ `v1.16.0` (resume depends on `vsock_override`): when
   upgrading an existing deployment, roll the hosts first (new Firecracker and new `sbx-vmm-runtime`),
-  or the new node-agent will not become ready.
+  or the new node-agent will not become ready, will refuse to start or resume VMMs, and will report itself
+  as draining. Before upgrading, also drain or recreate sandboxes that were claimed from the warm pool or
+  whose vsock setup failed at creation; they cannot be resumed after the upgrade (see item 14 of the notes
+  in [docs/deploy.md](docs/deploy.md)).
 - Same-AZ recovery now includes EBS takeover, OD standby restore, repatriation to an empty Spot node,
   old-volume cleanup, and exact OD scale-down. Cross-AZ failure still requires S3 or another cross-AZ
   authority. These runtime/auth/recycle changes have local regression coverage but have not yet been

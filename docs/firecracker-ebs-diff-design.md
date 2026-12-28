@@ -611,12 +611,12 @@ FC 官方文档印证:"Guest network connectivity is not guaranteed to be preser
   已删除：resume 改为在 `/snapshot/load` 传 `vsock_override` 把 UDS 固定为 `{SBX_BASE}/{sid}/v.sock`（与模板创建一致），
   只清理本沙盒的 `v.sock`；额外 bind 目录只取节点自己记录的 `owned_dirs`（归属账本，见下）；
   `_recovered_owned_dirs()` 不再跟随 `v.sock` symlink。归属改记在 root 专属的
-  `{SBX_BASE}/.ownership/{sid}.json`（v2：`owned_dirs` + `vsock` 能力位），不再信任
-  VMM 可写的 runtime.json；旧 v1 记录只在严格校验后迁移（只接受不再存活、无其他沙盒
-  声明的 `warm-*` 源目录）。exec 拒绝未校验的旧 `v.sock` symlink，启动恢复时把它们删掉。
-  冷建时 `PUT /vsock` 失败的 VM 会在账本里记 `vsock=false`，resume 时不传 override；
-  记录未知时一律传 override。Firecracker 最低版本提到 v1.16.0，这是 `vsock_override`
-  开始支持的版本。
+  `{SBX_BASE}/.ownership/{sid}.json`（v2：只有 `owned_dirs`，字段、属主和权限都会校验），
+  不再信任 VMM 可写的 runtime.json。旧 v1 记录中的额外目录一律隔离（fail closed），
+  exec 拒绝任何 `v.sock` symlink，启动恢复时把它们删掉，且归属迁移在 `_LOCK` 之外进行。
+  vsock 成为必需设备（冷建 `PUT /vsock` 失败即失败），resume 总是传 override。
+  Firecracker 最低版本提到 v1.16.0（`vsock_override` 从此版本开始支持）。宿主不兼容时，
+  node-agent 拒绝启动 VMM，并以 draining 发布心跳。
 
 ### ⚠️ 修复 2：resume 并发限流（避免单卷 EBS 被 merge I/O 打爆）
 - **量化实测**（同一批 47 个冷沙盒，先全 suspend 再按不同并发 resume，300s 超时，单块 1000MB/s gp3）：

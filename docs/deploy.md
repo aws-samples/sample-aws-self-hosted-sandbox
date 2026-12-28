@@ -66,15 +66,23 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     `v1.16.0` 的 Firecracker/jailer（resume 依赖 `/snapshot/load` 的
     `vsock_override`，v1.16.0 才支持；更早版本会拒绝每一次 resume）。
     node-agent 的 readiness 也要求宿主 helper `check` 报告 ≥ `v1.16.0`，
-    所以**必须先滚动宿主（phase3：新 Firecracker + 新 `sbx-vmm-runtime`）再升级 node-agent**，
-    否则新 node-agent 不会就绪。
-    升级到修复 Continuum #3 的 node-agent 后：沙盒目录归属改记在
-    `/var/lib/sbx/.ownership/`（root 0700，VMM 不可写）。旧版 `runtime.json`
-    里的 `owned_dirs` 只在严格校验后迁移：只接受不再存活、且没有其他沙盒声明的
-    `warm-*` 源目录。旧版按快照内容建的 `v.sock` symlink 只有指向已校验 warm
-    源目录时才会被 exec 使用，其余的在 node-agent 启动恢复时删除，exec 也会拒绝。
-    受影响的旧 VM 执行一次 suspend/resume 即可（resume 会把 vsock 重新绑定到
-    `{SBX_BASE}/{sid}/v.sock`），也可以疏散后重建该节点。
+    所以**必须先滚动宿主（phase3：新 Firecracker + 新 `sbx-vmm-runtime`）再升级 node-agent**。
+    在不兼容的宿主上，node-agent 不会就绪，并拒绝启动或恢复任何 VMM（destroy/stop 仍可用），
+    心跳也以 `draining=true` 发布，控制面不会再往该节点放置。
+    升级到修复 Continuum #3 的 node-agent 后：
+    - 沙盒目录归属改记在 `/var/lib/sbx/.ownership/`（root 0700，VMM 不可写）。
+    - 旧版 `runtime.json` 里的额外 `owned_dirs`（例如暖池 claim 的 `warm-*` 源目录）
+      **一律隔离**，因为节点上没有可信的 claim 历史能证明它们属于谁。隔离的目录不 bind、
+      不 chown、不 rmtree，并记 `legacy_owned_dir_quarantined` 日志。
+    - 旧版按快照内容建的 `v.sock` symlink 一律拒绝（exec 不跟随），启动恢复时删除。
+    - vsock 成为必需设备：冷建时 `PUT /vsock` 失败即创建失败；resume 总是传
+      `vsock_override`。
+    - 因此升级前应先疏散/重建旧节点上**由暖池 claim 而来**的沙盒，以及创建时 vsock
+      配置失败的沙盒。否则它们升级后 resume 会失败（快照引用的 warm 源目录不再 bind，
+      或快照没有 vsock 设备），exec 只能走 SSH 兜底，destroy 也会遗留隔离的 warm 目录，
+      需人工清理。确需保留时，运维核对控制面记录后，可以 root 身份按 v2 格式
+      `{"version":2,"owned_dirs":[...]}`（0600）写入 `/var/lib/sbx/.ownership/<sid>.json`
+      手工授权。
 15. **VMM 统一归入 `sbx.slice` 并设内存上限**：`sbx-vmm-runtime` 现用
     `systemd-run --slice sbx.slice` 启动所有 Firecracker VMM，并把该 slice 的
     `MemoryMax` 设为 `88%`（可用环境变量 `VMM_SLICE`、`VMM_SLICE_MEMORY_MAX` 覆盖）。
