@@ -94,3 +94,17 @@ test("previewBase: preview host must differ from the portal cookie host", () => 
   assert.equal(previewBase("http://portal.lan:18000", "portal.lan"), "http://localhost:18000");
   assert.equal(previewBase("not a url"), "not a url");
 });
+
+test("checkAuth reports which credential admitted the request", async () => {
+  const cookie = `${COOKIE_NAME}=${await sessionValue(TOKEN)}`;
+  const via = async (h: Record<string, string>) => {
+    const r = await checkAuth(H(h), TOKEN);
+    return r.ok ? r.via : r.status;
+  };
+  assert.equal(await via({ "x-portal-token": TOKEN }), "credential");
+  assert.equal(await via({ authorization: `Bearer ${TOKEN}` }), "credential");
+  assert.equal(await via({ cookie }), "session");
+  // 有效 cookie + 无效凭据头:靠 cookie 放行,不是 credential
+  assert.equal(await via({ cookie, "x-portal-token": "wrong" }), "session");
+  assert.equal(await via({ cookie, authorization: "Bearer wrong" }), "session");
+});

@@ -15,7 +15,8 @@ export const SESSION_MAX_AGE_S = 8 * 3600;
 const PORTAL_HOSTS = new Set(["127.0.0.1", "[::1]"]);
 
 export type AuthResult =
-  | { ok: true }
+  // via:通过哪种凭据放行。"credential" = 请求头里的 token/Bearer 已被校验;"session" = 会话 cookie。
+  | { ok: true; via: "credential" | "session" }
   | { ok: false; status: 401 | 403 | 503; error: string };
 
 /** 常量时间字符串比较(不依赖 node:crypto,proxy 运行时通用)。 */
@@ -141,11 +142,11 @@ export async function checkAuth(
   }
 
   const direct = [headers.get("x-portal-token"), bearer(headers.get("authorization"))];
-  if (direct.some((c) => c && safeEqual(c, token))) return { ok: true };
+  if (direct.some((c) => c && safeEqual(c, token))) return { ok: true, via: "credential" };
 
   const cookie = readCookie(headers);
   if (cookie && sameOriginContext(headers) && await sessionValid(cookie, token, now)) {
-    return { ok: true };
+    return { ok: true, via: "session" };
   }
   return { ok: false, status: 401, error: "unauthorized: missing or invalid portal credentials" };
 }

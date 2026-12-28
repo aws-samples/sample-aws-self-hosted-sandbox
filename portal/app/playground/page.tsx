@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ApiResponseViewer } from "@/components/ApiResponseViewer";
 import type { ApiCallResult } from "@/lib/types";
+import { apiFetch } from "@/lib/apiFetch";
 
 interface ImageOption {
   name: string;
@@ -36,7 +37,7 @@ export default function PlaygroundPage() {
 
   // 拉可用镜像/rootfs 模板列表(供下拉)
   useEffect(() => {
-    fetch("/api/images", { cache: "no-store" })
+    apiFetch("/api/images", { cache: "no-store" })
       .then((r) => r.json())
       .then((j) => {
         if (j?.ok && j.body?.images) setImages(j.body.images as ImageOption[]);
@@ -62,7 +63,7 @@ export default function PlaygroundPage() {
               ...(autoSleep ? { autostop: true, autostart: true } : {}),
             }))
             .filter((s) => Number.isFinite(s.port) && s.port > 0);
-          res = await fetch("/api/sandboxes", {
+          res = await apiFetch("/api/sandboxes", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -77,20 +78,20 @@ export default function PlaygroundPage() {
           break;
         }
         case "get":
-          res = await fetch(`/api/sandboxes/${id}`, { cache: "no-store" });
+          res = await apiFetch(`/api/sandboxes/${id}`, { cache: "no-store" });
           break;
         case "destroy":
-          res = await fetch(`/api/sandboxes/${id}`, { method: "DELETE" });
+          res = await apiFetch(`/api/sandboxes/${id}`, { method: "DELETE" });
           break;
         case "exec":
-          res = await fetch(`/api/sandboxes/${id}/exec`, {
+          res = await apiFetch(`/api/sandboxes/${id}/exec`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ cmd }),
           });
           break;
         default: // suspend / resume
-          res = await fetch(`/api/sandboxes/${id}/${op}`, { method: "POST" });
+          res = await apiFetch(`/api/sandboxes/${id}/${op}`, { method: "POST" });
       }
       const json = (await res.json()) as ApiCallResult;
       setResult(json);

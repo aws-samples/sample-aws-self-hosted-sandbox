@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import type { ApiCallResult } from "@/lib/types";
+import { apiFetch } from "@/lib/apiFetch";
 
 // 沙盒文件上传/下载(经控制面 base64 over exec)。适合中小文件(代码/产物/配置)。
 export function FileTransfer({ sid, running }: { sid: string; running: boolean }) {
@@ -30,7 +31,7 @@ export function FileTransfer({ sid, running }: { sid: string; running: boolean }
       const b64 = toB64(await f.arrayBuffer());
       // 目标路径:以 / 结尾则拼文件名,否则用作完整路径
       const dest = uploadPath.endsWith("/") ? uploadPath + f.name : uploadPath;
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/sandboxes/${sid}/files?path=${encodeURIComponent(dest)}`,
         {
           method: "PUT",
@@ -59,7 +60,7 @@ export function FileTransfer({ sid, running }: { sid: string; running: boolean }
     setBusy("down");
     setMsg(null);
     try {
-      const res = await fetch(
+      const res = await apiFetch(
         `/api/sandboxes/${sid}/files?path=${encodeURIComponent(downloadPath)}`,
         { cache: "no-store" },
       );

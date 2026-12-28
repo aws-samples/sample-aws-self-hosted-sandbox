@@ -12,6 +12,8 @@ import { fmtBytes, fmtMib, fmtSecs, fmtTime } from "@/lib/format";
 import { demoWebCommand } from "@/lib/demoWeb";
 import { newTermSecret, termServerCommand, terminalLaunchBlockReason, TERMINAL_PORT } from "@/lib/termServer";
 import type { ApiCallResult, ClusterInfo, Sandbox, SandboxEvent } from "@/lib/types";
+import { apiFetch } from "@/lib/apiFetch";
+import { isSandboxId } from "@/lib/sandboxId";
 
 function redactCmd(j: ApiCallResult): ApiCallResult {
   const body = j.body as Record<string, unknown> | null;
@@ -24,6 +26,8 @@ function redactCmd(j: ApiCallResult): ApiCallResult {
 export default function SandboxDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
+  // URL 里的 ID 不可信:格式不对就不轮询、不发任何 /api 请求(BFF 也会再校验一次)。
+  const validId = isSandboxId(id);
   const [sb, setSb] = useState<Sandbox | null>(null);
   const [events, setEvents] = useState<SandboxEvent[]>([]);
   const [proxyBase, setProxyBase] = useState("");
@@ -36,7 +40,7 @@ export default function SandboxDetailPage() {
 
   // 集群信息(NLB hostname)只取一次,用于拼接端口暴露 URL。
   useEffect(() => {
-    fetch("/api/cluster", { cache: "no-store" })
+    apiFetch("/api/cluster", { cache: "no-store" })
       .then((r) => r.json())
       .then((j) => {
         if (j?.ok && j.body) {
@@ -50,9 +54,14 @@ export default function SandboxDetailPage() {
   }, []);
 
   const refresh = useCallback(async () => {
+    if (!validId) {
+      setNotFound(true);
+      setLoading(false);
+      return;
+    }
     const [r1, r2] = await Promise.all([
-      fetch(`/api/sandboxes/${id}`, { cache: "no-store" }).then((r) => r.json()),
-      fetch(`/api/events?id=${id}&limit=50`, { cache: "no-store" }).then((r) => r.json()),
+      apiFetch(`/api/sandboxes/${id}`, { cache: "no-store" }).then((r) => r.json()),
+      apiFetch(`/api/events?id=${id}&limit=50`, { cache: "no-store" }).then((r) => r.json()),
     ]);
     if (r1?.ok && r1.body) {
       setSb(r1.body as Sandbox);
@@ -62,13 +71,14 @@ export default function SandboxDetailPage() {
     }
     if (r2?.ok && r2.body) setEvents((r2.body as { events: SandboxEvent[] }).events);
     setLoading(false);
-  }, [id]);
+  }, [id, validId]);
 
   useEffect(() => {
     refresh();
+    if (!validId) return;
     const t = setInterval(refresh, 5000);
     return () => clearInterval(t);
-  }, [refresh]);
+  }, [refresh, validId]);
 
   const proxyUrl = (port: number) => {
     const path = `/s/${id}/${port}/`;
@@ -77,18 +87,19 @@ export default function SandboxDetailPage() {
   };
 
   const act = async (action: "suspend" | "resume" | "destroy" | "exec" | "demoweb" | "terminal") => {
+    if (!validId) return;
     setBusy(action);
     try {
       let res: Response;
       if (action === "destroy") {
-        res = await fetch(`/api/sandboxes/${id}`, { method: "DELETE" });
+        res = await apiFetch(`/api/sandboxes/${id}`, { method: "DELETE" });
       } else if (action === "exec") {
         const cmd = window.prompt("要执行的命令:", "echo hello from sandbox");
         if (cmd === null) {
           setBusy(null);
           return;
         }
-        res = await fetch(`/api/sandboxes/${id}/exec`, {
+        res = await apiFetch(`/api/sandboxes/${id}/exec`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cmd }),
@@ -97,7 +108,7 @@ export default function SandboxDetailPage() {
         // 在 guest 里一键起一个好看的演示页,让暴露端口有内容可看。
         // 默认用第一个声明的端口,没声明则默认 8080。
         const port = sb?.services?.[0]?.port ?? 8080;
-        res = await fetch(`/api/sandboxes/${id}/exec`, {
+        res = await apiFetch(`/api/sandboxes/${id}/exec`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cmd: demoWebCommand(id, port) }),
@@ -116,7 +127,7 @@ export default function SandboxDetailPage() {
           setBusy(null);
           return;
         }
-        res = await fetch(`/api/sandboxes/${id}/exec`, {
+        res = await apiFetch(`/api/sandboxes/${id}/exec`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ cmd: termServerCommand(secret, termUrl.origin, TERMINAL_PORT) }),
@@ -128,7 +139,7 @@ export default function SandboxDetailPage() {
         setBusy(null);
         return;
       } else {
-        res = await fetch(`/api/sandboxes/${id}/${action}`, { method: "POST" });
+        res = await apiFetch(`/api/sandboxes/${id}/${action}`, { method: "POST" });
       }
       const json = (await res.json()) as ApiCallResult;
       setLastCall(json);

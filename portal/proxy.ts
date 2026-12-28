@@ -10,7 +10,9 @@ import {
 } from "@/lib/portalAuth";
 
 // Next 16 起 middleware 改名 proxy。BFF 入口检查集中在此。
-// 页面与 /api/* 一律要求 PORTAL_ACCESS_TOKEN(fail-closed)。浏览器通过 POST /login 表单换取
+// 页面与 /api/* 一律要求 PORTAL_ACCESS_TOKEN(fail-closed);/api/* 的鉴权在各 Route Handler 的
+// guarded()(app/api/_lib/guard.ts)里完成 —— proxy 会缓冲并按 10MB 截断请求体,会破坏文件上传,
+// 所以 matcher 排除 /api。浏览器通过 POST /login 表单换取
 // HttpOnly 会话 cookie;token 永远不出现在 URL 里。
 
 const LOGIN_PAGE = (msg: string) => `<!doctype html><meta charset="utf-8"><title>Portal login</title>
@@ -20,8 +22,7 @@ const LOGIN_PAGE = (msg: string) => `<!doctype html><meta charset="utf-8"><title
 <input type="password" name="token" placeholder="PORTAL_ACCESS_TOKEN" autocomplete="off" autofocus style="width:100%;padding:.5rem">
 <button style="margin-top:.5rem;padding:.4rem 1rem">Sign in</button></form></body>`;
 
-function reject(isApi: boolean, status: number, error: string) {
-  if (isApi) return NextResponse.json({ ok: false, status, error }, { status });
+function reject(status: number, error: string) {
   // 仅 401 给登录表单;503/403 是配置或主机名问题,纯文本说明。
   if (status === 401) {
     return new NextResponse(LOGIN_PAGE(error), {
@@ -37,18 +38,17 @@ function reject(isApi: boolean, status: number, error: string) {
 
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;
-  const isApi = pathname.startsWith("/api/");
   const token = process.env.PORTAL_ACCESS_TOKEN;
   const extraHosts = process.env.PORTAL_ALLOWED_HOSTS;
 
   if (pathname === "/login" && req.method === "POST") {
     if (!hostAllowed(req.headers.get("host"), extraHosts) || !sameOriginContext(req.headers)) {
-      return reject(false, 403, "forbidden: cross-origin or unexpected Host");
+      return reject(403, "forbidden: cross-origin or unexpected Host");
     }
     const form = await req.formData().catch(() => null);
     const submitted = form?.get("token");
     const r = await login(typeof submitted === "string" ? submitted : null, token);
-    if (!r.ok) return reject(false, r.status, r.error);
+    if (!r.ok) return reject(r.status, r.error);
     const res = NextResponse.redirect(new URL("/", req.url), 303);
     res.cookies.set(COOKIE_NAME, r.session, {
       httpOnly: true,
@@ -60,10 +60,10 @@ export async function proxy(req: NextRequest) {
   }
 
   const auth = await checkAuth(req.headers, token, extraHosts);
-  if (!auth.ok) return reject(isApi, auth.status, auth.error);
+  if (!auth.ok) return reject(auth.status, auth.error);
   return NextResponse.next();
 }
 
 export const config = {
-  matcher: "/((?!_next/static|_next/image|favicon.ico).*)",
+  matcher: "/((?!api/|_next/static|_next/image|favicon.ico).*)",
 };

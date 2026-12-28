@@ -36,13 +36,15 @@ npm run dev            # → http://127.0.0.1:3000(仅绑回环)
 ```
 
 > 安全:BFF 持有 admin Key,因此 `dev`/`start` 只绑 127.0.0.1,且页面与 `/api/*` 都要求 `PORTAL_ACCESS_TOKEN`
-> (`proxy.ts`,fail-closed;token 不进 URL,浏览器用 POST /login 换 HttpOnly 会话 cookie)。
+> (页面与 `/login` 由 `proxy.ts` 把关,`/api/*` 由各 Route Handler 的 `guarded()` 把关;fail-closed;token 不进 URL,浏览器用 POST /login 换 HttpOnly 会话 cookie)。
 > Portal 只接受 `Host: 127.0.0.1` / `[::1]`(`PORTAL_ALLOWED_HOSTS` 可追加,**不要加 `localhost`**):cookie 不按端口隔离,
 > 而沙盒预览走 `localhost:18000`,用不同主机名可使预览页/租户代码拿不到 Portal 的 cookie;
 > cookie 另要求同源上下文(`Sec-Fetch-Site`/`Origin`),脚本用 `x-portal-token` 头。控制面目前没有 scoped/只读 Key,`/admin/*` 聚合视图需要 admin Key;
 > 后续若控制面支持只读 Key,Portal 的 `SANDBOX_API_KEY` 应改用它。
 
 > Bearer Token 只留在本机 Node(BFF)进程,浏览器永不接触。控制面未起时页面显示友好错误提示。
+>
+> `/api/*` 在鉴权之外还有 CSRF / DNS rebinding 防护(`guarded()` → `lib/requestGuard.ts`):所有方法(含 GET 文件下载)须带正向同源证据 —— `Sec-Fetch-Site: same-origin`、与本站完全一致(协议+主机)的 `Origin`、UI 自带的 `X-Portal-Request: 1` 头(前端统一经 `lib/apiFetch.ts` 发请求;浏览器只对 https/localhost 发 `Sec-Fetch-Site`,纯 http 的自定义主机名靠该头放行)、或脚本凭据头 `x-portal-token`/`Authorization`(仅当请求确实凭该头里的有效 token 通过鉴权时才算;无效凭据头 + 有效会话 cookie 不算)。地址栏直接打开 `/api/...`(`Sec-Fetch-Site: none`)会被拒绝;带 body 的接口须 `application/json`;URL 里的沙盒 ID 必须是 8 位小写 hex,否则 400(不会拼进上游 URL)。`/api/*` 不走 proxy(proxy 会缓冲并截断大请求体,破坏文件上传)。`npm test`:单测 + 端到端(`tsx --test`)。
 
 ## 架构
 
