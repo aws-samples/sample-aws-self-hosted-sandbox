@@ -29,8 +29,16 @@ export function safeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-/** cookie 会话值:HMAC-SHA256(token, 固定标签) 的 hex。泄露它不等于泄露 PORTAL_ACCESS_TOKEN。 */
-export async function sessionValue(token: string): Promise<string> {
+/**
+ * cookie 会话值:`<exp>.<hex(HMAC-SHA256(token, "portal-session-v1:<exp>"))>`,exp 为过期时间(epoch 秒)。
+ * 泄露它不等于泄露 PORTAL_ACCESS_TOKEN,且服务端强制过期(不依赖浏览器 Max-Age)。
+ */
+export async function sessionValue(token: string, now: number = Date.now()): Promise<string> {
+  const exp = Math.floor(now / 1000) + SESSION_MAX_AGE_S;
+  return `${exp}.${await sign(token, exp)}`;
+}
+
+async function sign(token: string, exp: number): Promise<string> {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     "raw",
@@ -39,8 +47,15 @@ export async function sessionValue(token: string): Promise<string> {
     false,
     ["sign"],
   );
-  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode("portal-session-v1")));
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`portal-session-v1:${exp}`)));
   return Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sessionValid(cookie: string, token: string, now: number): Promise<boolean> {
+  const m = /^(\d{1,12})\.([0-9a-f]{64})$/.exec(cookie);
+  if (!m) return false;
+  const exp = Number(m[1]);
+  return exp * 1000 > now && safeEqual(m[2], await sign(token, exp));
 }
 
 /** "host:port" → "host";兼容 "[::1]:3000"。 */
@@ -111,6 +126,7 @@ export async function checkAuth(
   headers: Headers,
   configured: string | undefined,
   extraHosts?: string,
+  now: number = Date.now(),
 ): Promise<AuthResult> {
   const token = (configured || "").trim();
   const locked = tokenError(token);
@@ -128,7 +144,7 @@ export async function checkAuth(
   if (direct.some((c) => c && safeEqual(c, token))) return { ok: true };
 
   const cookie = readCookie(headers);
-  if (cookie && sameOriginContext(headers) && safeEqual(cookie, await sessionValue(token))) {
+  if (cookie && sameOriginContext(headers) && await sessionValid(cookie, token, now)) {
     return { ok: true };
   }
   return { ok: false, status: 401, error: "unauthorized: missing or invalid portal credentials" };
@@ -138,6 +154,7 @@ export async function checkAuth(
 export async function login(
   submitted: string | null,
   configured: string | undefined,
+  now: number = Date.now(),
 ): Promise<{ ok: true; session: string } | Extract<AuthResult, { ok: false }>> {
   const token = (configured || "").trim();
   const locked = tokenError(token);
@@ -145,5 +162,5 @@ export async function login(
   if (!submitted || !safeEqual(submitted.trim(), token)) {
     return { ok: false, status: 401, error: "unauthorized: invalid token" };
   }
-  return { ok: true, session: await sessionValue(token) };
+  return { ok: true, session: await sessionValue(token, now) };
 }

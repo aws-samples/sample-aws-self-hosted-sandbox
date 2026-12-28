@@ -12,6 +12,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = "0123456789abcdef0123456789abcdef";
 
 const seen: { url?: string; auth?: string }[] = [];
+let clusterBody: unknown = { proxy_base: "" };
 let upstream: http.Server;
 let next: ChildProcess;
 let port = 0;
@@ -74,7 +75,7 @@ before(async () => {
   upstream = http.createServer((req, res) => {
     seen.push({ url: req.url, auth: req.headers.authorization });
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify([]));
+    res.end(JSON.stringify(req.url === "/admin/cluster" ? clusterBody : []));
   });
   await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", r));
   const upPort = (upstream.address() as net.AddressInfo).port;
@@ -155,4 +156,16 @@ test("login via POST form sets an HttpOnly session cookie (not the token); cooki
     assert.equal((await call("DELETE", "/api/sandboxes/abc", { cookie, ...h })).status, 401);
   }
   assert.equal(forwarded(), before + 1);
+});
+
+test("preview base never shares the portal cookie host (fallback and configured values)", async () => {
+  const h = { "x-portal-token": TOKEN };
+  const upPort = (upstream.address() as net.AddressInfo).port;
+  const base = async () => JSON.parse((await call("GET", "/api/cluster", h)).text).body.proxy_base;
+  clusterBody = { proxy_base: "" }; // 回退到 SANDBOX_API_URL=http://127.0.0.1:<port>
+  assert.equal(await base(), `http://localhost:${upPort}`);
+  clusterBody = { proxy_base: "http://127.0.0.1:18000" };
+  assert.equal(await base(), "http://localhost:18000");
+  clusterBody = { proxy_base: "http://my-nlb.example.com" };
+  assert.equal(await base(), "http://my-nlb.example.com");
 });

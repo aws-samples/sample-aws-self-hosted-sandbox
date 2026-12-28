@@ -134,12 +134,13 @@ portal/
    ```
 2. 配置环境:
    ```bash
-   cd portal && cp .env.local.example .env.local
-   # 填 SANDBOX_API_URL=http://localhost:18000  与  SANDBOX_API_KEY=<default key>
+   cd portal && cp .env.example .env.local
+   # 填 SANDBOX_API_URL=http://localhost:18000、SANDBOX_API_KEY=<default key>、
+   # PORTAL_ACCESS_TOKEN=<随机串 >=16 字符,必填,见 portal/README.md>
    ```
 3. 启动:
    ```bash
-   npm install && npm run dev   # → http://localhost:3000
+   npm install && npm run dev   # → http://127.0.0.1:3000(不要用 localhost;登录表单输入 PORTAL_ACCESS_TOKEN)
    ```
 
 Token 只在本机 BFF 进程,不出本机。若控制面未起,页面展示友好空态/错误提示。

@@ -203,6 +203,8 @@ tap 网段），再由它转进 guest。
 
 > Portal 本地运行(无 NLB)时,`/api/cluster` 的 BFF 把空 `proxy_base` 回退为控制面地址
 > (`SANDBOX_API_URL`,port-forward 的 `http://localhost:18000`),使终端/Web 链接指向控制面而非 Portal 自身。
+> 预览页由租户代码控制,不能与 Portal 共用 cookie 主机名:若该前缀(无论回退值还是配置值)的主机名是 `127.0.0.1`、
+> `[::1]` 或 `PORTAL_ALLOWED_HOSTS` 中的项,BFF 会改写为 `localhost`。
 
 ### 文件上传/下载
 - guest 文件系统只能经 exec 通道访问(node-agent 在 microVM 外),故走 **base64 over exec**:
