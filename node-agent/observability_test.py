@@ -1006,6 +1006,20 @@ class TestNodeAgentObservability(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "unreadable"):
                     self.main._clear_stale_vsock_socket("f9000002")
             self.assertTrue(stale.exists())
+            # One PID whose cmdline cannot be read: liveness unknown, keep v.sock.
+            with patch.object(self.main.os, "scandir", return_value=Entries()), \
+                 patch.object(self.main, "_read_proc_cmdline",
+                              side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                    self.main._clear_stale_vsock_socket("f9000002")
+            self.assertTrue(stale.exists())
+            # A PID that vanished mid-scan is skipped.
+            with patch.object(self.main.os, "scandir", return_value=Entries()), \
+                 patch.object(self.main, "_read_proc_cmdline",
+                              side_effect=FileNotFoundError()):
+                self.main._clear_stale_vsock_socket("f9000002")
+            self.assertFalse(stale.exists())
+            stale.write_text("x")
             with patch.object(self.main.os, "scandir", return_value=Entries()), \
                  patch.object(self.main, "_read_proc_cmdline",
                               return_value=b"other\0"):

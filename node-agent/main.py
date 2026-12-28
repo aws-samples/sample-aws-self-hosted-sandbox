@@ -1298,7 +1298,11 @@ def _legacy_vmm_pid(api_socket, *, strict: bool = False) -> int | None:
                 for index, value in enumerate(argv[:-1]):
                     if value == "--api-sock" and argv[index + 1] in expected:
                         return int(entry.name)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # 进程已退出,不再是候选
             except (OSError, ValueError):
+                if strict:
+                    raise  # 读不到该 PID 的 cmdline:存活状态未知,不能当作没有 VMM
                 continue
     return None
 
