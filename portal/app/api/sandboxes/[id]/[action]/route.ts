@@ -1,5 +1,5 @@
 import { callApi, toResponse } from "../../../_lib/client";
-import { guarded, readJson } from "../../../_lib/guard";
+import { guarded, readJson, rejectBadId } from "../../../_lib/guard";
 
 // POST /api/sandboxes/{id}/{action} → 代理 suspend / resume / exec
 // exec 需要 body { cmd }; suspend/resume 无 body。
@@ -10,6 +10,8 @@ export const POST = guarded(async (
   { params }: { params: Promise<{ id: string; action: string }> },
 ) => {
   const { id, action } = await params;
+  const bad = rejectBadId(id);
+  if (bad) return bad;
   if (!ALLOWED.has(action)) {
     return Response.json(
       { ok: false, status: 400, error: `unsupported action: ${action}` },

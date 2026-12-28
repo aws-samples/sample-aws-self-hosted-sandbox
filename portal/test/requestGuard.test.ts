@@ -4,17 +4,17 @@ import assert from "node:assert/strict";
 import { checkRequest } from "../lib/requestGuard.ts";
 
 const H = (o: Record<string, string>) => new Headers(o);
-const SAME = { host: "localhost:3000", "sec-fetch-site": "same-origin" };
+const SAME = { host: "127.0.0.1:3000", "sec-fetch-site": "same-origin" };
 
 test("same-origin GET/POST from loopback hosts passes", () => {
-  for (const host of ["localhost:3000", "127.0.0.1:3000", "[::1]:3000", "localhost"]) {
+  for (const host of ["127.0.0.1:3000", "[::1]:3000", "127.0.0.1"]) {
     assert.equal(checkRequest(H({ host, "sec-fetch-site": "same-origin" })), null);
     assert.equal(checkRequest(H({ host, origin: `http://${host}` })), null);
   }
 });
 
 test("DNS rebinding: foreign Host rejected even with full same-origin evidence", () => {
-  for (const host of ["evil.example.com:3000", "localhost.evil.com", ""]) {
+  for (const host of ["evil.example.com:3000", "localhost:3000", "127.0.0.1.evil.com", ""]) {
     const h = H({ host, "sec-fetch-site": "same-origin", "x-portal-request": "1" });
     assert.equal(checkRequest(h)?.status, 403);
   }
@@ -36,7 +36,7 @@ test("custom plain-HTTP hostname: browser sends no Sec-Fetch-Site/Origin on same
 });
 
 test("fail closed: no Origin, Sec-Fetch-Site or UI header is rejected", () => {
-  assert.equal(checkRequest(H({ host: "localhost:3000" }))?.status, 403);
+  assert.equal(checkRequest(H({ host: "127.0.0.1:3000" }))?.status, 403);
 });
 
 test("Sec-Fetch-Site must be same-origin: cross-site, same-site and none (navigation) rejected", () => {
@@ -48,34 +48,42 @@ test("Sec-Fetch-Site must be same-origin: cross-site, same-site and none (naviga
 });
 
 test("CSRF: cross-site text/plain POST (Origin only) rejected", () => {
-  const h = H({ host: "localhost:3000", origin: "https://evil.example.com", "content-type": "text/plain" });
+  const h = H({ host: "127.0.0.1:3000", origin: "https://evil.example.com", "content-type": "text/plain" });
   assert.equal(checkRequest(h)?.status, 403);
 });
 
 test("Origin must equal scheme+host; null/garbage/other scheme/port rejected", () => {
   const o = (origin: string, protocol = "http:") =>
-    checkRequest(H({ host: "localhost:3000", origin }), protocol);
-  assert.equal(o("http://localhost:3000"), null);
-  assert.equal(o("http://localhost:4000")?.status, 403);
-  assert.equal(o("https://localhost:3000")?.status, 403); // scheme mismatch
+    checkRequest(H({ host: "127.0.0.1:3000", origin }), protocol);
+  assert.equal(o("http://127.0.0.1:3000"), null);
+  assert.equal(o("http://127.0.0.1:4000")?.status, 403);
+  assert.equal(o("https://127.0.0.1:3000")?.status, 403); // scheme mismatch
   assert.equal(o("null")?.status, 403);
-  assert.equal(o("file://localhost:3000")?.status, 403);
-  assert.equal(o("http://127.0.0.1:3000")?.status, 403);
-  assert.equal(o("https://localhost:3000", "https:"), null);
+  assert.equal(o("file://127.0.0.1:3000")?.status, 403);
+  assert.equal(o("http://localhost:3000")?.status, 403);
+  assert.equal(o("https://127.0.0.1:3000", "https:"), null);
 });
 
 test("Origin vs Host default-port normalisation", () => {
   const p = (host: string, origin: string, protocol: string) =>
     checkRequest(H({ host, origin }), protocol);
-  assert.equal(p("localhost:80", "http://localhost", "http:"), null);
-  assert.equal(p("localhost:443", "https://localhost", "https:"), null);
-  assert.equal(p("localhost:80", "https://localhost", "http:")?.status, 403);
+  assert.equal(p("127.0.0.1:80", "http://127.0.0.1", "http:"), null);
+  assert.equal(p("127.0.0.1:443", "https://127.0.0.1", "https:"), null);
+  assert.equal(p("127.0.0.1:80", "https://127.0.0.1", "http:")?.status, 403);
 });
 
 test("both headers present: both must pass", () => {
   assert.equal(checkRequest(H({ ...SAME, origin: "http://evil.com" }))?.status, 403);
   assert.equal(
-    checkRequest(H({ host: "localhost:3000", "sec-fetch-site": "cross-site", origin: "http://localhost:3000" }))?.status,
+    checkRequest(H({ host: "127.0.0.1:3000", "sec-fetch-site": "cross-site", origin: "http://127.0.0.1:3000" }))?.status,
     403,
   );
+});
+
+test("script credential headers count as same-origin evidence (value is checked by checkAuth)", () => {
+  assert.equal(checkRequest(H({ host: "127.0.0.1:3000", "x-portal-token": "t" })), null);
+  assert.equal(checkRequest(H({ host: "127.0.0.1:3000", authorization: "Bearer t" })), null);
+  // 但不能压过浏览器给出的跨站信号
+  assert.equal(
+    checkRequest(H({ host: "127.0.0.1:3000", "x-portal-token": "t", "sec-fetch-site": "cross-site" }))?.status, 403);
 });

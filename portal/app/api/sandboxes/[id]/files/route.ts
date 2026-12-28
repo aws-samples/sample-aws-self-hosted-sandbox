@@ -1,5 +1,5 @@
 import { callApi, toResponse } from "../../../_lib/client";
-import { guarded, readJson } from "../../../_lib/guard";
+import { guarded, readJson, rejectBadId } from "../../../_lib/guard";
 
 // GET  /api/sandboxes/{id}/files?path=  → 下载(返回 content_b64)
 // PUT  /api/sandboxes/{id}/files?path=  → 上传(body: {content_b64})
@@ -10,6 +10,8 @@ export const GET = guarded(async (
   { params }: { params: Promise<{ id: string }> },
 ) => {
   const { id } = await params;
+  const bad = rejectBadId(id);
+  if (bad) return bad;
   const path = new URL(req.url).searchParams.get("path") || "";
   return toResponse(
     await callApi(`/sandboxes/${id}/files?path=${encodeURIComponent(path)}`, {
@@ -23,6 +25,8 @@ export const PUT = guarded(async (
   { params }: { params: Promise<{ id: string }> },
 ) => {
   const { id } = await params;
+  const bad = rejectBadId(id);
+  if (bad) return bad;
   const path = new URL(req.url).searchParams.get("path") || "";
   const parsed = await readJson(req);
   if ("error" in parsed) return parsed.error;
