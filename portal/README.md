@@ -22,7 +22,7 @@ kubectl port-forward -n sandbox-system svc/sandbox-control-plane 18000:80
 
 # 2. 配置
 cd portal
-cp .env.local.example .env.local
+cp .env.example .env.local
 #   编辑 .env.local:
 #     SANDBOX_API_URL=http://localhost:18000
 #     SANDBOX_API_KEY=<你的 default key>
@@ -31,12 +31,15 @@ cp .env.local.example .env.local
 # 3. 启动
 npm install
 npm run dev            # → http://127.0.0.1:3000(仅绑回环)
-# 首次浏览器访问:http://localhost:3000/?token=<PORTAL_ACCESS_TOKEN>(换取 HttpOnly cookie 后自动跳转)
-# 脚本调用:curl -H "x-portal-token: $PORTAL_ACCESS_TOKEN" http://localhost:3000/api/sandboxes
+# 浏览器:打开 http://127.0.0.1:3000(注意不是 localhost),在登录表单输入 PORTAL_ACCESS_TOKEN
+# 脚本:curl -H "x-portal-token: $PORTAL_ACCESS_TOKEN" http://127.0.0.1:3000/api/sandboxes
 ```
 
 > 安全:BFF 持有 admin Key,因此 `dev`/`start` 只绑 127.0.0.1,且页面与 `/api/*` 都要求 `PORTAL_ACCESS_TOKEN`
-> (`proxy.ts`,fail-closed)。控制面目前没有 scoped/只读 Key,`/admin/*` 聚合视图需要 admin Key;
+> (`proxy.ts`,fail-closed;token 不进 URL,浏览器用 POST /login 换 HttpOnly 会话 cookie)。
+> Portal 只接受 `Host: 127.0.0.1` / `[::1]`(`PORTAL_ALLOWED_HOSTS` 可追加,**不要加 `localhost`**):cookie 不按端口隔离,
+> 而沙盒预览走 `localhost:18000`,用不同主机名可使预览页/租户代码拿不到 Portal 的 cookie;
+> cookie 另要求同源上下文(`Sec-Fetch-Site`/`Origin`),脚本用 `x-portal-token` 头。控制面目前没有 scoped/只读 Key,`/admin/*` 聚合视图需要 admin Key;
 > 后续若控制面支持只读 Key,Portal 的 `SANDBOX_API_KEY` 应改用它。
 
 > Bearer Token 只留在本机 Node(BFF)进程,浏览器永不接触。控制面未起时页面显示友好错误提示。

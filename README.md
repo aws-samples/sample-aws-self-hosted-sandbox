@@ -48,7 +48,7 @@
 一个轻量级的 E2B / Fly.io 风格控制台（[`portal/`](portal/)），用于快速演示与观测沙盒平台：全局总览
 所有沙盒状态、节点水位、暖池水位与事件时间线，并可直接在 API Playground 里跑 create / suspend / resume /
 exec / destroy，实时看到每次调用的响应与耗时。**纯本地运行**（`npm run dev` + `kubectl port-forward`，仅绑 127.0.0.1；
-须设置 `PORTAL_ACCESS_TOKEN`（至少 16 字符），未设置时拒绝一切请求），详见 [portal/README.md](portal/README.md)。
+须设置 `PORTAL_ACCESS_TOKEN`（至少 16 字符），未设置时拒绝一切请求；浏览器请打开 `http://127.0.0.1:3000`（不是 `localhost`）并在登录表单输入该 token），详见 [portal/README.md](portal/README.md)。
 
 | Dashboard 总览 | 沙盒详情 + 性能指标 |
 |---|---|

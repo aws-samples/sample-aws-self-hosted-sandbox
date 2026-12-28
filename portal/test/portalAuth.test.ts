@@ -1,49 +1,72 @@
-// 运行:npm test(node --test;直接跑 .ts 需 Node 22.18+)
+// 纯函数单测。运行:npm test(tsx --test,Node 20+ 可用)。token 一律显式传入,不读环境变量。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { checkAuth, safeEqual } from "../lib/portalAuth.ts";
+import { checkAuth, hostAllowed, login, safeEqual, sessionValue, COOKIE_NAME } from "../lib/portalAuth.ts";
 
 const TOKEN = "0123456789abcdef0123456789abcdef";
+const H = (o: Record<string, string>) => new Headers({ host: "127.0.0.1:3000", ...o });
+const status = (r: { ok: boolean; status?: number }) => (r.ok ? 200 : r.status);
 
-test("fail-closed when PORTAL_ACCESS_TOKEN unset, empty or too short", () => {
+test("fail-closed when token unset, empty or too short", async () => {
   for (const t of [undefined, "", "   ", "short"]) {
-    const r = checkAuth({ cookie: t, header: t, authorization: `Bearer ${t}` }, t);
-    assert.equal(r.ok, false);
-    assert.equal(!r.ok && r.status, 503);
+    assert.equal(status(await checkAuth(H({ "x-portal-token": String(t) }), t)), 503);
   }
 });
 
-test("no credentials / wrong credentials -> 401", () => {
-  assert.deepEqual(checkAuth({}, TOKEN), {
-    ok: false,
-    status: 401,
-    error: "unauthorized: missing or invalid portal token",
-  });
-  for (const c of [
-    { cookie: "wrong" },
-    { header: TOKEN + "x" },
+test("Host must be the dedicated loopback name (localhost shares cookies with previews)", async () => {
+  for (const host of ["localhost:3000", "evil.example.com", "127.0.0.1.evil.com", ""]) {
+    assert.equal(status(await checkAuth(H({ host, "x-portal-token": TOKEN }), TOKEN)), 403, host);
+  }
+  assert.equal(status(await checkAuth(H({ "x-portal-token": TOKEN }), TOKEN)), 200);
+  assert.equal(status(await checkAuth(H({ host: "[::1]:3000", "x-portal-token": TOKEN }), TOKEN)), 200);
+  assert.equal(hostAllowed("portal.lan:3000", "portal.lan"), true);
+});
+
+test("no / wrong credentials -> 401", async () => {
+  assert.equal(status(await checkAuth(H({}), TOKEN)), 401);
+  for (const h of <Record<string, string>[]>[
+    { "x-portal-token": "wrong" },
+    { "x-portal-token": TOKEN + "x" },
     { authorization: "Bearer nope" },
-    { authorization: TOKEN }, // 缺 Bearer 前缀
-    { query: "wrong" },
+    { authorization: TOKEN },
+    { cookie: `${COOKIE_NAME}=wrong` },
+    { cookie: `${COOKIE_NAME}=${TOKEN}` }, // 原始 token 不是合法会话值
   ]) {
-    const r = checkAuth(c, TOKEN);
-    assert.equal(!r.ok && r.status, 401);
+    assert.equal(status(await checkAuth(H(h), TOKEN)), 401, JSON.stringify(h));
   }
 });
 
-test("valid cookie / header / bearer pass", () => {
-  assert.deepEqual(checkAuth({ cookie: TOKEN }, TOKEN), { ok: true });
-  assert.deepEqual(checkAuth({ header: TOKEN }, TOKEN), { ok: true });
-  assert.deepEqual(checkAuth({ authorization: `Bearer ${TOKEN}` }, TOKEN), { ok: true });
+test("header / bearer / session cookie pass", async () => {
+  const session = await sessionValue(TOKEN);
+  assert.notEqual(session, TOKEN);
+  assert.equal(status(await checkAuth(H({ "x-portal-token": TOKEN }), TOKEN)), 200);
+  assert.equal(status(await checkAuth(H({ authorization: `Bearer ${TOKEN}` }), TOKEN)), 200);
+  assert.equal(status(await checkAuth(H({ cookie: `a=b; ${COOKIE_NAME}=${session}` }), TOKEN)), 200);
 });
 
-test("valid query token flags viaQuery", () => {
-  assert.deepEqual(checkAuth({ query: TOKEN }, TOKEN), { ok: true, viaQuery: true });
+test("session cookie only valid in same-origin context", async () => {
+  const cookie = `${COOKIE_NAME}=${await sessionValue(TOKEN)}`;
+  const ok: Record<string, string>[] = [{}, { "sec-fetch-site": "same-origin" }, { origin: "http://127.0.0.1:3000" }];
+  for (const h of ok) assert.equal(status(await checkAuth(H({ cookie, ...h }), TOKEN)), 200);
+  const bad: Record<string, string>[] = [
+    { "sec-fetch-site": "same-site" }, // 同主机不同端口(如 localhost 预览页)
+    { "sec-fetch-site": "cross-site" },
+    { origin: "http://127.0.0.1:18000" },
+    { origin: "http://localhost:18000" },
+    { origin: "null" },
+  ];
+  for (const h of bad) assert.equal(status(await checkAuth(H({ cookie, ...h }), TOKEN)), 401, JSON.stringify(h));
+});
+
+test("login", async () => {
+  assert.equal((await login(TOKEN, TOKEN)).ok, true);
+  assert.equal(status(await login("wrong", TOKEN)), 401);
+  assert.equal(status(await login(null, TOKEN)), 401);
+  assert.equal(status(await login(TOKEN, "short")), 503);
 });
 
 test("safeEqual", () => {
   assert.equal(safeEqual("a", "a"), true);
   assert.equal(safeEqual("a", "b"), false);
   assert.equal(safeEqual("a", "ab"), false);
-  assert.equal(safeEqual("", ""), true);
 });

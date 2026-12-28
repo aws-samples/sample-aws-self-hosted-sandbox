@@ -9,7 +9,7 @@
     "start": "next start -H 127.0.0.1",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/"
+    "test": "tsx --test --test-concurrency=1 test/*.test.ts"
   },
   "engines": {
     "node": ">=20.9.0"
@@ -25,6 +25,7 @@
     "@types/react-dom": "18.3.0",
     "eslint": "9.39.2",
     "eslint-config-next": "16.3.8",
+    "tsx": "^4.23.16",
     "typescript": "5.5.3"
   }
 }

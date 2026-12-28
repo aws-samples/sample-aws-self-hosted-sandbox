@@ -53,7 +53,7 @@ A lightweight E2B / Fly.io-style console ([`portal/`](portal/)) for demoing and 
 a global overview of all sandboxes, node capacity, warm-pool level and an event timeline, plus an API
 Playground to run create / suspend / resume / exec / destroy and see each call's response and latency live.
 **Runs locally** (`npm run dev` + `kubectl port-forward`), bound to 127.0.0.1 only; `PORTAL_ACCESS_TOKEN`
-(at least 16 characters) is required, and all requests are rejected without it. See [portal/README.md](portal/README.md).
+(at least 16 characters) is required, and all requests are rejected without it. In the browser, open `http://127.0.0.1:3000` (not `localhost`) and enter the token in the login form. See [portal/README.md](portal/README.md).
 
 | Dashboard Overview | Sandbox Detail + Metrics |
 |---|---|
