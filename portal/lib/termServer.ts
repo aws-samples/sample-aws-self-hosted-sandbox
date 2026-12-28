@@ -272,8 +272,8 @@ export function termServerCommand(secret: string, allowedOrigin: string, port = 
     `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^${py} /tmp/term-server.py' && kill \${p#/proc/}; done 2>/dev/null; sleep 0.3; `;
   return (
     // 原子安装:先写本次专用临时文件再 mv;任何一步失败即中止,绝不回退去跑旧脚本
-    `umask 077; ` +
-    `{ echo ${b64} | base64 -d > ${tmp} && mv -f ${tmp} /tmp/term-server.py; } || ` +
+    // umask 只作用于安装子 shell,不泄漏给 term-server 及其 PTY 里的用户 shell
+    `{ (umask 077; echo ${b64} | base64 -d > ${tmp}) && mv -f ${tmp} /tmp/term-server.py; } || ` +
     `{ rm -f ${tmp}; echo "terminal server install failed"; exit 1; }; ` +
     killOld +
     `rm -f ${log}; ` +

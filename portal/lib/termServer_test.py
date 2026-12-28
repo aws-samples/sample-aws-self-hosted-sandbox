@@ -426,8 +426,12 @@ class LauncherIntegration(unittest.TestCase):
             s = _handshake(port, ORIGIN)
             self.assertIn(b"101", _read_all(s, HDR_END))
             s.sendall(_frame(self.secret.encode()))
-            s.sendall(_frame(b"echo PWN$((40+2))\n"))
-            self.assertIn(b"PWN42", _read_all(s, b"PWN42"))
+            s.sendall(_frame(b"echo PWN$((40+2)) UM=$(umask)/\n"))
+            out, end = b"", time.time() + 5
+            while time.time() < end and not re.search(rb"PWN42 UM=\d+/", out):
+                out += _read_all(s, b"/\r\n", secs=0.5)
+            self.assertRegex(out, rb"PWN42 UM=\d+/")
+            self.assertNotRegex(out, rb"UM=0*77/")  # 安装用的 umask 077 不得泄漏进用户 shell
             s.close()
         finally:
             subprocess.run(["pkill", "-f", "term-server.py %d" % port])
