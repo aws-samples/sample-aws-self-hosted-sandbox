@@ -82,7 +82,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     文件上传/下载接口返回 503（命令可能已执行，不要盲目重试）。控制面把这类响应写给客户端有总时限
     `RESPONSE_WRITE_TIMEOUT_S`（默认 60s），慢读客户端最多占住控制面预算这么久。
     `MAX_EXEC_OUTPUT_BYTES`、`EXEC_REPLY_BUDGET_BYTES`、`REPLY_BUDGET_BYTES`、
-    `MAX_NODE_AGENT_RESPONSE_BYTES` 必须为正整数且不超过代码内置的最大值，否则进程启动即失败。控制面读取 node-agent 回包的上限为
+    `MAX_NODE_AGENT_RESPONSE_BYTES`、`RESPONSE_WRITE_TIMEOUT_S`（最大 3600）必须为正整数且不超过代码内置的最大值，否则进程启动即失败。控制面读取 node-agent 回包的上限为
     `MAX_NODE_AGENT_RESPONSE_BYTES`（默认 32MiB），调大前者时须保证后者仍不小于它并留封装余量（两端都按序列化后的回包计，含 SSH 兜底）。内存预算按 16 倍线上字节估算（转义密集回包解析+序列化实测约 2.5~13 倍），所以 `EXEC_REPLY_BUDGET_BYTES`/`REPLY_BUDGET_BYTES` 决定可同时在途的大回包个数。
     stage2 的 node-agent DaemonSet 内存 limit 为 `2Gi`。
 

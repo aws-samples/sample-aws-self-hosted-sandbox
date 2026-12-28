@@ -1147,9 +1147,10 @@ def exec_sandbox(sid: str, cmd: str, caller_tenant: str | None = None) -> tuple[
 import base64 as _b64
 import shlex as _shlex
 
+# 把 exec/文件响应写给客户端的总时限(慢读客户端不能长期占住回包内存预算);须为正整数
+RESPONSE_WRITE_TIMEOUT_S = reply_budget.positive_int_env("RESPONSE_WRITE_TIMEOUT_S", 60, 3600)
+
 # 单文件大小上限(base64 over exec,过大易超时/占内存)。可用 env 调整。
-# 把 exec/文件响应写给客户端的总时限(慢读客户端不能长期占住回包内存预算)
-RESPONSE_WRITE_TIMEOUT_S = int(os.environ.get("RESPONSE_WRITE_TIMEOUT_S", "60"))
 MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 * 1024)))  # 10MB
 
 
