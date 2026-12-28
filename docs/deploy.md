@@ -71,10 +71,19 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     拖垮 kubelet/containerd/SSM 导致整机 NotReady。该设置持久化在
     `/etc/systemd/system.control/sbx.slice.d/50-MemoryMax.conf`。
 16. **exec 回包与 node-agent 内存上限**：node-agent 限制单次 exec 的输出为
-    `MAX_EXEC_OUTPUT_BYTES`（默认 16MiB），总耗时不超过请求的 `timeout`（默认 60s，墙钟）；
-    node-agent 分别返回 413 `exec_output_too_large` / 504 `exec_deadline_exceeded`
-    （经控制面 API 表现为 500）。控制面读取 node-agent 回包的上限为
-    `MAX_NODE_AGENT_RESPONSE_BYTES`（默认 128MiB），调大前者时须保证后者仍为其数倍（SSH 兜底输出中的控制字符经 JSON 编码最多膨胀至 6 倍，另有封装开销）。
+    `MAX_EXEC_OUTPUT_BYTES`（默认 16MiB，作用于序列化后的那一行 JSON 回包，即转义后的
+    stdout+stderr，不是解码后的字符数），总耗时（vsock 连接/握手、重试、SSH 兜底共用一个
+    单调时钟 deadline）不超过请求的 `timeout`（默认 60s）；请求发出后的失败不再重试或回退 SSH。
+    node-agent 分别返回 413 `exec_output_too_large` / 504 `exec_deadline_exceeded` /
+    502 `exec_reply_invalid`（回包非扁平 `{rc:int,stdout:str,stderr:str}`）/
+    503 `exec_reply_budget_exhausted`（在途回包内存超过 `EXEC_REPLY_BUDGET_BYTES`，默认 1GiB），
+    经控制面 API 表现为 500；预算检查发生在命令已执行之后，因此 503 不代表命令没跑，**不要盲目重试**。预算只约束 exec 回包（含文件上传/下载），不影响 create/suspend/resume 等生命周期调用。预算持有到响应写完；尚无按租户的在途限额（已知局限）。`MAX_FILE_BYTES` 的 base64 下载回包须小于 `MAX_EXEC_OUTPUT_BYTES`，且单个回包上限乘 16 不得超过预算，否则会一直失败。**回包超时不会取消 guest 内的命令，它可能继续运行。**
+    控制面同样以 `REPLY_BUDGET_BYTES`（默认 512MiB）约束在途回包内存，直到响应写完；超限时 exec 与
+    文件上传/下载接口返回 503（命令可能已执行，不要盲目重试）。控制面把这类响应写给客户端有总时限
+    `RESPONSE_WRITE_TIMEOUT_S`（默认 60s），慢读客户端最多占住控制面预算这么久。
+    `MAX_EXEC_OUTPUT_BYTES`、`EXEC_REPLY_BUDGET_BYTES`、`REPLY_BUDGET_BYTES`、
+    `MAX_NODE_AGENT_RESPONSE_BYTES` 必须为正整数且不超过代码内置的最大值，否则进程启动即失败。控制面读取 node-agent 回包的上限为
+    `MAX_NODE_AGENT_RESPONSE_BYTES`（默认 32MiB），调大前者时须保证后者仍不小于它并留封装余量（两端都按序列化后的回包计，含 SSH 兜底）。内存预算按 16 倍线上字节估算（转义密集回包解析+序列化实测约 2.5~13 倍），所以 `EXEC_REPLY_BUDGET_BYTES`/`REPLY_BUDGET_BYTES` 决定可同时在途的大回包个数。
     stage2 的 node-agent DaemonSet 内存 limit 为 `2Gi`。
 
 ---

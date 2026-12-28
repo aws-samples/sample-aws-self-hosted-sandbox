@@ -237,7 +237,7 @@ POST /sandboxes/{id}/resume
 # 执行命令
 POST /sandboxes/{id}/exec
 {"cmd": "npm test"}
-# 上限：stdout+stderr 默认 ≤16MiB（node-agent env MAX_EXEC_OUTPUT_BYTES）,总耗时 ≤60s;超限返回错误,不会重试或重跑命令
+# 上限：序列化后的那一行 JSON 回包(转义后的 stdout+stderr,不是解码后的字符数)默认 ≤16MiB（node-agent env MAX_EXEC_OUTPUT_BYTES）;总耗时(vsock 连接、重试、SSH 兜底共用一个 deadline) ≤60s;超限返回错误,不会重试或重跑命令。回包超时不会取消 guest 内的命令,它可能继续运行
 
 # 端口暴露（vibe coding / web 预览）—— 任意端口,经反代访问沙盒内服务
 ANY  /s/{id}/{port}/{path}   # → 反代进 guest;路径路由,支持多沙盒暴露同一端口;支持 WebSocket
@@ -511,7 +511,7 @@ python3 node-agent/pinning_test.py
 python3 node-agent/exec_limits_test.py
 python3 -m sandbox_api.exec_limits_test
 # 期望(Python 3.12)：控制面 63/63 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
-#      + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 11/11 + 控制面 exec limits 4/4 PASS
+#      + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 33/33 + 控制面 exec limits 19/19 PASS
 ```
 
 ---

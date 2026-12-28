@@ -19,6 +19,7 @@ from typing import Any
 
 from sandbox_api import db
 from sandbox_api import node_agent_auth
+from sandbox_api import reply_budget
 from sandbox_api.observability import (
     current_request_id,
     inject_trace_headers,
@@ -28,10 +29,13 @@ from sandbox_api.driver import Capabilities, SandboxSpec, UnsupportedOperation
 
 # node-agent 监听端口(DaemonSet hostNetwork 模式)
 NODE_AGENT_PORT = int(os.environ.get("NODE_AGENT_PORT", "8002"))
-# 读取 node-agent 回包的字节上限(有界读取,防止被撑爆控制面内存)。须大于 node-agent 的
-# MAX_EXEC_OUTPUT_BYTES(默认 16MiB)的数倍:SSH 兜底输出里的控制字符经 json.dumps 会膨胀至 6 倍。
-MAX_NODE_AGENT_RESPONSE_BYTES = int(
-    os.environ.get("MAX_NODE_AGENT_RESPONSE_BYTES", str(128 * 1024 * 1024)))
+# 读取 node-agent 回包的字节上限(有界读取,防止被撑爆控制面内存)。须不小于 node-agent
+# MAX_EXEC_OUTPUT_BYTES(默认 16MiB,node-agent 对序列化后的回包同口径限制,含 SSH 兜底)并留封装余量。
+# 启动时校验为正数且 ≤1GiB(负数/0 不得变成"无上限"读取)。
+MAX_NODE_AGENT_RESPONSE_BYTES = reply_budget.positive_int_env(
+    "MAX_NODE_AGENT_RESPONSE_BYTES", 32 * 1024 * 1024, 1024 * 1024 * 1024)
+# node-agent 错误体只用于报错信息,只读很小一段。
+_ERROR_BODY_BYTES = 4096
 KERNEL_PATH     = os.environ.get("FC_KERNEL_PATH", "/opt/sbx/vmlinux")
 S3_BUCKET       = os.environ.get("SNAPSHOT_S3_BUCKET", "")
 # 快照持久化目标(可选开关)。默认把快照上传 S3 作为权威副本:节点/状态卷丢失后仍可
@@ -423,7 +427,7 @@ class FirecrackerDriver:
         resp = self._agent(record["node"], "POST", "/vm/exec", {
             "id":  sandbox_id,
             "cmd": cmd,
-        })
+        }, exec_reply=True)
         return resp.get("rc", -1), resp.get("stdout", ""), resp.get("stderr", "")
 
     # ------------------------------------------------------------------
@@ -602,7 +606,7 @@ class FirecrackerDriver:
     # ------------------------------------------------------------------
 
     def _agent(self, node: str, method: str, path: str, body: Any = None,
-               timeout: int = 120) -> dict:
+               timeout: int = 120, exec_reply: bool = False) -> dict:
         # node 可以是 "ip" 或 "ip:port";后者已含 port,不再追加
         host = node if ":" in node else f"{node}:{NODE_AGENT_PORT}"
         url  = f"http://{host}{path}"
@@ -618,15 +622,43 @@ class FirecrackerDriver:
                 url, data=data, headers=headers, method=method
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
-                    raw = r.read(MAX_NODE_AGENT_RESPONSE_BYTES + 1)
-                    if len(raw) > MAX_NODE_AGENT_RESPONSE_BYTES:
+                with urllib.request.urlopen(req, timeout=timeout) as r, \
+                        reply_budget.reservation() as res:
+                    cap = MAX_NODE_AGENT_RESPONSE_BYTES
+                    try:
+                        declared = int(r.headers.get("Content-Length", "0") or 0)
+                    except ValueError:
+                        declared = 0
+                    if declared > cap:
                         raise RuntimeError(
-                            f"node-agent {method} {path} response exceeded "
-                            f"{MAX_NODE_AGENT_RESPONSE_BYTES} bytes")
-                    return json.loads(raw)
+                            f"node-agent {method} {path} response exceeded {cap} bytes")
+                    # 有界读取 + 逐块计入内存预算:不会一次 read() 出任意大的回包。
+                    chunks: list[bytes] = []
+                    total = reserved = 0
+                    try:
+                        while True:
+                            chunk = r.read(min(65536, cap + 1 - total))
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > cap:
+                                raise RuntimeError(
+                                    f"node-agent {method} {path} response exceeded {cap} bytes")
+                            if exec_reply:  # 只对 exec 回包计预算,生命周期操作不能因预算满而失败
+                                reserved += res.add(len(chunk))
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                        del chunks
+                        return reply_budget.parse_exec_reply(raw) if exec_reply \
+                            else json.loads(raw)
+                    except BaseException:
+                        res.give_back(reserved)  # 失败不占预算;成功则持有到响应写完
+                        raise
             except urllib.error.HTTPError as e:
-                body_txt = e.read().decode(errors="replace")
+                try:
+                    body_txt = e.read(_ERROR_BODY_BYTES).decode(errors="replace")
+                finally:
+                    e.close()
                 raise RuntimeError(
                     f"node-agent {method} {path} → {e.code}: {body_txt}"
                 ) from e

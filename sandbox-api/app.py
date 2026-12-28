@@ -38,6 +38,7 @@ from botocore.exceptions import ClientError
 
 from sandbox_api import db
 from sandbox_api import node_agent_auth
+from sandbox_api import reply_budget
 from sandbox_api.autosleep import AutoSleeper
 from sandbox_api.crd import (
     CRDCreateOutcomeUnknown,
@@ -1147,6 +1148,8 @@ import base64 as _b64
 import shlex as _shlex
 
 # 单文件大小上限(base64 over exec,过大易超时/占内存)。可用 env 调整。
+# 把 exec/文件响应写给客户端的总时限(慢读客户端不能长期占住回包内存预算)
+RESPONSE_WRITE_TIMEOUT_S = int(os.environ.get("RESPONSE_WRITE_TIMEOUT_S", "60"))
 MAX_FILE_BYTES = int(os.environ.get("MAX_FILE_BYTES", str(10 * 1024 * 1024)))  # 10MB
 
 
@@ -1322,6 +1325,23 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             n = 0
         return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+    def _respond_with_reply_budget(self, produce) -> None:
+        """exec/文件类响应:node-agent 回包内存预算一直持有到响应写完;写给客户端有总时限
+        (sendall 的超时是总时长),慢读客户端撑不住预算超过 RESPONSE_WRITE_TIMEOUT_S。"""
+        with reply_budget.reservation():
+            try:
+                code, result = produce()
+            except reply_budget.ReplyBudgetExceeded as e:
+                code, result = 503, {
+                    "error": str(e),
+                    "note": "the command may already have executed; do not blindly retry",
+                }
+            self.connection.settimeout(RESPONSE_WRITE_TIMEOUT_S)
+            try:
+                self._send(code, result)
+            except OSError:  # 客户端慢/断开:放弃这次响应,释放预算
+                self.close_connection = True
 
     def _send_internal_error(self, exc: Exception) -> None:
         log_event(
@@ -1665,8 +1685,8 @@ class Handler(BaseHTTPRequestHandler):
                 path = (self._qs().get("path") or [""])[0]
                 if not path:
                     return self._send(400, {"error": "missing ?path="})
-                code, result = download_file(sid, path, ct)
-                return self._send(code, result)
+                return self._respond_with_reply_budget(
+                    lambda: download_file(sid, path, ct))
 
             # GET /sandboxes/{id}
             if len(p) != 2:
@@ -1729,8 +1749,8 @@ class Handler(BaseHTTPRequestHandler):
 
             if action == "exec":
                 cmd = self._body().get("cmd", "echo no-cmd")
-                code, result = exec_sandbox(sid, cmd, ct)
-                return self._send(code, result)
+                return self._respond_with_reply_budget(
+                    lambda: exec_sandbox(sid, cmd, ct))
 
         self._send(404, {"error": "not found"})
 
@@ -1753,8 +1773,8 @@ class Handler(BaseHTTPRequestHandler):
             content_b64 = body.get("content_b64", "")
             if not content_b64:
                 return self._send(400, {"error": "missing content_b64"})
-            code, result = upload_file(p[1], path, content_b64, _get_caller_tenant(self))
-            return self._send(code, result)
+            return self._respond_with_reply_budget(
+                lambda: upload_file(p[1], path, content_b64, _get_caller_tenant(self)))
         self._send(404, {"error": "not found"})
 
 
