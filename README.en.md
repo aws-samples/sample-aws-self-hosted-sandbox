@@ -127,6 +127,9 @@ The current implementation also has two important boundaries:
 - Newly created or resumed VMMs run as host-owned `sbx-vmm-<id>.service` units, outside the node-agent
   Pod cgroup. During the first upgrade, old VMMs still use the legacy Pod cgroup and must be
   checkpointed/drained before replacing node-agent. Roll out phase3 host helpers and jailer first.
+  node-agent also requires Firecracker ≥ `v1.16.0` (resume depends on `vsock_override`): when
+  upgrading an existing deployment, roll the hosts first (new Firecracker and new `sbx-vmm-runtime`),
+  or the new node-agent will not become ready.
 - Same-AZ recovery now includes EBS takeover, OD standby restore, repatriation to an empty Spot node,
   old-volume cleanup, and exact OD scale-down. Cross-AZ failure still requires S3 or another cross-AZ
   authority. These runtime/auth/recycle changes have local regression coverage but have not yet been

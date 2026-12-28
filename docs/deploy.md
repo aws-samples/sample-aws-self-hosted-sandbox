@@ -61,9 +61,20 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
 14. **首次从旧 Pod-cgroup 版本升级有固定顺序**：先 apply phase3 并替换/疏散旧
     sandbox 与 recovery 节点，确认宿主存在 `/usr/local/sbin/sbx-vmm-runtime`、
     `/usr/local/sbin/sbx-state-volume` 和固定版本的 `firecracker-jailer`，再升级
-    stage2/node-agent。当前默认固定 `v1.16.1`；宿主 helper 会拒绝低于
-    `v1.14.1` 的 Firecracker/jailer。
-    直接先删旧 node-agent Pod 会连带杀死仍在旧 Pod cgroup 内的 VMM。
+    stage2/node-agent。直接先删旧 node-agent Pod 会连带杀死仍在旧 Pod cgroup 内的 VMM。
+    当前默认固定 `v1.16.1`；宿主 helper 会拒绝低于
+    `v1.16.0` 的 Firecracker/jailer（resume 依赖 `/snapshot/load` 的
+    `vsock_override`，v1.16.0 才支持；更早版本会拒绝每一次 resume）。
+    node-agent 的 readiness 也要求宿主 helper `check` 报告 ≥ `v1.16.0`，
+    所以**必须先滚动宿主（phase3：新 Firecracker + 新 `sbx-vmm-runtime`）再升级 node-agent**，
+    否则新 node-agent 不会就绪。
+    升级到修复 Continuum #3 的 node-agent 后：沙盒目录归属改记在
+    `/var/lib/sbx/.ownership/`（root 0700，VMM 不可写）。旧版 `runtime.json`
+    里的 `owned_dirs` 只在严格校验后迁移：只接受不再存活、且没有其他沙盒声明的
+    `warm-*` 源目录。旧版按快照内容建的 `v.sock` symlink 只有指向已校验 warm
+    源目录时才会被 exec 使用，其余的在 node-agent 启动恢复时删除，exec 也会拒绝。
+    受影响的旧 VM 执行一次 suspend/resume 即可（resume 会把 vsock 重新绑定到
+    `{SBX_BASE}/{sid}/v.sock`），也可以疏散后重建该节点。
 15. **VMM 统一归入 `sbx.slice` 并设内存上限**：`sbx-vmm-runtime` 现用
     `systemd-run --slice sbx.slice` 启动所有 Firecracker VMM，并把该 slice 的
     `MemoryMax` 设为 `88%`（可用环境变量 `VMM_SLICE`、`VMM_SLICE_MEMORY_MAX` 覆盖）。
