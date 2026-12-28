@@ -1024,6 +1024,58 @@ class TestPortExposure(unittest.TestCase):
             app.ALLOW_ALL_PORTS = old
 
     @mock_aws
+    def test_resolve_denies_legacy_terminal_port(self):
+        """PROXY_DENY_PORTS(默认 7681,旧版无鉴权终端,Continuum #4)→ 403,且不触发唤醒;新终端口 7682 放行。"""
+        _create_tables()
+        from sandbox_api import db, app
+        db.put({"id": "px2c", "tenant_id": "t", "state": "slept", "autostart": True,
+                "driver": "firecracker", "node": "10.0.1.5",
+                "services": [{"port": 7681}], "updated_at": db._utcnow()})
+        self.assertIn(7681, app.PROXY_DENY_PORTS)
+        self.assertNotIn(7682, app.PROXY_DENY_PORTS)
+        woken = []
+        old_wake = app._ensure_awake
+        app._ensure_awake = lambda sid, rec: woken.append(sid) or rec
+        try:
+            code, body = app.resolve_proxy_target("px2c", 7681)   # 即使显式声明为 service 也拒绝
+            self.assertEqual(code, 403)
+            self.assertEqual(woken, [])
+            app.resolve_proxy_target("px2c", 7682)                # 未被拒绝:走到唤醒逻辑
+            self.assertEqual(woken, ["px2c"])
+        finally:
+            app._ensure_awake = old_wake
+
+    def test_deny_ports_parsing_keeps_legacy_terminal_port(self):
+        from sandbox_api import app
+        self.assertEqual(app._parse_deny_ports(""), frozenset({7681}))
+        self.assertEqual(app._parse_deny_ports("22, 8022"), frozenset({7681, 22, 8022}))  # 自定义不能移除 7681
+        for bad in ("7681;7682", "abc", "0", "65536", "-1"):
+            with self.assertRaises(ValueError, msg=bad):
+                app._parse_deny_ports(bad)
+
+    def test_proxy_base_url_validation(self):
+        from sandbox_api import app
+        self.assertEqual(app._parse_proxy_base(""), "")
+        self.assertEqual(app._parse_proxy_base("https://sbx.example.com/"), "https://sbx.example.com")
+        self.assertEqual(app._parse_proxy_base("https://sbx.example.com:8443"), "https://sbx.example.com:8443")
+        self.assertEqual(app._parse_proxy_base("http://localhost:18000"), "http://localhost:18000")
+        for bad in ("http://nlb.example.com", "ftp://x", "https://", "https://a/path", "https://u@a", "nlb.example"):
+            with self.assertRaises(ValueError, msg=bad):
+                app._parse_proxy_base(bad)
+
+    def test_admin_cluster_prefers_validated_proxy_base(self):
+        from sandbox_api import app
+        old = (app.PROXY_BASE_URL, app.NLB_HOSTNAME)
+        try:
+            app.NLB_HOSTNAME = "nlb.example"
+            app.PROXY_BASE_URL = ""
+            self.assertEqual(app.admin_cluster()[1]["proxy_base"], "http://nlb.example")
+            app.PROXY_BASE_URL = "https://sbx.example.com"
+            self.assertEqual(app.admin_cluster()[1]["proxy_base"], "https://sbx.example.com")
+        finally:
+            app.PROXY_BASE_URL, app.NLB_HOSTNAME = old
+
+    @mock_aws
     def test_resolve_undeclared_port_forbidden_when_whitelist(self):
         """关闭 ALLOW_ALL_PORTS → 白名单模式,未声明端口 403。"""
         _create_tables()

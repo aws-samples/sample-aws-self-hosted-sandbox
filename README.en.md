@@ -326,7 +326,8 @@ curl -s -X DELETE $BASE_URL/sandboxes/{id}
 # everything denied when none are declared).
 
 # Interactive Web Terminal: Portal detail page "Open Terminal" button starts a
-# PTY-over-WebSocket terminal in-guest (xterm.js) — no rootfs rebuild needed.
+# PTY-over-WebSocket terminal in-guest (xterm.js) — no rootfs rebuild needed. The terminal has its own auth
+# (one-time secret per launch + Origin check); the secret is single-use; the terminal listens on 7682, and the gateway always denies the legacy unauthenticated port 7681 (`PROXY_DENY_PORTS` can only add more denied ports); non-loopback origins require HTTPS (`PROXY_BASE_URL`). Until the terminal has a dedicated origin it is disabled by default; operators opt in with `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` after accepting the risk.
 
 # File upload / download (base64 over exec, small files ≤10MB)
 curl -s -X PUT "$BASE_URL/sandboxes/{id}/files?path=/root/app.py" -d '{"content_b64":"..."}'

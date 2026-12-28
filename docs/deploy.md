@@ -552,6 +552,11 @@ EOF
 > - **预览 URL 不按租户隔离**：`/s/` 不走 API key 鉴权,`EXPOSE_TOKEN` 对所有租户相同 —— 应把它视为共享凭证,知道 URL 与 token 的任何人都能访问任意沙盒的已暴露端口。
 > - **WebSocket** 已支持透传（Vite HMR / SSE / Web Terminal 均可）。
 > - **交互式终端 / Demo Web**：Portal 详情页"打开终端""启动 Demo Web"按钮,一键在 guest 内起服务(无需重建 rootfs)。
+>   - 终端使用端口 `7682`;`ALLOW_ALL_PORTS=0` 时须在 `services` 中声明该端口。
+>   - **终端默认禁用**:终端页与所有租户预览共用 `/s/` 同一 origin,同源预览页面(如 service worker)可窃取终端凭证。在提供独立终端 origin(Continuum #7)前,运维方确认风险后在 **Portal** 环境(构建期)设 `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 开启。
+>   - 开启后,终端还要求预览入口为 HTTPS 或本机回环。本步的 NLB 走明文 HTTP,经它打开终端会被 Portal 拒绝:为入口配置 TLS 后在控制面设 `PROXY_BASE_URL=https://<域名>`(启动时校验,只接受 `https://host[:port]` 或回环 `http`,非法值启动报错;设置后优先于 `NLB_HOSTNAME` 拼链接),或经 localhost port-forward 访问。确需明文(自担风险)在 Portal 环境设 `NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1`。
+> - **`PROXY_DENY_PORTS`**（逗号分隔,追加拒绝的端口;`7681` 始终被拒绝且不可移除;含非数字或越界(1-65535)项时控制面启动报错）：网关拒绝代理这些端口(返回 403,且不唤醒休眠沙盒),即使 `ALLOW_ALL_PORTS=1` 或已在 `services` 声明。`7681` 是旧版无鉴权终端的端口。
+>   - **升级迁移**:租户自己在 `7681` 上提供的服务升级后经 `/s/` 访问会返回 403,需改到其他端口(并更新 `services` 声明)。升级前已建立的 `/s/.../7681/` WebSocket 隧道存活在旧控制面 Pod 里,滚动升级替换 Pod 时随之断开;若需立即清空,升级后执行 `kubectl rollout restart deployment/sandbox-control-plane -n sandbox-system`。旧 guest 内残留的旧终端进程不再可达,下次在 Portal 打开终端时会被结束。
 > - **文件上传/下载**：`PUT/GET /sandboxes/{id}/files?path=`(base64 over exec,`MAX_FILE_BYTES` 默认 10MB);Portal 详情页有"文件传输"卡片。
 > - **自动休眠 / 唤醒(auto-sleep / auto-wake)**：空闲沙盒自动打快照进 `slept` 状态释放 RAM,请求打到网关 `/s/` 透明 resume 唤醒(对齐 fly.io)。**opt-in,默认关**:仅对创建时声明了 `services[].autostop/autostart`(或 `meta.auto_sleep/auto_wake`)的沙盒生效。控制面 env(可 `kubectl set env` 热更新):
 >   - `AUTO_SLEEP_ENABLED`(默认 `1`):总开关(仅作用于 opt-in 沙盒;`0` 整体关闭扫描)。
@@ -565,7 +570,7 @@ EOF
 
 **验证任意端口 + WebSocket 终端 + 文件传输**：
 ```bash
-# 终端:经 Portal "打开终端" 一键更方便;或浏览器访问 http://<nlb 或 localhost:18000>/s/<id>/7681/。
+# 终端:默认禁用,须先按上文设 NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1;再经 Portal "打开终端" 打开(每次启动带一次性 secret + Origin 校验;secret 单次有效、120s 未用即失效;终端端口 7682;非回环入口须 HTTPS。旧版无鉴权终端用的 7681 始终被网关拒绝,见 PROXY_DENY_PORTS)。
 # 文件:上传后下载校验往返
 B64=$(printf 'hello file' | base64)
 curl -s -X PUT "$BASE/sandboxes/$SID/files?path=/root/t.txt" -H "Authorization: Bearer $API_KEY" \
