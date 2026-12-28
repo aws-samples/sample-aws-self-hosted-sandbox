@@ -162,15 +162,18 @@ def handle(conn):
         _used = True
     pending = pending[1:]
 
-    # 起 PTY 跑 bash
-    pid, master = pty.fork()
+    # 起 PTY 跑 bash(secret 已作废:此后任何异常都必须让进程退出,不能带着端口残留)
+    try:
+        pid, master = pty.fork()
+    except Exception:
+        os._exit(1)
     if pid == 0:
         os.environ["TERM"] = "xterm-256color"
         os.execv("/bin/bash", ["/bin/bash"])
         os._exit(1)
 
-    conn.setblocking(False)
     try:
+        conn.setblocking(False)
         for f in pending:
             os.write(master, f)
         while True:
@@ -261,6 +264,7 @@ export function termServerCommand(secret: string, allowedOrigin: string, port = 
     `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^${py} /tmp/term-server.py' && kill \${p#/proc/}; done 2>/dev/null; sleep 0.3; `;
   return (
     `echo ${b64} | base64 -d > /tmp/term-server.py && ${killOld}` +
+    `rm -f /tmp/term-${port}.log; ` +
     `(TERM_SECRET=${secret} setsid ${py} /tmp/term-server.py ${port} ${allowedOrigin} 0.0.0.0 ` +
     `>/tmp/term-${port}.log 2>&1 &) ; ` +
     `for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do ` +

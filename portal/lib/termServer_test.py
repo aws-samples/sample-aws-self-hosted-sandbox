@@ -115,7 +115,10 @@ class TermServerAuth(unittest.TestCase):
         self.proc.stdout.close()
 
     def _run_cmd(self, s: socket.socket) -> bytes:
-        s.sendall(_frame(b"echo PWN$((40+2))\n"))
+        try:
+            s.sendall(_frame(b"echo PWN$((40+2))\n"))
+        except OSError:  # 服务端已因拒绝而关闭连接
+            return b""
         return _read_all(s, b"PWN42")
 
     def _auth(self) -> socket.socket:
@@ -156,7 +159,10 @@ class TermServerAuth(unittest.TestCase):
             resp = _read_all(s, HDR_END)
             self.assertIn(b"403", resp, origin)
             self.assertNotIn(b"101", resp, origin)
-            s.sendall(_frame(SECRET.encode()))
+            try:
+                s.sendall(_frame(SECRET.encode()))
+            except OSError:
+                pass
             self.assertNotIn(b"PWN42", self._run_cmd(s))
             s.close()
 
@@ -174,7 +180,10 @@ class TermServerAuth(unittest.TestCase):
         # 第一个会话仍在时,重放同一 secret(Origin 正确)被拒,且拿不到 shell
         s2 = _handshake(self.port, ORIGIN)
         self.assertNotIn(b"101", _read_all(s2, HDR_END))
-        s2.sendall(_frame(SECRET.encode()))
+        try:
+            s2.sendall(_frame(SECRET.encode()))
+        except OSError:
+            pass
         self.assertNotIn(b"PWN42", self._run_cmd(s2))
         s1.close()
         s2.close()
@@ -267,12 +276,14 @@ class LauncherIntegration(unittest.TestCase):
         with open(os.path.join(shim, "setsid"), "w") as f:  # macOS 无 setsid
             f.write('#!/bin/sh\nexec "$@"\n')
         os.chmod(os.path.join(shim, "setsid"), 0o755)
+        self.secret = os.urandom(24).hex()
         self.env = dict(os.environ, PATH=shim + os.pathsep + os.environ["PATH"])
 
     def _launch(self, port: int):
-        r = _node_eval('console.log(m.termServerCommand("%s", "%s", %d))' % (SECRET, ORIGIN, port))
+        r = _node_eval('console.log(m.termServerCommand("%s", "%s", %d))' % (self.secret, ORIGIN, port))
         self.assertEqual(r.returncode, 0, r.stderr)
         cmd = r.stdout.strip().replace("/usr/local/bin/python3", sys.executable)
+        cmd = cmd.replace(" 0.0.0.0 ", " 127.0.0.1 ")  # 测试只在回环上监听,不对局域网开放 shell
         cmd = cmd.replace("/tmp/", self.dir + "/")  # guest 的 /tmp 重定向到临时目录
         return subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, env=self.env, timeout=30)
 
@@ -282,10 +293,10 @@ class LauncherIntegration(unittest.TestCase):
         try:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("terminal server on :%d" % port, r.stdout)
-            self.assertNotIn(SECRET, r.stdout + r.stderr)
+            self.assertNotIn(self.secret, r.stdout + r.stderr)
             s = _handshake(port, ORIGIN)
             self.assertIn(b"101", _read_all(s, HDR_END))
-            s.sendall(_frame(SECRET.encode()))
+            s.sendall(_frame(self.secret.encode()))
             s.sendall(_frame(b"echo PWN$((40+2))\n"))
             self.assertIn(b"PWN42", _read_all(s, b"PWN42"))
             s.close()
@@ -295,7 +306,7 @@ class LauncherIntegration(unittest.TestCase):
     def test_launch_reports_failure_when_port_taken(self):
         port = _free_port()
         blocker = socket.socket()
-        blocker.bind(("0.0.0.0", port))
+        blocker.bind(("127.0.0.1", port))
         blocker.listen(1)
         try:
             r = self._launch(port)

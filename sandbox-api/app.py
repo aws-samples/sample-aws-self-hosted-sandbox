@@ -101,7 +101,7 @@ ALLOW_ALL_PORTS = os.environ.get("ALLOW_ALL_PORTS", "1").lower() in ("1", "true"
 # 网关拒绝代理的端口(逗号分隔,空=不拦)。默认 7681:旧版 Portal 在 guest 内起的无鉴权 root PTY 终端
 # 监听该端口(Continuum #4),已部署/已休眠恢复的 guest 里可能仍在运行;新版终端改用 7682 + 鉴权。
 PROXY_DENY_PORTS = frozenset(
-    int(p) for p in os.environ.get("PROXY_DENY_PORTS", "7681").split(",") if p.strip().isdigit())
+    int(p) for p in os.environ.get("PROXY_DENY_PORTS", "7681").replace(" ", "").split(",") if p)  # 非法值直接启动报错(fail-closed)
 
 # 端口暴露鉴权(#5):EXPOSE_TOKEN 非空时,访问 /s/{id}/{port}/ 必须带该 token
 # (query ?token=xxx 或 Cookie sbx_token=xxx 或 Header X-Sbx-Token)。首次带 query token
