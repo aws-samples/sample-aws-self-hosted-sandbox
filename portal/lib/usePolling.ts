@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { apiFetch } from "./apiFetch";
 
 // 简单轮询 hook(POC 用,不引入 WebSocket)。
 // 返回 { data, error, loading, refresh }。intervalMs=0 关闭自动轮询。
@@ -12,7 +13,7 @@ export function usePolling<T>(url: string, intervalMs = 5000) {
 
   const fetchOnce = useCallback(async () => {
     try {
-      const res = await fetch(url, { cache: "no-store" });
+      const res = await apiFetch(url, { cache: "no-store" });
       const json = await res.json();
       // BFF 用 ApiCallResult 包裹上游响应;连接失败时 status=0 + error。
       if (json && typeof json === "object" && "ok" in json) {

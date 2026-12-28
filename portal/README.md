@@ -43,6 +43,8 @@ npm run dev            # → http://127.0.0.1:3000(仅绑回环)
 > 后续若控制面支持只读 Key,Portal 的 `SANDBOX_API_KEY` 应改用它。
 
 > Bearer Token 只留在本机 Node(BFF)进程,浏览器永不接触。控制面未起时页面显示友好错误提示。
+>
+> `/api/*` 的每个 Route Handler 由 `app/api/_lib/guard.ts` 的 `guarded()` 守卫:Host 须为 localhost/127.0.0.1/[::1](防 DNS rebinding);所有方法(含 GET 文件下载)须带正向同源证据 —— `Sec-Fetch-Site: same-origin`、与本站完全一致的 `Origin`、或 UI 自带的 `X-Portal-Request: 1` 头(前端统一经 `lib/apiFetch.ts` 发请求;浏览器只对 https/localhost 发 `Sec-Fetch-Site`,所以纯 http 的自定义主机名靠该头放行)。地址栏直接打开 `/api/...`(`Sec-Fetch-Site: none`)会被拒绝;curl 请加 `-H 'X-Portal-Request: 1'`。带 body 的接口须 `application/json`。需用其他主机名访问时设 `PORTAL_ALLOWED_HOSTS=name1,name2`(并自行让 Next 监听该网卡,默认只监听 127.0.0.1)。`npm test` 先 build 再跑单测 + 端到端(需 Node 22.18+)。
 
 ## 架构
 
