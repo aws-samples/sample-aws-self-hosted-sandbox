@@ -18,11 +18,14 @@
 const TERM_PY = String.raw`
 import os, pty, select, socket, struct, base64, hashlib, hmac, threading, sys, time
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7681
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7682
 ALLOWED_ORIGIN = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
 BIND = sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1"
 SECRET = os.environ.pop("TERM_SECRET", "").encode()  # pop:不让 bash 子进程继承
 AUTH_TIMEOUT_S = 10
+TTL_S = int(os.environ.pop("TERM_TTL_S", "120"))  # secret 有效期:超时未被使用 → 进程退出
+_used = False  # secret 单次有效:一旦有连接认证成功即作废
+_lock = threading.Lock()
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # WebSocket 握手魔术串
 
 HTML = ("""<!doctype html><html><head><meta charset=utf-8><title>sandbox terminal</title>
@@ -98,11 +101,17 @@ def ws_recv_frames(conn, buf):
 
 
 def handle(conn):
+    global _used
     req = b""
-    while b"\r\n\r\n" not in req:
-        c = conn.recv(4096)
-        if not c: conn.close(); return
-        req += c
+    conn.settimeout(AUTH_TIMEOUT_S)  # 读请求头也要有时限
+    try:
+        while b"\r\n\r\n" not in req:
+            c = conn.recv(4096)
+            if not c: conn.close(); return
+            req += c
+            if len(req) > 16384: conn.close(); return
+    except OSError:
+        conn.close(); return
     head = req.split(b"\r\n\r\n", 1)[0].decode(errors="replace")
     lines = head.split("\r\n")
     path = lines[0].split(" ")[1] if lines else "/"
@@ -114,11 +123,13 @@ def handle(conn):
     if headers.get("upgrade", "").lower() != "websocket":
         # 普通 HTTP → 返回 xterm 页面
         conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                     b"Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n"
+                     b"X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
                      b"Content-Length: " + str(len(HTML)).encode() + b"\r\n\r\n" + HTML)
         conn.close(); return
 
     # WebSocket 握手:先校验 Origin(浏览器必带),不匹配直接 403
-    if headers.get("origin", "").strip().lower() != ALLOWED_ORIGIN:
+    if _used or headers.get("origin", "").strip().lower() != ALLOWED_ORIGIN:
         conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
         conn.close(); return
     key = headers.get("sec-websocket-key", "")
@@ -146,6 +157,9 @@ def handle(conn):
         conn.close(); return
     if not hmac.compare_digest(pending[0], SECRET):
         conn.close(); return
+    with _lock:  # 单次使用:认证成功即作废,重放/并发的第二个连接被拒
+        if _used: conn.close(); return
+        _used = True
     pending = pending[1:]
 
     # 起 PTY 跑 bash
@@ -192,6 +206,7 @@ def handle(conn):
         try: os.kill(pid, 9)
         except OSError: pass
         conn.close()
+        os._exit(0)  # 会话结束即退出服务;再次使用需 Portal 重新启动(新 secret)
 
 
 def main():
@@ -202,6 +217,14 @@ def main():
     s.bind((BIND, PORT))
     s.listen(8)
     print("term-server on", BIND, PORT, flush=True)
+
+    def _expire():
+        with _lock:
+            if not _used:
+                os._exit(0)
+    t = threading.Timer(TTL_S, _expire)
+    t.daemon = True
+    t.start()
     while True:
         try:
             conn, _ = s.accept()
@@ -220,12 +243,14 @@ export function newTermSecret(): string {
 }
 
 /**
- * 返回在 guest 内写入 term-server.py 并后台启动的 shell 命令(端口默认 7681)。
+ * 返回在 guest 内写入 term-server.py 并后台启动的 shell 命令(端口默认 TERMINAL_PORT)。
  * secret 经环境变量传入(不落盘、不进 argv);allowedOrigin 为浏览器打开终端页面的 origin
  * (如 http://nlb:8000),WS 握手 Origin 必须与之完全一致。重复启动会先结束旧进程,
  * 保证新 secret 生效。服务经 /s/ 反代访问,故显式绑 0.0.0.0(反代经 guest IP 连入)。
+ * secret 单次有效、120s 内未使用即退出;会话结束服务即退出。命令会等待服务真正监听:
+ * 绑定失败(端口占用等)时打印日志并以非零退出,不会假报成功。
  */
-export function termServerCommand(secret: string, allowedOrigin: string, port = 7681): string {
+export function termServerCommand(secret: string, allowedOrigin: string, port = TERMINAL_PORT): string {
   if (!/^[A-Za-z0-9_-]{32,}$/.test(secret)) throw new Error("invalid terminal secret");
   if (!/^https?:\/\/[A-Za-z0-9.\-:[\]]+$/.test(allowedOrigin)) throw new Error("invalid terminal origin");
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid terminal port");
@@ -238,8 +263,32 @@ export function termServerCommand(secret: string, allowedOrigin: string, port = 
     `echo ${b64} | base64 -d > /tmp/term-server.py && ${killOld}` +
     `(TERM_SECRET=${secret} setsid ${py} /tmp/term-server.py ${port} ${allowedOrigin} 0.0.0.0 ` +
     `>/tmp/term-${port}.log 2>&1 &) ; ` +
-    `sleep 1; echo "terminal server on :${port}"`
+    `for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do ` +
+    `grep -q 'term-server on' /tmp/term-${port}.log 2>/dev/null && break; sleep 0.25; done; ` +
+    `if grep -q 'term-server on' /tmp/term-${port}.log 2>/dev/null; then echo "terminal server on :${port}"; ` +
+    `else echo "terminal server failed to start:"; cat /tmp/term-${port}.log; exit 1; fi`
   );
 }
 
-export const TERMINAL_PORT = 7681;
+/**
+ * 终端端口。注意不是 7681:旧版(无鉴权)终端服务监听 7681,可能仍在已部署/已恢复的 guest 内运行;
+ * 控制面网关默认拒绝代理 7681(PROXY_DENY_PORTS),新版换端口让二者不冲突。
+ */
+export const TERMINAL_PORT = 7682;
+
+/**
+ * 终端 secret 与 PTY 流量都在该 origin 上传输,非本机回环必须 HTTPS/WSS。
+ * 明文 HTTP 仅在回环(port-forward)放行;确需明文(自担风险)设 NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1。
+ */
+export function terminalOriginAllowed(origin: string, allowPlaintext = false): boolean {
+  let u: URL;
+  try {
+    u = new URL(origin);
+  } catch {
+    return false;
+  }
+  if (u.protocol === "https:") return true;
+  if (u.protocol !== "http:") return false;
+  if (["localhost", "127.0.0.1", "[::1]"].includes(u.hostname)) return true;
+  return allowPlaintext;
+}

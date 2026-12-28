@@ -1024,6 +1024,28 @@ class TestPortExposure(unittest.TestCase):
             app.ALLOW_ALL_PORTS = old
 
     @mock_aws
+    def test_resolve_denies_legacy_terminal_port(self):
+        """PROXY_DENY_PORTS(默认 7681,旧版无鉴权终端,Continuum #4)→ 403,且不触发唤醒;新终端口 7682 放行。"""
+        _create_tables()
+        from sandbox_api import db, app
+        db.put({"id": "px2c", "tenant_id": "t", "state": "slept", "autostart": True,
+                "driver": "firecracker", "node": "10.0.1.5",
+                "services": [{"port": 7681}], "updated_at": db._utcnow()})
+        self.assertIn(7681, app.PROXY_DENY_PORTS)
+        self.assertNotIn(7682, app.PROXY_DENY_PORTS)
+        woken = []
+        old_wake = app._ensure_awake
+        app._ensure_awake = lambda sid, rec: woken.append(sid) or rec
+        try:
+            code, body = app.resolve_proxy_target("px2c", 7681)   # 即使显式声明为 service 也拒绝
+            self.assertEqual(code, 403)
+            self.assertEqual(woken, [])
+            app.resolve_proxy_target("px2c", 7682)                # 未被拒绝:走到唤醒逻辑
+            self.assertEqual(woken, ["px2c"])
+        finally:
+            app._ensure_awake = old_wake
+
+    @mock_aws
     def test_resolve_undeclared_port_forbidden_when_whitelist(self):
         """关闭 ALLOW_ALL_PORTS → 白名单模式,未声明端口 403。"""
         _create_tables()

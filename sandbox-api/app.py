@@ -98,6 +98,10 @@ NLB_HOSTNAME    = os.environ.get("NLB_HOSTNAME", "")
 # 无需 create 时预先声明(对齐 E2B/Fly"想暴露什么端口都行"的体验)。
 # 设为 0/false 则退回"仅 services 声明端口可暴露"的白名单模式(更安全,适合多租户生产)。
 ALLOW_ALL_PORTS = os.environ.get("ALLOW_ALL_PORTS", "1").lower() in ("1", "true")
+# 网关拒绝代理的端口(逗号分隔,空=不拦)。默认 7681:旧版 Portal 在 guest 内起的无鉴权 root PTY 终端
+# 监听该端口(Continuum #4),已部署/已休眠恢复的 guest 里可能仍在运行;新版终端改用 7682 + 鉴权。
+PROXY_DENY_PORTS = frozenset(
+    int(p) for p in os.environ.get("PROXY_DENY_PORTS", "7681").split(",") if p.strip().isdigit())
 
 # 端口暴露鉴权(#5):EXPOSE_TOKEN 非空时,访问 /s/{id}/{port}/ 必须带该 token
 # (query ?token=xxx 或 Cookie sbx_token=xxx 或 Header X-Sbx-Token)。首次带 query token
@@ -795,6 +799,8 @@ def resolve_proxy_target(sid: str, port: int) -> tuple[int, dict] | tuple[int, s
     # 基本端口范围校验(防明显非法值)
     if port < 1 or port > 65535:
         return 400, {"error": "port out of range (1-65535)"}
+    if port in PROXY_DENY_PORTS:  # 必须在唤醒之前:被拒绝的请求不能触发 resume
+        return 403, {"error": "port blocked", "hint": "port is in PROXY_DENY_PORTS"}
 
     # 端口白名单校验 —— 必须在唤醒之前,被拒绝的请求不能触发 resume:
     #   ALLOW_ALL_PORTS(默认开)→ 任意端口都放行,用户在 guest 内起在哪个端口都能访问,

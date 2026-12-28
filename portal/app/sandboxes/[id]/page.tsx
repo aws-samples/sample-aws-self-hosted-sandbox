@@ -10,7 +10,7 @@ import { ExposedServices } from "@/components/ExposedServices";
 import { FileTransfer } from "@/components/FileTransfer";
 import { fmtBytes, fmtMib, fmtSecs, fmtTime } from "@/lib/format";
 import { demoWebCommand } from "@/lib/demoWeb";
-import { newTermSecret, termServerCommand, TERMINAL_PORT } from "@/lib/termServer";
+import { newTermSecret, termServerCommand, terminalOriginAllowed, TERMINAL_PORT } from "@/lib/termServer";
 import type { ApiCallResult, ClusterInfo, Sandbox, SandboxEvent } from "@/lib/types";
 
 function redactCmd(j: ApiCallResult): ApiCallResult {
@@ -107,6 +107,14 @@ export default function SandboxDetailPage() {
         // 一次性 secret + Origin 白名单:guest 终端服务只接受带该 secret 的、来自预览 origin 的 WS。
         const secret = newTermSecret();
         const termUrl = new URL(proxyUrl(TERMINAL_PORT), window.location.href);
+        if (!terminalOriginAllowed(termUrl.origin, process.env.NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT === "1")) {
+          setLastCall({
+            ok: false, status: 0, elapsed_ms: 0, method: "-", path: "terminal", body: null,
+            error: "终端需要 HTTPS(预览入口为明文 HTTP 且非本机回环);请为入口配置 TLS,或经 localhost port-forward 访问",
+          });
+          setBusy(null);
+          return;
+        }
         res = await fetch(`/api/sandboxes/${id}/exec`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -115,7 +123,7 @@ export default function SandboxDetailPage() {
         const j = (await res.json()) as ApiCallResult;
         // exec 响应会回显 cmd(含 secret),不能原样显示在页面上
         setLastCall(redactCmd(j));
-        if (j.ok) window.open(`${termUrl.href}#${secret}`, "_blank", "noreferrer");
+        if (j.ok && (j.body as { rc?: number } | null)?.rc === 0) window.open(`${termUrl.href}#${secret}`, "_blank", "noreferrer");
         setBusy(null);
         return;
       } else {

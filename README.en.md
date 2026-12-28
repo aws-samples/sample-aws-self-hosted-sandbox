@@ -327,7 +327,7 @@ curl -s -X DELETE $BASE_URL/sandboxes/{id}
 
 # Interactive Web Terminal: Portal detail page "Open Terminal" button starts a
 # PTY-over-WebSocket terminal in-guest (xterm.js) — no rootfs rebuild needed. The terminal has its own auth
-# (one-time secret per launch + Origin check); visiting /s/{id}/7681/ directly does not give you a shell.
+# (one-time secret per launch + Origin check); the secret is single-use; the terminal listens on 7682, and the gateway denies the legacy unauthenticated port 7681 by default (`PROXY_DENY_PORTS`); non-loopback origins require HTTPS.
 
 # File upload / download (base64 over exec, small files ≤10MB)
 curl -s -X PUT "$BASE_URL/sandboxes/{id}/files?path=/root/app.py" -d '{"content_b64":"..."}'
