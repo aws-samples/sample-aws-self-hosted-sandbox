@@ -92,20 +92,8 @@ ip link set eth0 up
 ip route add default via 172.16.0.1
 echo "nameserver 8.8.8.8" > /etc/resolv.conf
 
-# JuiceFS workspace 挂载（方案 B）
-# JFS_META 由 node-agent 通过 boot_args 注入:只属于本沙盒的卷(rediss:// + AUTH),
-# 卷已由宿主侧 provisioner format 好(含 S3 前缀/凭据),guest 只 mount、不 format。
-# 共享的 Redis/桶从不下发给 guest(见 docs/deploy.md「JuiceFS 安全配置」)。
-if [ -n "${JFS_META:-}" ]; then
-  # 挂载 /workspace（writeback + 本地缓存加速小文件写）
-  mkdir -p /workspace /var/jfscache
-  juicefs mount "${JFS_META}" /workspace \
-    --writeback \
-    --cache-dir /var/jfscache \
-    --cache-size 10240 \
-    --buffer-size 1024 \
-    -d 2>/dev/null || echo "[sbxinit] JuiceFS mount failed, continuing without workspace"
-fi
+# JuiceFS: guest 内不再挂载。共享元数据/桶/口令不能下发给 guest(Continuum #2 / CWE-653),
+# 见 docs/deploy.md「JuiceFS 安全配置」。
 
 echo "[sbxinit] ready"
 exec /bin/bash
@@ -121,7 +109,7 @@ RUN apt-get update && apt-get install -y \
 RUN npm install -g @anthropic-ai/claude-code
 # JuiceFS 客户端(供 guest 内挂 /workspace);失败不阻断镜像构建
 RUN curl -sSL https://d.juicefs.com/install | sh - || echo "juicefs install skipped"
-# sbxinit：网络初始化 + 可选 JuiceFS 挂载（本沙盒专属卷 JFS_META 由 boot_args 注入）
+# sbxinit：网络初始化
 COPY sbxinit /sbin/sbxinit
 RUN chmod +x /sbin/sbxinit
 DOCKER

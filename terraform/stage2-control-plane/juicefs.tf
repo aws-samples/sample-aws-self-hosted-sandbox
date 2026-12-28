@@ -4,13 +4,9 @@
 #   /workspace  = JuiceFS 客户端在 guest 内运行，数据落 S3，元数据落 ElastiCache Redis
 #
 # 隔离(Continuum #2 / CWE-653)：这里的 Redis/桶是共享基础设施，绝不下发给 guest。
-#   node-agent 只给 guest 注入"本沙盒专属卷"的 rediss:// 元数据 URL(带 AUTH 口令)，
-#   来源是宿主上的 {JUICEFS_VOLUME_DIR}/{sandbox_id}.url，由宿主侧 provisioner 为每个
-#   租户/沙盒单独 format 的卷(独立元数据引擎 + 独立 S3 前缀/凭据)。没有该文件就不挂。
-#   Redis ACL 无法按 DB 号隔离，所以租户间不能共用同一个 Redis 元数据引擎。
-#   详见 docs/deploy.md「JuiceFS 安全配置」。
-#   快照只含 vm.mem + vm.snapshot（不含 rootfs/workspace 磁盘）
-#   跨机 resume 后 JuiceFS 自动重连 S3（无需复制磁盘文件）
+#   node-agent 不再向 guest 注入任何 JuiceFS 地址/口令，且 JUICEFS_ENABLED=true 时拒绝启动
+#   (需要宿主侧按租户挂载的实现)。本文件只创建基础设施，Redis 默认没有任何入站来源，
+#   且不再创建被 node-agent 消费的 ConfigMap。详见 docs/deploy.md「JuiceFS 安全配置」。
 #
 # suspend 前必须 flush JuiceFS 脏页（writeback 模式），否则可能丢最近几秒写入。
 #
@@ -28,6 +24,16 @@ variable "juicefs_redis_node_type" {
   type        = string
   default     = ""
   description = "JuiceFS 元数据 Redis(ElastiCache)节点类型。留空使用 cache.t4g.micro。"
+}
+
+variable "juicefs_redis_allowed_cidrs" {
+  type        = list(string)
+  default     = []
+  description = "允许访问共享 JuiceFS Redis 的网段(仅宿主侧 provisioner)。不得包含 sandbox 节点网段或整个 VPC，否则 guest 经 NAT 可达。"
+  validation {
+    condition     = !contains(var.juicefs_redis_allowed_cidrs, "0.0.0.0/0")
+    error_message = "juicefs_redis_allowed_cidrs 不能包含 0.0.0.0/0。"
+  }
 }
 
 locals {
@@ -68,13 +74,16 @@ resource "aws_security_group" "juicefs_redis" {
   description = "JuiceFS Redis metadata engine"
   vpc_id      = data.aws_vpc.cluster.id
 
-  ingress {
-    from_port = 6379
-    to_port   = 6379
-    protocol  = "tcp"
-    # guest 流量 MASQUERADE 成宿主 IP，SG 区分不了 guest 与宿主；
-    # 访问控制靠 AUTH(auth_token)+TLS，且该口令从不进入 guest。
-    cidr_blocks = [data.aws_vpc.cluster.cidr_block]
+  # 默认无入站：guest 流量 MASQUERADE 成节点 IP，SG 无法区分 guest 与宿主，
+  # 因此不能放行 VPC 或 sandbox 节点网段。仅在宿主侧 provisioner 所在的独立网段显式放行。
+  dynamic "ingress" {
+    for_each = length(var.juicefs_redis_allowed_cidrs) > 0 ? [1] : []
+    content {
+      from_port   = 6379
+      to_port     = 6379
+      protocol    = "tcp"
+      cidr_blocks = var.juicefs_redis_allowed_cidrs
+    }
   }
 
   egress {
@@ -103,6 +112,8 @@ resource "aws_elasticache_replication_group" "juicefs" {
   # Redis AUTH：没有口令的连接一律拒绝（guest 经 NAT 能连到这个端口）。
   # 客户端用 rediss://:<token>@<endpoint>:6379/<db>。
   auth_token = random_password.juicefs_redis_auth[0].result
+  # SET：存量无口令的组加 auth_token 时立即拒绝匿名访问(默认 ROTATE 会继续接受无口令连接)
+  auth_token_update_strategy = "SET"
 
   tags = { Project = "claude-sbx-poc" }
 }
@@ -132,22 +143,6 @@ resource "aws_iam_role_policy" "node_agent_juicefs" {
       ]
     }]
   })
-}
-
-# ---------- ConfigMap 补充 JuiceFS 配置 ----------
-
-resource "kubernetes_config_map" "juicefs" {
-  count = var.enable_juicefs ? 1 : 0
-  metadata {
-    name      = "juicefs-config"
-    namespace = kubernetes_namespace.sandbox_system.metadata[0].name
-  }
-  # 不放共享 Redis URL/桶：node-agent 不会把它们下发给 guest，按沙盒卷见 JUICEFS_VOLUME_DIR。
-  data = {
-    JUICEFS_ENABLED    = "true"
-    JUICEFS_VOLUME_DIR = "/etc/sbx/juicefs-volumes"
-    AWS_REGION         = var.region
-  }
 }
 
 # ---------- Outputs ----------

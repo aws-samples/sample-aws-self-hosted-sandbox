@@ -303,23 +303,17 @@ _NODE_RECOVERY_IDENTITY_LOCK = threading.Lock()
 # ---------- JuiceFS 配置（方案 B：workspace 在 S3，快照不含磁盘）----------
 JUICEFS_ENABLED    = os.environ.get("JUICEFS_ENABLED", "false").lower() == "true"
 JUICEFS_MOUNT_POINT = "/workspace"                # guest 内挂载点（固定）
-# 隔离(Continuum #2 / CWE-653):guest 内 root 完全可控、租户互不信任,
-# 共享的元数据引擎 URL / 桶 / 文件系统名绝不能进 guest 内核 cmdline。
-# 只允许按沙盒预置的独立 JuiceFS 卷:由宿主侧 provisioner 为该沙盒(所属租户)
-# 单独 format 一个卷(独立元数据库 + 独立 S3 前缀,对象存储凭据在 format 时
-# 写入元数据,guest 不需要 S3 凭据),并把只属于这个卷的 rediss:// 元数据 URL
-# (带 AUTH 口令、TLS)写到 {JUICEFS_VOLUME_DIR}/{sandbox_id}.url(0600)。
-# 没有该文件或校验不过时 fail-closed:guest 不挂 JuiceFS,也拿不到任何地址。
-JUICEFS_VOLUME_DIR = os.environ.get("JUICEFS_VOLUME_DIR", "/etc/sbx/juicefs-volumes")
-# 旧的共享配置只用于识别并拒绝,绝不下发给 guest。
-_JUICEFS_LEGACY_SHARED = tuple(
-    v for v in (os.environ.get("JUICEFS_REDIS_ADDR", ""),
-                os.environ.get("JUICEFS_BUCKET", "")) if v
+# 隔离(Continuum #2 / CWE-653):guest 内 root 完全可控、租户互不信任。
+# 旧实现把共享的 Redis 元数据 URL / 桶 / 文件系统名放进每个 guest 的内核 cmdline,
+# 任一租户即可读写全部租户的 workspace。cmdline 还会被串口控制台与 vmm.log 回显,
+# 所以任何 JuiceFS 地址/口令都不能再经 cmdline 或 guest 内部传递。
+# 目前没有「宿主侧按租户挂载」的实现,因此 JUICEFS_ENABLED=true 时 node-agent
+# fail-closed:拒绝启动,且 _start_fc 也拒绝拉起 guest。旧的 JUICEFS_REDIS_ADDR /
+# JUICEFS_BUCKET 不再被读取。安全配置与限制见 docs/deploy.md「JuiceFS 安全配置」。
+JUICEFS_UNSUPPORTED_MSG = (
+    "JUICEFS_ENABLED=true 不受支持:共享 JuiceFS 元数据/桶不能下发给 guest"
+    "(CWE-653);需要宿主侧按租户挂载的实现后才能启用"
 )
-if _JUICEFS_LEGACY_SHARED:
-    print("[juicefs] JUICEFS_REDIS_ADDR/JUICEFS_BUCKET 已废弃并被忽略:"
-          "共享元数据/桶不会下发给 guest,改用 JUICEFS_VOLUME_DIR 按沙盒卷",
-          file=sys.stderr, flush=True)
 
 # 进程内运行时表:id → {pid, sock, tap, ip, state}
 # 重启后靠控制面重新 reconcile;这里只是操作句柄缓存。
@@ -1208,58 +1202,6 @@ def _stop_vmm(sandbox_id: str, vm: dict) -> None:
 
 # ---------- Firecracker 启动 ----------
 
-_JUICEFS_MARKER = "juicefs-volume"   # {SBX_BASE}/{id}/ 下的标记:该 VM 已挂专属卷
-_JUICEFS_URL_MAX = 1024
-
-
-def _juicefs_volume_path(sandbox_id: str) -> str:
-    return os.path.join(JUICEFS_VOLUME_DIR, f"{sandbox_id}.url")
-
-
-def _juicefs_meta_url(sandbox_id: str) -> str:
-    """读取并校验本沙盒专属 JuiceFS 卷的元数据 URL;任何不满足隔离要求的情况返回 ""。
-
-    要求:非符号链接的普通文件、权限不对组/其他开放;rediss://(TLS)、带 AUTH 口令、
-    指明主机;不含空白/控制字符(防 cmdline 参数注入);且不是旧的共享地址。
-    """
-    path = _juicefs_volume_path(sandbox_id)
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return ""
-    if not os.path.isfile(path) or os.path.islink(path) or st.st_mode & 0o077:
-        raise RuntimeError(f"juicefs volume file {path} must be a 0600 regular file")
-    with open(path, encoding="utf-8") as stream:
-        url = stream.read(_JUICEFS_URL_MAX + 1).strip()
-    if not url or len(url) > _JUICEFS_URL_MAX or any(c.isspace() or ord(c) < 0x21 or ord(c) == 0x7f for c in url):
-        raise RuntimeError(f"juicefs volume file {path}: invalid meta url")
-    parsed = urlparse(url)
-    if parsed.scheme != "rediss" or not parsed.hostname or not parsed.password:
-        raise RuntimeError(
-            f"juicefs volume file {path}: meta url must be rediss:// with AUTH password"
-        )
-    if url in _JUICEFS_LEGACY_SHARED:
-        raise RuntimeError(f"juicefs volume file {path}: shared meta url refused")
-    return url
-
-
-def _juicefs_boot_args(sandbox_id: str) -> str:
-    """仅返回本沙盒专属卷的 JFS_META=...;未启用/未预置时返回 "",guest 拿不到任何地址。"""
-    marker = f"{SBX_BASE}/{sandbox_id}/{_JUICEFS_MARKER}"
-    if os.path.lexists(marker):
-        os.unlink(marker)
-    if not JUICEFS_ENABLED:
-        return ""
-    url = _juicefs_meta_url(sandbox_id)
-    if not url:
-        print(f"[juicefs] {sandbox_id}: no per-sandbox volume in {JUICEFS_VOLUME_DIR}, "
-              "booting without /workspace mount", file=sys.stderr, flush=True)
-        return ""
-    with open(marker, "w") as stream:
-        stream.write("1\n")
-    return f"JFS_META={url} "
-
-
 def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
                mem_mib: int, kernel: str, env: dict,
                guest_ip: str = "", host_ip: str = "",
@@ -1268,6 +1210,8 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
     启动 Firecracker，返回 (pid, api_sock, runtime_unit)。
     生产模式由宿主 systemd + jailer 提供独立 cgroup/chroot。
     """
+    if JUICEFS_ENABLED:
+        raise RuntimeError(JUICEFS_UNSUPPORTED_MSG)
     d    = f"{SBX_BASE}/{sandbox_id}"
     os.makedirs(d, exist_ok=True)
     pid, sock, runtime_unit = _launch_vmm(
@@ -1287,7 +1231,7 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
 
     try:
         _prepin_vmm(sandbox_id, pid, cpu)
-        # 配置 VM（JuiceFS 模式：只注入本沙盒专属卷的元数据 URL,见 _juicefs_boot_args）
+        # 配置 VM。boot_args 只含网络参数,绝不放任何凭据/共享基础设施地址(见 JUICEFS_UNSUPPORTED_MSG)。
         # 里程碑 B: 注入 guest 网络(SBX_IP/SBX_GW),让 init 配成 node-agent 期望的
         # 172.18.{tap_idx}.2,从而宿主能 SSH 到 guest 做 exec。
         net_args = (
@@ -1296,7 +1240,7 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
         )
         boot_args = (
             "console=ttyS0 reboot=k panic=1 pci=off "
-            f"init=/sbin/sbxinit {net_args}{_juicefs_boot_args(sandbox_id)}"
+            f"init=/sbin/sbxinit {net_args}"
         )
 
         _fc(sock, "PUT", "/boot-source", {
@@ -2121,10 +2065,6 @@ def op_template_publish(body: dict) -> dict:
     if not vm or vm.get("state") != "running":
         raise RuntimeError(f"sandbox {sid} not running")
     d = f"{SBX_BASE}/{sid}"
-    # 模板会被克隆给任意沙盒/租户:挂了专属 JuiceFS 卷的 VM(内存里有卷 URL 与
-    # 已挂载的客户端)发布成模板等于把这个卷共享出去,直接拒绝。
-    if os.path.exists(f"{d}/{_JUICEFS_MARKER}"):
-        raise RequestValidationError("juicefs_volume_attached", "id")
     stage = f"{d}/snap"
     _vmm_writable_dir(sid, stage)
     t_mem, t_snap = f"{stage}/tpl.mem", f"{stage}/tpl.snapshot"
@@ -5018,6 +4958,8 @@ def _startup_security_checks() -> None:
             problems.append(f"{name} 不是合法的 CIDR 列表: {value!r}")
     if not ALLOWED_CALLER_CIDR.strip():
         problems.append("ALLOWED_CALLER_CIDR 为空 —— 设为控制面 Pod 所在网段(空值将拒绝全部调用)")
+    if JUICEFS_ENABLED:
+        problems.append(JUICEFS_UNSUPPORTED_MSG)
     if _listen_host() in ("0.0.0.0", "::", ""):
         problems.append("NODE_AGENT_LISTEN_HOST 不能是通配地址,设为节点管理网卡 IP")
     if problems:

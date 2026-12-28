@@ -576,26 +576,22 @@ curl -s "$BASE/sandboxes/$SID/files?path=/root/t.txt" -H "Authorization: Bearer 
 
 ---
 
-## Step 6.6: JuiceFS workspace 安全配置（可选，默认关闭）
+## Step 6.6: JuiceFS workspace（可选，默认关闭；当前不可启用）
 
-guest 内是租户完全可控的 root，租户之间互不信任。所以 **共享的 JuiceFS 元数据引擎（Redis）URL、S3 桶、文件系统名绝不能下发给 guest**。如果下发了，任意租户都能读写、删除所有租户的 workspace 及其元数据（Continuum #2 / CWE-653）。node-agent 现在的行为：
+guest 内是租户完全可控的 root，租户之间互不信任。旧实现把共享的 JuiceFS 元数据引擎（Redis）URL、S3 桶、文件系统名放进每个 guest 的内核 cmdline，任意租户都能读写、删除所有租户的 workspace 及其元数据（Continuum #2 / CWE-653）。内核 cmdline 还会被串口控制台和宿主 `vmm.log` 回显，所以口令也不能放进去。
 
-- `JUICEFS_REDIS_ADDR` / `JUICEFS_BUCKET` 已废弃。设置了只会在启动日志里告警并被忽略，不会进入任何 guest 的内核 cmdline。
-- `JUICEFS_ENABLED=true` 时，node-agent 只读宿主文件 `{JUICEFS_VOLUME_DIR}/{sandbox_id}.url`（默认目录 `/etc/sbx/juicefs-volumes`），然后只把该沙盒专属卷的元数据 URL 作为 `JFS_META=` 注入 guest。guest 只执行 `juicefs mount`，不 format，也不拿 S3 凭据。
-- 没有该文件时，沙盒照常启动，但不挂 `/workspace`（fail-closed）。文件不合规时创建直接失败。合规要求：必须是 0600 的普通文件、不能是符号链接；内容必须是 `rediss://`（TLS）且带 AUTH 口令，不含空白或控制字符，也不能等于旧的共享地址。
-- 挂了专属卷的沙盒不能发布成内存模板（返回 400 `juicefs_volume_attached`）。模板会被克隆给其他沙盒或租户，那样就等于把卷共享了出去。
+**采取的修复（fail-closed 的最小安全方案）**：
 
-安全的开启方式（由宿主侧 provisioner 或运维完成，guest 不参与）：
+- node-agent 不再向 guest 注入任何 JuiceFS 地址、桶、口令或 AWS 凭据；`JUICEFS_REDIS_ADDR` / `JUICEFS_BUCKET` 不再被读取。
+- `JUICEFS_ENABLED=true` 时 node-agent 启动自检失败并退出（`_start_fc` 也会拒绝拉起 guest）。启用 JuiceFS 前必须先有「宿主侧按租户挂载」的实现。
+- `terraform/stage2-control-plane/juicefs.tf`（`enable_juicefs=true`，默认 false）只创建基础设施：Redis 开启 TLS 和 AUTH（`auth_token_update_strategy = "SET"`，存量无口令的组也会立即拒绝匿名访问），默认没有任何入站来源（`juicefs_redis_allowed_cidrs = []`）。不再创建 `juicefs-config` ConfigMap。口令只通过敏感 output `juicefs_redis_auth_token` 提供给宿主侧工具。
+- `scripts/setup-host.sh` 与 `scripts/userdata-juicefs-test.sh` 生成的 guest init 不再挂载 JuiceFS；`scripts/build-overlay-rootfs.sh`（guest 内 overlay + JuiceFS）默认拒绝运行，仅 `SBX_ALLOW_UNSAFE_OVERLAY=1` 时可用于隔离的单租户实验环境。
 
-1. **每个租户一个独立的元数据引擎**：一个独立的 ElastiCache Redis（`transit_encryption_enabled=true`，并设置 `auth_token` 或 RBAC 用户）。Redis ACL 无法按 DB 号隔离，所以不同租户不能共用同一个 Redis 的不同 DB。
-2. **每个租户一个独立的 S3 前缀**，配一个只能访问该前缀的 IAM 用户或角色。在宿主上用它 `juicefs format --storage s3 --bucket https://<bucket>.s3.<region>.amazonaws.com/<tenant-prefix> --access-key ... --secret-key ... rediss://:<token>@<tenant-redis>:6379/0 <tenant-fs>`。对象存储凭据会写进该卷自己的元数据，guest 不需要也拿不到 node-agent 的 IAM 权限。
-3. 把该租户的 `rediss://:<token>@<tenant-redis>:6379/0` 写到这个租户每个沙盒的 `{JUICEFS_VOLUME_DIR}/{sandbox_id}.url`，权限设为 `chmod 600`，属主 root。沙盒删除时一并删除该文件。
-4. 注意 cmdline 中的口令对本 guest 可见。这是本租户自己的卷，属预期行为。同一卷也会出现在本沙盒的快照内存里，所以快照只能恢复给同一沙盒。
+**限制**：目前 JuiceFS workspace 不可用于多租户。`juicefs_redis_allowed_cidrs` 不要放行 sandbox 节点网段或整个 VPC：guest 流量经 NAT 使用节点 IP，安全组区分不了 guest 与宿主。升级前创建的内存快照和模板可能含有旧版注入的共享 JuiceFS 地址，启用任何 JuiceFS 方案前应删除重建。
 
-`terraform/stage2-control-plane/juicefs.tf`（`enable_juicefs=true`）创建的共享 Redis 已开启 TLS 和 AUTH（`auth_token`，可通过敏感 output `juicefs_redis_auth_token` 取得），只供宿主侧工具使用，**不要把它的地址或口令写进任何 `.url` 文件**。guest 流量 MASQUERADE 后使用宿主 IP，安全组无法区分 guest 与宿主，所以隔离靠的是"每租户独立引擎 + 口令不进 guest"。
+**后续要安全启用，至少需要**：每个租户独立的 Redis 元数据引擎和独立 S3 前缀（Redis ACL 无法按 DB 号隔离）；由控制面在放置沙盒前按已认证租户同步创建卷并记录租户到卷的绑定；卷在宿主上挂载，只把该沙盒的子目录通过 virtio-blk/virtio-fs 交给 guest（口令不进入 guest、cmdline 和日志）；每个沙盒使用独立的 overlay upper/work 目录；有卷的沙盒不进 warm pool 和模板路径，快照需带卷归属元数据并在恢复时校验。
 
 ---
-
 
 ## Step 8: 配置 DNS（可选，POC 跳过）
 
