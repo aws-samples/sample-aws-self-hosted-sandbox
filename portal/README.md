@@ -26,11 +26,18 @@ cp .env.local.example .env.local
 #   编辑 .env.local:
 #     SANDBOX_API_URL=http://localhost:18000
 #     SANDBOX_API_KEY=<你的 default key>
+#     PORTAL_ACCESS_TOKEN=<随机串,>=16 字符,如 `openssl rand -hex 24`>   # 必填,未设置时 Portal 拒绝一切请求
 
 # 3. 启动
 npm install
-npm run dev            # → http://localhost:3000
+npm run dev            # → http://127.0.0.1:3000(仅绑回环)
+# 首次浏览器访问:http://localhost:3000/?token=<PORTAL_ACCESS_TOKEN>(换取 HttpOnly cookie 后自动跳转)
+# 脚本调用:curl -H "x-portal-token: $PORTAL_ACCESS_TOKEN" http://localhost:3000/api/sandboxes
 ```
+
+> 安全:BFF 持有 admin Key,因此 `dev`/`start` 只绑 127.0.0.1,且页面与 `/api/*` 都要求 `PORTAL_ACCESS_TOKEN`
+> (`proxy.ts`,fail-closed)。控制面目前没有 scoped/只读 Key,`/admin/*` 聚合视图需要 admin Key;
+> 后续若控制面支持只读 Key,Portal 的 `SANDBOX_API_KEY` 应改用它。
 
 > Bearer Token 只留在本机 Node(BFF)进程,浏览器永不接触。控制面未起时页面显示友好错误提示。
 

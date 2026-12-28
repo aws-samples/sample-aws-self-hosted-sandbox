@@ -4,11 +4,12 @@
   "private": true,
   "description": "Demo Dashboard for the self-hosted Firecracker sandbox platform (local-only)",
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -H 127.0.0.1",
     "build": "next build",
-    "start": "next start",
+    "start": "next start -H 127.0.0.1",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/"
   },
   "engines": {
     "node": ">=20.9.0"
