@@ -834,6 +834,7 @@ class TestNodeAgentObservability(unittest.TestCase):
                           return_value=(99, str(sandbox / "api.sock"), "")), \
              patch.object(self.main, "_wait_sock", return_value=True), \
              patch.object(self.main, "_prepin_vmm"), \
+             patch.object(self.main, "_clear_stale_vsock_socket"), \
              patch.object(self.main, "_fc", side_effect=fake_fc), \
              patch.object(self.main, "_stop_vmm",
                           side_effect=lambda sid, vm: stopped.append(sid)):
@@ -861,7 +862,7 @@ class TestNodeAgentObservability(unittest.TestCase):
 
         with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"), \
              patch.object(self.main, "_runtime_status",
-                          return_value={"active": False}), \
+                          return_value={"active": False, "stopped": True}), \
              patch.object(self.main, "_launch_vmm",
                           return_value=(99, str(sandbox / "api.sock"), "u")), \
              patch.object(self.main, "_wait_sock", return_value=True), \
@@ -881,7 +882,8 @@ class TestNodeAgentObservability(unittest.TestCase):
         other.write_text("keep")
         with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"):
             # active runtime, unavailable status, missing key: all refuse.
-            for status in ({"active": True}, {}):
+            for status in ({"active": True, "stopped": False},
+                       {"active": False, "stopped": False}, {}):
                 with patch.object(self.main, "_runtime_status",
                                   return_value=status):
                     with self.assertRaisesRegex(RuntimeError, "not confirmed"):
@@ -896,7 +898,7 @@ class TestNodeAgentObservability(unittest.TestCase):
             self.main._VMS["f8000002"] = {"state": "running"}
             try:
                 with patch.object(self.main, "_runtime_status",
-                                  return_value={"active": False}):
+                                  return_value={"active": False, "stopped": True}):
                     with self.assertRaisesRegex(RuntimeError, "tracked"):
                         self.main._clear_stale_vsock_socket("f8000002")
             finally:
@@ -904,10 +906,111 @@ class TestNodeAgentObservability(unittest.TestCase):
             self.assertTrue(stale.exists())
             # explicit stopped: only v.sock is removed.
             with patch.object(self.main, "_runtime_status",
-                              return_value={"active": False}):
+                              return_value={"active": False, "stopped": True}):
                 self.main._clear_stale_vsock_socket("f8000002")
         self.assertFalse(stale.exists())
         self.assertTrue(other.exists())
+
+    def _helper_status(self, name: str, systemctl_body: str) -> dict:
+        fake_bin = pathlib.Path(self.tmp.name, name)
+        fake_bin.mkdir(exist_ok=True)
+        systemctl = fake_bin / "systemctl"
+        systemctl.write_text("#!/usr/bin/env bash\n" + systemctl_body,
+                             encoding="utf-8")
+        systemctl.chmod(0o755)
+        completed = subprocess.run(
+            [str(HERE.parent / "scripts" / "sbx-vmm-runtime"),
+             "status", "--id", "f9000001"],
+            env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                 "SBX_BASE": self.tmp.name},
+            capture_output=True, text=True, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return json.loads(completed.stdout)
+
+    def test_helper_stopped_field_contract(self):
+        def show(active_state, pid):
+            return (
+                'case "$1" in\n'
+                '  is-active) exit 3;;\n'
+                '  show) if [[ "$*" == *--value* ]]; then echo %s; '
+                'else printf "ActiveState=%s\\nMainPID=%s\\n"; fi;;\n'
+                'esac\n' % (pid, active_state, pid))
+        cases = {
+            "inactive-ok": (show("inactive", 0), True),
+            "failed-ok": (show("failed", 0), True),
+            # deactivating: is-active fails (active=false) but MainPID is live.
+            "deactivating": (show("deactivating", 4242), False),
+            "inactive-with-pid": (show("inactive", 4242), False),
+            # systemd bus failure: every systemctl call errors.
+            "query-error": ("exit 1\n", False),
+        }
+        for name, (body, expected) in cases.items():
+            with self.subTest(name):
+                status = self._helper_status(f"helper-{name}", body)
+                self.assertIs(status["active"], False)
+                self.assertIs(status["stopped"], expected)
+
+    def test_stale_vsock_clear_with_real_helper_status(self):
+        # Feed the real helper's JSON (via simulated systemctl) into the guard.
+        sandbox = pathlib.Path(self.tmp.name) / "f9000001"
+        sandbox.mkdir(exist_ok=True)
+        stale = sandbox / "v.sock"
+        for name, body, removed in (
+            ("deact", 'case "$1" in is-active) exit 3;; show) if [[ "$*" == *--value* ]]; '
+             'then echo 4242; else printf "ActiveState=deactivating\\nMainPID=4242\\n"; fi;; esac\n', False),
+            ("bus-error", "exit 1\n", False),
+            ("stopped", 'case "$1" in is-active) exit 3;; show) if [[ "$*" == *--value* ]]; '
+             'then echo 0; else printf "ActiveState=inactive\\nMainPID=0\\n"; fi;; esac\n', True),
+        ):
+            stale.write_text("x")
+            status = self._helper_status(f"guard-{name}", body)
+            with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"), \
+                 patch.object(self.main, "_runtime_status", return_value=status):
+                try:
+                    self.main._clear_stale_vsock_socket("f9000001")
+                except RuntimeError:
+                    pass
+            self.assertEqual(not stale.exists(), removed, name)
+            stale.unlink(missing_ok=True)
+
+    def test_subprocess_mode_checks_both_sockets_and_unreadable_proc(self):
+        sandbox = pathlib.Path(self.tmp.name) / "f9000002"
+        sandbox.mkdir()
+        stale = sandbox / "v.sock"
+        stale.write_text("x")
+        resume_sock = f"{sandbox}/api-resume.sock"
+
+        class Entry:
+            name = "777"
+
+        class Entries:
+            def __enter__(self):
+                return self
+
+            def __iter__(self):
+                return iter([Entry()])
+
+            def __exit__(self, *args):
+                return False
+
+        cmdline = f"firecracker\0--api-sock\0{resume_sock}\0".encode()
+        with patch.object(self.main, "VMM_LAUNCH_MODE", "subprocess"):
+            with patch.object(self.main.os, "scandir", return_value=Entries()), \
+                 patch.object(self.main, "_read_proc_cmdline",
+                              return_value=cmdline):
+                with self.assertRaisesRegex(RuntimeError, "still running"):
+                    self.main._clear_stale_vsock_socket("f9000002")
+            self.assertTrue(stale.exists())
+            with patch.object(self.main.os, "scandir",
+                              side_effect=PermissionError("no /proc")):
+                with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                    self.main._clear_stale_vsock_socket("f9000002")
+            self.assertTrue(stale.exists())
+            with patch.object(self.main.os, "scandir", return_value=Entries()), \
+                 patch.object(self.main, "_read_proc_cmdline",
+                              return_value=b"other\0"):
+                self.main._clear_stale_vsock_socket("f9000002")
+        self.assertFalse(stale.exists())
 
     def test_stale_vsock_clear_serializes_with_id_lifecycle(self):
         sandbox = pathlib.Path(self.tmp.name) / "f8000003"
@@ -919,7 +1022,7 @@ class TestNodeAgentObservability(unittest.TestCase):
         def worker():
             entered.set()
             with patch.object(self.main, "_runtime_status",
-                              return_value={"active": False}):
+                              return_value={"active": False, "stopped": True}):
                 self.main._clear_stale_vsock_socket("f8000003")
             finished.set()
 

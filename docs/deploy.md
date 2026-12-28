@@ -69,6 +69,10 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     所以**必须先滚动宿主（phase3：新 Firecracker + 新 `sbx-vmm-runtime`）再升级 node-agent**。
     在不兼容的宿主上，node-agent 不会就绪，并拒绝启动或恢复任何 VMM（destroy/stop 仍可用），
     心跳也以 `draining=true` 发布，控制面不会再往该节点放置。
+    新 node-agent 还要求 helper `status` 返回 `stopped` 字段：启动 VMM 前清理遗留 `v.sock` 时，
+    只有 `stopped=true`（systemd 查询成功、unit 为 `inactive`/`failed` 且 `MainPID=0`）才放行。
+    只换了 Firecracker、helper 仍是旧版的宿主可能通过版本检查，但冷建 VM 会以
+    `runtime is not confirmed stopped` 失败。
     升级到修复 Continuum #3 的 node-agent 后：
     - 沙盒目录归属改记在 `/var/lib/sbx/.ownership/`（root 0700，VMM 不可写）。
     - 旧版 `runtime.json` 里的额外 `owned_dirs`（例如暖池 claim 的 `warm-*` 源目录）

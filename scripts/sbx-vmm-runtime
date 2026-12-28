@@ -320,14 +320,25 @@ stop_vmm() {
 status_vmm() {
   local sid="${1:-}"
   valid_id "$sid" || die "invalid sandbox id"
-  local unit pid active socket
+  local unit pid active socket stopped props active_state main_pid
   unit="$(unit_for "$sid")"
   pid="$(systemctl show "$unit" -p MainPID --value 2>/dev/null || echo 0)"
   active=false
   systemctl is-active --quiet "$unit" && active=true
   socket="$(existing_socket_for "$sid" || true)"
-  printf '{"unit":"%s","pid":%s,"active":%s,"socket":"%s"}\n' \
-    "$unit" "${pid:-0}" "$active" "$socket"
+  # "stopped" 是显式证明:systemd 查询成功,且 ActiveState 为 inactive/failed、MainPID 为 0。
+  # deactivating(MainPID 仍非 0)和查询失败都不算 stopped(active=false 对它们同样成立)。
+  stopped=false
+  if props="$(systemctl show "$unit" -p ActiveState -p MainPID 2>/dev/null)"; then
+    active_state="$(sed -n 's/^ActiveState=//p' <<<"$props")"
+    main_pid="$(sed -n 's/^MainPID=//p' <<<"$props")"
+    if [[ ("$active_state" == "inactive" || "$active_state" == "failed") \
+          && "$main_pid" == "0" ]]; then
+      stopped=true
+    fi
+  fi
+  printf '{"unit":"%s","pid":%s,"active":%s,"stopped":%s,"socket":"%s"}\n' \
+    "$unit" "${pid:-0}" "$active" "$stopped" "$socket"
 }
 
 case "${1:-}" in

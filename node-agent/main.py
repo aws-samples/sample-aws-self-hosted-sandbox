@@ -1268,15 +1268,19 @@ def _runtime_status(sandbox_id: str, *, strict: bool = False) -> dict:
         return {}
 
 
-def _legacy_vmm_pid(api_socket: str) -> int | None:
-    """Find a pre-systemd Firecracker child during an in-place rollout."""
-    expected = {
-        api_socket,
-        os.path.realpath(api_socket),
-    }
+def _legacy_vmm_pid(api_socket, *, strict: bool = False) -> int | None:
+    """Find a pre-systemd Firecracker child during an in-place rollout.
+
+    api_socket 可以是单个路径或路径集合。strict=True 时进程表不可读按"无法判断"
+    抛错,而不是当成没有 VMM。
+    """
+    sockets = [api_socket] if isinstance(api_socket, str) else list(api_socket)
+    expected = set(sockets) | {os.path.realpath(path) for path in sockets}
     try:
         proc_entries = os.scandir("/proc")
     except OSError:
+        if strict:
+            raise
         return None
     with proc_entries:
         for entry in proc_entries:
@@ -1348,14 +1352,28 @@ def _clear_stale_vsock_socket(sandbox_id: str) -> None:
         if tracked:
             raise RuntimeError(f"sandbox {sid} is tracked; refusing to clear vsock socket")
         if VMM_LAUNCH_MODE == "host-systemd":
+            # 只认 helper 的显式 stopped 证明;active=false 也可能是 deactivating
+            # (MainPID 仍存在)或 systemd 查询失败,不能当作已停止。
             status = _runtime_status(sid, strict=True)
-            if status.get("active") is not False:
+            if status.get("stopped") is not True:
                 raise RuntimeError(
                     f"sandbox {sid} runtime is not confirmed stopped; "
                     "refusing to clear vsock socket"
                 )
-        elif _legacy_vmm_pid(f"{SBX_BASE}/{sid}/api.sock"):
-            raise RuntimeError(f"sandbox {sid} VMM is still running")
+        else:
+            try:
+                running = _legacy_vmm_pid(
+                    [f"{SBX_BASE}/{sid}/api.sock",
+                     f"{SBX_BASE}/{sid}/api-resume.sock"],
+                    strict=True,
+                )
+            except OSError as exc:
+                raise RuntimeError(
+                    f"sandbox {sid} process table unreadable; "
+                    "refusing to clear vsock socket"
+                ) from exc
+            if running:
+                raise RuntimeError(f"sandbox {sid} VMM is still running")
         path = f"{SBX_BASE}/{sid}/v.sock"
         if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
             os.remove(path)

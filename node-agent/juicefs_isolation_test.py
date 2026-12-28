@@ -48,6 +48,7 @@ def _capture_boot_args(enabled: bool) -> dict:
          patch.object(agent, "_launch_vmm", return_value=(1, "/s", "u")) as launch, \
          patch.object(agent, "_wait_sock", return_value=True), \
          patch.object(agent, "_prepin_vmm"), \
+         patch.object(agent, "_clear_stale_vsock_socket"), \
          patch.object(agent, "_stop_vmm"), \
          patch.object(agent, "_fc", side_effect=fake_fc):
         captured["launched"] = False
