@@ -511,7 +511,7 @@ python3 node-agent/pinning_test.py
 python3 node-agent/exec_limits_test.py
 python3 -m sandbox_api.exec_limits_test
 # 期望(Python 3.12)：控制面 63/63 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
-#      + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 33/33 + 控制面 exec limits 19/19 PASS
+#      + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20 PASS
 ```
 
 ---

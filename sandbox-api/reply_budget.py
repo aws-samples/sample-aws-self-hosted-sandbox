@@ -124,7 +124,7 @@ def parse_exec_reply(raw: bytes) -> dict:
     if not _is_flat_object(raw):
         raise RuntimeError("node-agent exec reply is not a flat JSON object")
     try:
-        data = json.loads(raw)
+        data = json.loads(bytes(raw).decode("utf-8"))  # 只接受 UTF-8:扫描器与 JSON 解码器不得对编码理解不一致
     except ValueError:
         raise RuntimeError("node-agent exec reply is not valid JSON") from None
     if not isinstance(data, dict):

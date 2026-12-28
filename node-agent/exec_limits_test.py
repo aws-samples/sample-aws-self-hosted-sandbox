@@ -197,15 +197,17 @@ class TestDispatchAndDeadlines(unittest.TestCase):
     def _vm(self, dirpath, ip="172.19.0.2"):
         agent._VMS["abcd1234"] = {"state": "running", "dir": dirpath, "ip": ip}
 
-    def test_silent_handshake_hits_deadline_not_retry_forever(self):
+    def _silent_vsock(self):
         # 监听但从不回 ACK 的 vsock UDS
         d = tempfile.mkdtemp(dir="/tmp")
-        path = os.path.join(d, "v.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(path)
-        srv.listen(5)
+        srv.bind(os.path.join(d, "v.sock"))
+        srv.listen(20)
         self.addCleanup(srv.close)
         self._vm(d)
+
+    def test_silent_handshake_within_tiny_overall_deadline_is_a_deadline_error(self):
+        self._silent_vsock()
         t0 = time.monotonic()
         with patch.object(agent, "_run_bounded") as ssh:
             with self.assertRaises(agent.ExecDeadlineExceeded):
@@ -213,10 +215,24 @@ class TestDispatchAndDeadlines(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 3)
         ssh.assert_not_called()
 
+    def test_unanswered_ack_keeps_the_safe_ssh_fallback(self):
+        # 整体 deadline 很长,但 vsock 建链预算很短:请求从未发出 → 回退 SSH 成功
+        self._silent_vsock()
+        t0 = time.monotonic()
+        ssh = lambda argv, timeout, max_bytes: agent.subprocess.CompletedProcess(argv, 0, "via-ssh", "")
+        with patch.object(agent, "VSOCK_SETUP_TIMEOUT_S", 0.3), \
+                patch.object(agent, "VSOCK_SETUP_BUDGET_S", 1), \
+                patch.object(agent, "_run_bounded", side_effect=ssh) as run:
+            r = agent.op_exec({"id": "abcd1234", "cmd": "x", "timeout": 60})
+        self.assertEqual(r["stdout"], "via-ssh")
+        self.assertLess(time.monotonic() - t0, 5)
+        # ssh 拿到的是剩余预算,不是全新的 timeout
+        self.assertLessEqual(run.call_args.kwargs["timeout"], 60)
+
     def test_connect_failure_is_not_dispatched_and_total_budget_shared(self):
         deadlines = []
 
-        def fail(path, cmd, timeout, port=2222, deadline=None):
+        def fail(path, cmd, timeout, port=2222, deadline=None, **kw):
             deadlines.append(deadline)
             raise agent.ExecNotDispatched("refused")
 
@@ -346,6 +362,56 @@ class TestHttpPropagation(unittest.TestCase):
         self.assertEqual((status, body["stdout"]), (200, "hi"))
         time.sleep(0.2)
         self.assertEqual(agent._ExecReservation._used, 0)
+
+
+class TestProbesAndPreflight(unittest.TestCase):
+    def test_probe_reply_is_tiny_capped_and_does_not_use_budget(self):
+        fake = FakeVsock(lambda c: c.sendall(b'{"rc":0,"stdout":"NET_OK\\n","stderr":""}\n'))
+        self.addCleanup(fake.close)
+        with patch.object(agent, "EXEC_REPLY_BUDGET_BYTES", 1):  # 预算耗尽也不影响探针
+            r = agent._vsock_exec(fake.path, "x", 5, max_reply_bytes=agent._PROBE_REPLY_BYTES)
+        self.assertIn("NET_OK", r["stdout"])
+        self.assertEqual(agent._ExecReservation._used, 0)
+
+    def test_probe_oversized_reply_rejected(self):
+        body = b'{"rc":0,"stdout":"' + b"x" * 8000 + b'","stderr":""}\n'
+        fake = FakeVsock(lambda c: c.sendall(body))
+        self.addCleanup(fake.close)
+        with self.assertRaises(agent.ExecOutputTooLarge):
+            agent._vsock_exec(fake.path, "x", 5, max_reply_bytes=agent._PROBE_REPLY_BYTES)
+
+    def test_callers_use_probe_cap(self):
+        import inspect
+        src = inspect.getsource(agent)
+        self.assertEqual(src.count("max_reply_bytes=_PROBE_REPLY_BYTES"), 2)
+
+    def test_escaped_len_matches_real_serialization(self):
+        samples = ["", "plain", "a\nb\r\t\b\f", "q\"uote\\back", "\x01\x1f\x7f",
+                   "中文😀", "x" * 1000 + "\u00e9", "\ud800".encode("utf-8", "replace").decode()]
+        for t in samples:
+            real = len(json.dumps(t, ensure_ascii=False).encode("utf-8"))
+            self.assertEqual(agent._escaped_json_len(t), real, repr(t))
+
+    def test_oversize_rejected_before_serializing_anything(self):
+        with patch.object(agent, "MAX_EXEC_OUTPUT_BYTES", 10000), \
+                patch.object(agent.json, "dumps", side_effect=AssertionError("serialized")):
+            # 字符数 3000 < 上限,但转义后 18000 > 上限
+            with self.assertRaises(agent.ExecOutputTooLarge):
+                agent._finalize_exec_result({"rc": 0, "stdout": "\x01" * 3000, "stderr": ""})
+            # 字符数本身就超限:连计数都不做
+            with self.assertRaises(agent.ExecOutputTooLarge):
+                agent._finalize_exec_result({"rc": 0, "stdout": "x" * 20000, "stderr": ""})
+
+    def test_finalize_reserves_before_unicode_copies(self):
+        with patch.object(agent, "EXEC_REPLY_BUDGET_BYTES", 10):
+            with self.assertRaises(agent.ExecReplyBudgetExceeded):
+                agent._finalize_exec_result({"rc": 0, "stdout": "中" * 100, "stderr": ""})
+        self.assertEqual(agent._ExecReservation._used, 0)
+
+    def test_ssh_path_charges_double(self):
+        with agent._exec_reservation() as res:
+            agent._run_bounded(["sh", "-c", "printf abcd"], 5, 1024)
+            self.assertEqual(res.reserved, 4 * 2 * agent.EXEC_REPLY_AMPLIFICATION)
 
 
 class TestOpExec(unittest.TestCase):

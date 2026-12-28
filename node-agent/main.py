@@ -417,6 +417,12 @@ MAX_EXEC_OUTPUT_BYTES = _positive_int_env("MAX_EXEC_OUTPUT_BYTES", 16 * 1024 * 1
 # HTTP 响应写完。实测(16MiB 的 \n / \uXXXX / 引号 / 反斜杠回包)解析+归一化+序列化峰值约 2.5~3 倍;
 # ASCII 夹少量 emoji(UCS4 字符串)的回包 + 响应序列化实测可达 ~13 倍,取 16。
 EXEC_REPLY_AMPLIFICATION = 16
+# vsock 建链阶段(connect + ACK + 发请求)单次尝试的上限,以及 op_exec 重试的总预算;
+# 都在整体 deadline 之内。vsock 一直不应答时留出时间给 SSH 兜底(请求没发出,安全)。
+VSOCK_SETUP_TIMEOUT_S = 5
+VSOCK_SETUP_BUDGET_S = 15
+# 内部探针(NET_OK / NETFIX_DONE)的回包上限:只是几字节标记,不该被 guest 撑大,也不占全局预算
+_PROBE_REPLY_BYTES = 4096
 EXEC_REPLY_BUDGET_BYTES = _positive_int_env("EXEC_REPLY_BUDGET_BYTES", 1024 * 1024 * 1024, 64 * 1024 ** 3)
 
 
@@ -2232,7 +2238,8 @@ def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
         try:
             r = _vsock_exec(f"{d}/v.sock",
                             f"ip addr flush dev eth0; ip addr add {guest_ip}/30 dev eth0; "
-                            f"ip route replace default via {host_ip}; echo NET_OK", timeout=8)
+                            f"ip route replace default via {host_ip}; echo NET_OK", timeout=8,
+                            max_reply_bytes=_PROBE_REPLY_BYTES)
             if "NET_OK" in (r.get("stdout") or ""):
                 net_ok = True
                 break
@@ -2796,7 +2803,8 @@ def _op_resume_impl(body: dict) -> dict:
                    "echo NETFIX_DONE")
         for _ in range(8):  # 等 guest vsock agent 就绪(resume 后 agent 随内存恢复,通常立即可用)
             try:
-                r = _vsock_exec(vsock_uds, fix_cmd, timeout=8)
+                r = _vsock_exec(vsock_uds, fix_cmd, timeout=8,
+                                max_reply_bytes=_PROBE_REPLY_BYTES)
                 if "NETFIX_DONE" in (r.get("stdout") or ""):
                     net_fix_ok = True
                     break
@@ -2836,7 +2844,9 @@ def op_exec(body: dict) -> dict:
     # create 乐观返回 running，VM 可能仍在 boot / agent 未起 → 短重试等就绪。
     # 整个 op_exec(含重试、SSH 兜底)共用一个单调时钟 deadline;只重试"请求尚未发出"的失败,
     # 请求发出后任何失败都不再重试/回退(否则会重复执行命令)。
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
+    setup_until = min(deadline, started + VSOCK_SETUP_BUDGET_S)  # vsock 建链/重试的总预算
     d     = vm.get("dir", f"{SBX_BASE}/{sid}")
     vsock = f"{d}/v.sock"
     if os.path.exists(vsock):
@@ -2844,13 +2854,16 @@ def op_exec(body: dict) -> dict:
         for attempt in range(10):  # 最多重试 ~10s，覆盖 guest boot + agent 启动
             try:
                 return _finalize_exec_result(
-                    _vsock_exec(vsock, cmd, timeout, deadline=deadline))
+                    _vsock_exec(vsock, cmd, timeout, deadline=deadline,
+                                setup_deadline=setup_until))
             except ExecNotDispatched as e:
                 last_err = e
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
-                time.sleep(min(1, remaining))  # nosemgrep: arbitrary-sleep -- 等 guest vsock agent 就绪的退避
+                if time.monotonic() >= setup_until:
+                    break  # vsock 建链预算用完 → 回退 SSH(请求从未发出,安全)
+                time.sleep(min(1, remaining, max(0.0, setup_until - time.monotonic())))  # nosemgrep: arbitrary-sleep -- 等 guest vsock agent 就绪的退避
         # vsock 始终不通则回退 SSH（记录最后错误供排查）
         _ = last_err
 
@@ -2988,13 +3001,34 @@ def _parse_exec_reply(line) -> dict:
     return {"rc": rc, "stdout": out, "stderr": err}
 
 
+def _escaped_json_len(text: str) -> int:
+    """json.dumps(text, ensure_ascii=False).encode() 的字节数,不分配序列化后的整串。"""
+    n = len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
+    n += text.count('"') + text.count("\\")
+    for c in "\n\r\t\b\f":
+        n += text.count(c)
+    other = sum(text.count(chr(i)) for i in range(32) if chr(i) not in "\n\r\t\b\f")
+    return n + 5 * other + 2
+
+
 def _finalize_exec_result(result: dict) -> dict:
-    """归一化并按"实际要发出的字节数"复核上限:孤立代理字符 → ?(否则 _send 编码抛错,
-    而命令已执行);非法 UTF-8/控制字符转义可能让序列化后比 guest 原始行更大。"""
-    for k in ("stdout", "stderr"):
-        result[k] = result[k].encode("utf-8", "replace").decode("utf-8")
-    wire = json.dumps(result, ensure_ascii=False).encode("utf-8")
-    if len(wire) > MAX_EXEC_OUTPUT_BYTES:
+    """归一化并按"实际要发出的字节数"复核上限,先算大小再决定是否分配:
+    孤立代理字符 → ?(否则 _send 编码抛错,而命令已执行);非法 UTF-8/控制字符转义可能让
+    序列化后比 guest 原始行更大。非 ASCII 的归一化/计数会有临时拷贝,先向预算预留。"""
+    out, err = result["stdout"], result["stderr"]
+    # 字符数 ≤ 序列化字节数:明显超限的直接拒,不做任何拷贝
+    if len(out) + len(err) > MAX_EXEC_OUTPUT_BYTES:
+        raise ExecOutputTooLarge(_exec_too_large_msg())
+    with _exec_reservation() as res:
+        temp = res.add(len(out) + len(err))
+        try:
+            for k in ("stdout", "stderr"):
+                if not result[k].isascii():
+                    result[k] = result[k].encode("utf-8", "replace").decode("utf-8")
+            wire = 64 + _escaped_json_len(result["stdout"]) + _escaped_json_len(result["stderr"])
+        finally:
+            res.give_back(temp)
+    if wire > MAX_EXEC_OUTPUT_BYTES:
         raise ExecOutputTooLarge(_exec_too_large_msg())
     return result
 
@@ -3028,7 +3062,8 @@ def _run_bounded(argv: list[str], timeout: float, max_bytes: int):
                         total += len(chunk)
                         if total > max_bytes:
                             raise ExecOutputTooLarge(_exec_too_large_msg())
-                        reserved += res.add(len(chunk))
+                        # 解码 + 换行归一化 + 转义的临时拷贝比 vsock 路径多,按 2 倍计
+                        reserved += res.add(len(chunk) * 2)
                         bufs[key.fileobj] += chunk
                 proc.wait(timeout=max(0.1, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
@@ -3054,14 +3089,23 @@ def _run_bounded(argv: list[str], timeout: float, max_bytes: int):
 
 
 def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
-                deadline: float | None = None) -> dict:
+                deadline: float | None = None, setup_deadline: float | None = None,
+                max_reply_bytes: int | None = None) -> dict:
     """通过 Firecracker vsock UDS 把命令发给 guest 的 vsock-exec-agent。
 
     deadline:单调时钟绝对截止时间(op_exec 跨重试共用);缺省 = 现在 + timeout。
     连接/握手/发送阶段失败抛 ExecNotDispatched(可重试);请求发出后的失败一律不可重试。
+    建链阶段另有更短的上限(VSOCK_SETUP_TIMEOUT_S / setup_deadline),超时算"未发出"而不是整体超时。
+    max_reply_bytes:内部探针(NET_OK 之类的小标记)用,回包硬上限很小,不占全局预算,
+    调用方在返回后立即消费、不长期持有 guest 输出。
     """
+    now = time.monotonic()
     if deadline is None:
-        deadline = time.monotonic() + timeout
+        deadline = now + timeout
+    setup_until = min(deadline, now + VSOCK_SETUP_TIMEOUT_S)
+    if setup_deadline is not None:
+        setup_until = min(setup_until, setup_deadline)
+    cap = MAX_EXEC_OUTPUT_BYTES if max_reply_bytes is None else min(max_reply_bytes, MAX_EXEC_OUTPUT_BYTES)
 
     def _remaining() -> float:
         r = deadline - time.monotonic()
@@ -3069,17 +3113,24 @@ def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
             raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline")
         return r
 
+    def _setup_remaining() -> float:
+        _remaining()  # 整体 deadline 优先
+        r = setup_until - time.monotonic()
+        if r <= 0:
+            raise ExecNotDispatched("vsock setup timed out")
+        return r
+
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         # ---- 请求发出前:任何失败都证明命令没跑过 ----
         try:
-            s.settimeout(_remaining())
+            s.settimeout(_setup_remaining())
             s.connect(vsock_uds)
             # Firecracker vsock 握手：CONNECT <guest_port>\n → "OK <host_port>\n"
             s.sendall(f"CONNECT {port}\n".encode())
             ack = b""
             while b"\n" not in ack:
-                s.settimeout(_remaining())
+                s.settimeout(_setup_remaining())
                 chunk = s.recv(64)
                 if not chunk:
                     raise RuntimeError("vsock handshake: no ACK from firecracker")
@@ -3089,12 +3140,14 @@ def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
             if not ack.startswith(b"OK"):
                 raise RuntimeError(f"vsock handshake failed: {ack!r}")
             # 发请求（一行 JSON）
-            s.settimeout(_remaining())
+            s.settimeout(_setup_remaining())
             s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
-        except ExecDeadlineExceeded:
+        except (ExecDeadlineExceeded, ExecNotDispatched):
             raise
         except socket.timeout:
-            raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
+            if time.monotonic() >= deadline:
+                raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
+            raise ExecNotDispatched("vsock setup timed out") from None
         except (OSError, RuntimeError) as e:
             raise ExecNotDispatched(str(e)) from e
 
@@ -3103,7 +3156,7 @@ def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
         # 内存计入全局预算;只在新到的 chunk 里找换行,不重复扫描整个缓冲。
         buf = bytearray()
         reserved = 0
-        with _exec_reservation() as res:
+        with (_exec_reservation() if max_reply_bytes is None else nullcontext(None)) as res:
             try:
                 while True:
                     s.settimeout(_remaining())
@@ -3117,9 +3170,12 @@ def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
                         break
                     nl = chunk.find(b"\n")
                     piece = chunk if nl < 0 else chunk[:nl]
-                    if len(buf) + len(piece) > MAX_EXEC_OUTPUT_BYTES:
-                        raise ExecOutputTooLarge(_exec_too_large_msg())
-                    reserved += res.add(len(piece))
+                    if len(buf) + len(piece) > cap:
+                        raise ExecOutputTooLarge(
+                            _exec_too_large_msg() if max_reply_bytes is None
+                            else f"internal probe reply exceeded {cap} bytes")
+                    if res is not None:
+                        reserved += res.add(len(piece))
                     buf += piece
                     if nl >= 0:
                         break
@@ -3127,7 +3183,8 @@ def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
                     raise ExecReplyInvalid("guest exec agent closed without a reply")
                 return _parse_exec_reply(buf)
             except BaseException:
-                res.give_back(reserved)  # 失败不占预算;成功则持有到响应写完
+                if res is not None:
+                    res.give_back(reserved)  # 失败不占预算;成功则持有到响应写完
                 raise
     finally:
         s.close()

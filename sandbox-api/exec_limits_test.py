@@ -145,6 +145,12 @@ class TestExecReplySchema(_Base):
                 reply_budget.parse_exec_reply(body)
             self.assertLess(time.monotonic() - t0, 3)
 
+    def test_non_utf8_encodings_rejected(self):
+        body = '{"rc":0,"stdout":"hi","stderr":""}'
+        for enc in ("utf-16", "utf-32"):
+            with self.assertRaises(RuntimeError):
+                reply_budget.parse_exec_reply(body.encode(enc))
+
     def test_lone_surrogate_normalized(self):
         r = reply_budget.parse_exec_reply(b'{"rc":0,"stdout":"a\\ud800b","stderr":""}')
         r["stdout"].encode("utf-8")
