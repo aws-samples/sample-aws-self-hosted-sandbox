@@ -6,11 +6,23 @@
 //
 // 页面 /  → xterm.js 终端;WS /ws → 后端 PTY。控制面/node-agent 只做字节透传,
 // 由这个 guest 服务自己做 WS 帧解析。
+//
+// 鉴权(PTY 是 root shell,/s/ 反代本身不按租户隔离,不能把它当作访问控制):
+//   1. 每次启动由 Portal 生成一次性随机 secret(经已鉴权的 exec 通道经环境变量传入 guest),
+//      WS 握手完成后必须先收到一帧等于该 secret 的消息才会 fork PTY(常量时间比较,10s 超时);
+//      secret 只放在页面 URL 的 #fragment 里(不会发给反代/服务端日志),页面 JS 读取后立即从地址栏清除。
+//   2. WS 握手必须带 Origin 且等于启动时传入的预览 origin(防跨站 WebSocket 劫持)。
+//   3. 缺 secret / 缺 origin 时服务拒绝启动;监听地址默认 127.0.0.1,仅在经 /s/ 反代访问时
+//      由 Portal 显式传 0.0.0.0(反代从宿主机经 guest IP 连入,loopback 不可达)。
 
 const TERM_PY = String.raw`
-import os, pty, select, socket, struct, base64, hashlib, threading, sys
+import os, pty, select, socket, struct, base64, hashlib, hmac, threading, sys, time
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 7681
+ALLOWED_ORIGIN = (sys.argv[2] if len(sys.argv) > 2 else "").strip().lower()
+BIND = sys.argv[3] if len(sys.argv) > 3 else "127.0.0.1"
+SECRET = os.environ.pop("TERM_SECRET", "").encode()  # pop:不让 bash 子进程继承
+AUTH_TIMEOUT_S = 10
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"  # WebSocket 握手魔术串
 
 HTML = ("""<!doctype html><html><head><meta charset=utf-8><title>sandbox terminal</title>
@@ -28,7 +40,9 @@ function boot(){
   ws.binaryType='arraybuffer';
   ws.onmessage=function(e){term.write(new Uint8Array(e.data))};
   term.onData(function(d){ws.send(d)});
-  ws.onopen=function(){term.focus()};
+  var k=location.hash.slice(1);  // secret 只在 #fragment,发送后立即从地址栏清除
+  history.replaceState(null,'',location.pathname+location.search);
+  ws.onopen=function(){ws.send(k);term.focus()};
   ws.onclose=function(){term.write('\\r\\n[connection closed]\\r\\n')};
 }
 boot();  // 立即启动(脚本在 body 末尾,DOM 已就绪;Terminal 未定义则轮询等待)
@@ -103,11 +117,36 @@ def handle(conn):
                      b"Content-Length: " + str(len(HTML)).encode() + b"\r\n\r\n" + HTML)
         conn.close(); return
 
-    # WebSocket 握手
+    # WebSocket 握手:先校验 Origin(浏览器必带),不匹配直接 403
+    if headers.get("origin", "").strip().lower() != ALLOWED_ORIGIN:
+        conn.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        conn.close(); return
     key = headers.get("sec-websocket-key", "")
     resp = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
             "Connection: Upgrade\r\nSec-WebSocket-Accept: " + ws_accept(key) + "\r\n\r\n")
     conn.sendall(resp.encode())
+
+    # 首帧必须是 secret,通过后才 fork PTY
+    buf = b""
+    pending = []
+    deadline = time.time() + AUTH_TIMEOUT_S  # 总时限,防慢速发送长期占线程
+    try:
+        while not pending:
+            left = deadline - time.time()
+            if left <= 0: conn.close(); return
+            conn.settimeout(left)
+            d = conn.recv(4096)
+            if not d: conn.close(); return
+            buf += d
+            if len(buf) > 4096: conn.close(); return
+            frames, buf, closed = ws_recv_frames(conn, buf)
+            if closed: conn.close(); return
+            pending = frames
+    except OSError:
+        conn.close(); return
+    if not hmac.compare_digest(pending[0], SECRET):
+        conn.close(); return
+    pending = pending[1:]
 
     # 起 PTY 跑 bash
     pid, master = pty.fork()
@@ -116,9 +155,10 @@ def handle(conn):
         os.execv("/bin/bash", ["/bin/bash"])
         os._exit(1)
 
-    buf = b""
     conn.setblocking(False)
     try:
+        for f in pending:
+            os.write(master, f)
         while True:
             r, _, _ = select.select([conn, master], [], [], 60)
             if conn in r:
@@ -155,11 +195,13 @@ def handle(conn):
 
 
 def main():
+    if len(SECRET) < 32 or not ALLOWED_ORIGIN:
+        sys.exit("term-server: TERM_SECRET (>=32 chars) and allowed origin (argv[2]) are required")
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", PORT))
+    s.bind((BIND, PORT))
     s.listen(8)
-    print("term-server on", PORT, flush=True)
+    print("term-server on", BIND, PORT, flush=True)
     while True:
         try:
             conn, _ = s.accept()
@@ -171,13 +213,31 @@ def main():
 main()
 `.trim();
 
-/** 返回在 guest 内写入 term-server.py 并后台启动的 shell 命令(端口默认 7681)。 */
-export function termServerCommand(port = 7681): string {
+/** 生成一次性终端 secret(256 bit,64 位 hex)。用 hex 而非 base64url:浏览器端 Buffer polyfill 不支持后者。 */
+export function newTermSecret(): string {
+  const raw = globalThis.crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(raw, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * 返回在 guest 内写入 term-server.py 并后台启动的 shell 命令(端口默认 7681)。
+ * secret 经环境变量传入(不落盘、不进 argv);allowedOrigin 为浏览器打开终端页面的 origin
+ * (如 http://nlb:8000),WS 握手 Origin 必须与之完全一致。重复启动会先结束旧进程,
+ * 保证新 secret 生效。服务经 /s/ 反代访问,故显式绑 0.0.0.0(反代经 guest IP 连入)。
+ */
+export function termServerCommand(secret: string, allowedOrigin: string, port = 7681): string {
+  if (!/^[A-Za-z0-9_-]{32,}$/.test(secret)) throw new Error("invalid terminal secret");
+  if (!/^https?:\/\/[A-Za-z0-9.\-:[\]]+$/.test(allowedOrigin)) throw new Error("invalid terminal origin");
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("invalid terminal port");
   const b64 = Buffer.from(TERM_PY, "utf-8").toString("base64");
   const py = "/usr/local/bin/python3";
+  // 先结束旧 term-server(含旧版无鉴权进程):按 cmdline 以解释器路径开头精确匹配,不会误杀本 shell。
+  const killOld =
+    `for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '^${py} /tmp/term-server.py' && kill \${p#/proc/}; done 2>/dev/null; sleep 0.3; `;
   return (
-    `echo ${b64} | base64 -d > /tmp/term-server.py && ` +
-    `(setsid ${py} /tmp/term-server.py ${port} >/tmp/term-${port}.log 2>&1 &) ; ` +
+    `echo ${b64} | base64 -d > /tmp/term-server.py && ${killOld}` +
+    `(TERM_SECRET=${secret} setsid ${py} /tmp/term-server.py ${port} ${allowedOrigin} 0.0.0.0 ` +
+    `>/tmp/term-${port}.log 2>&1 &) ; ` +
     `sleep 1; echo "terminal server on :${port}"`
   );
 }

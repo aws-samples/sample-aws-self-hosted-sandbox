@@ -565,7 +565,7 @@ EOF
 
 **验证任意端口 + WebSocket 终端 + 文件传输**：
 ```bash
-# 终端:经 Portal "打开终端" 一键更方便;或浏览器访问 http://<nlb 或 localhost:18000>/s/<id>/7681/。
+# 终端:经 Portal "打开终端" 打开(每次启动带一次性 secret + Origin 校验;直接访问 /s/<id>/7681/ 无 secret 无法获得 shell)。
 # 文件:上传后下载校验往返
 B64=$(printf 'hello file' | base64)
 curl -s -X PUT "$BASE/sandboxes/$SID/files?path=/root/t.txt" -H "Authorization: Bearer $API_KEY" \

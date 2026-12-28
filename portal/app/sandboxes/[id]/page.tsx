@@ -10,8 +10,16 @@ import { ExposedServices } from "@/components/ExposedServices";
 import { FileTransfer } from "@/components/FileTransfer";
 import { fmtBytes, fmtMib, fmtSecs, fmtTime } from "@/lib/format";
 import { demoWebCommand } from "@/lib/demoWeb";
-import { termServerCommand, TERMINAL_PORT } from "@/lib/termServer";
+import { newTermSecret, termServerCommand, TERMINAL_PORT } from "@/lib/termServer";
 import type { ApiCallResult, ClusterInfo, Sandbox, SandboxEvent } from "@/lib/types";
+
+function redactCmd(j: ApiCallResult): ApiCallResult {
+  const body = j.body as Record<string, unknown> | null;
+  if (body && typeof body === "object" && "cmd" in body) {
+    return { ...j, body: { ...body, cmd: "<terminal launch command redacted>" } };
+  }
+  return j;
+}
 
 export default function SandboxDetailPage() {
   const { id } = useParams<{ id: string }>();
@@ -96,14 +104,18 @@ export default function SandboxDetailPage() {
         });
       } else if (action === "terminal") {
         // 在 guest 内起 PTY-over-WebSocket 终端服务,起好后新标签打开(经端口暴露反代 + WS 透传)。
+        // 一次性 secret + Origin 白名单:guest 终端服务只接受带该 secret 的、来自预览 origin 的 WS。
+        const secret = newTermSecret();
+        const termUrl = new URL(proxyUrl(TERMINAL_PORT), window.location.href);
         res = await fetch(`/api/sandboxes/${id}/exec`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ cmd: termServerCommand(TERMINAL_PORT) }),
+          body: JSON.stringify({ cmd: termServerCommand(secret, termUrl.origin, TERMINAL_PORT) }),
         });
         const j = (await res.json()) as ApiCallResult;
-        setLastCall(j);
-        if (j.ok) window.open(proxyUrl(TERMINAL_PORT), "_blank", "noreferrer");
+        // exec 响应会回显 cmd(含 secret),不能原样显示在页面上
+        setLastCall(redactCmd(j));
+        if (j.ok) window.open(`${termUrl.href}#${secret}`, "_blank", "noreferrer");
         setBusy(null);
         return;
       } else {
