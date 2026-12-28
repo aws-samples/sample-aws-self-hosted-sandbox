@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import socket
 import threading
 import time
 import unittest
@@ -1736,6 +1737,266 @@ class TestAutoSleep(unittest.TestCase):
 # Runner
 # ────────────────────────────────────────────────
 
+def _load_node_agent_proxy_tests():
+    """加载 node-agent/proxy_response_test(连带 node-agent/main.py),复用其原始 socket 测试工具,
+    并用真实 node-agent Handler 做两跳测试。两边 observability 用同名 Prometheus 指标,
+    加载期间临时清空默认 registry,结束后原样恢复(只影响测试进程)。"""
+    import importlib.util
+    from prometheus_client import REGISTRY
+    na_dir = os.path.join(_ROOT, "node-agent")
+    saved = (dict(REGISTRY._collector_to_names), dict(REGISTRY._names_to_collectors))
+    REGISTRY._collector_to_names.clear()
+    REGISTRY._names_to_collectors.clear()
+    sys.path.insert(0, na_dir)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "node_agent_proxy_response_test", os.path.join(na_dir, "proxy_response_test.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.path.remove(na_dir)
+        REGISTRY._collector_to_names.clear()
+        REGISTRY._names_to_collectors.clear()
+        REGISTRY._collector_to_names.update(saved[0])
+        REGISTRY._names_to_collectors.update(saved[1])
+
+
+class TestProxyResponseStreaming(unittest.TestCase):
+    """/s/ 网关反代响应:流式转发、大小上限、总时限(含向客户端写)、WS 握手校验,
+    以及 控制面 → 真实 node-agent Handler → guest 两跳(Continuum #9, CWE-770)。
+    resolve_proxy_target 直接打桩,不依赖 DB / reconcile。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.na = _load_node_agent_proxy_tests()
+
+    def setUp(self):
+        from http.server import ThreadingHTTPServer
+        from sandbox_api import app as app_module
+        self.app = app_module
+        self.targets: dict[str, str] = {}
+        self._patches = [patch.object(
+            app_module, "resolve_proxy_target",
+            lambda sid, port: (200, self.targets[sid], f"/proxy/{sid}/{port}")
+            if sid in self.targets else (404, {"error": "not found"}))]
+        for p in self._patches:
+            p.start()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), app_module.Handler)
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self._closers = [self.srv.server_close]
+
+    def tearDown(self):
+        self.srv.shutdown()
+        for c in self._closers:
+            c()
+        for p in self._patches:
+            p.stop()
+
+    def target(self, sid: str, handler) -> str:
+        """sid 直连一个原始上游(扮演 node-agent);返回 /s/ 路径。"""
+        up = self.na.start_raw_upstream(handler)
+        self._closers.append(up.close)
+        self.targets[sid] = f"127.0.0.1:{up.getsockname()[1]}"
+        return f"/s/{sid}/80/x"
+
+    def two_hop(self, sid: str, guest_handler) -> str:
+        """sid → 真实 node-agent Handler(鉴权打桩)→ 原始 guest 上游;返回 /s/ 路径。"""
+        from http.server import ThreadingHTTPServer
+        agent = self.na.agent
+        guest = self.na.start_raw_upstream(guest_handler)
+        self._closers.append(guest.close)
+        for p in (patch.object(agent.Handler, "_authorize", lambda h: True),
+                  patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True),
+                  patch.object(agent, "_guest_ip_for", lambda s: "127.0.0.1")):
+            p.start()
+            self._patches.append(p)
+        node = ThreadingHTTPServer(("127.0.0.1", 0), agent.Handler)
+        threading.Thread(target=node.serve_forever, daemon=True).start()
+        self._closers.extend([node.shutdown, node.server_close])
+        self.targets[sid] = f"127.0.0.1:{node.server_address[1]}"
+        return f"/s/{sid}/{guest.getsockname()[1]}/x"
+
+    def test_small_response_passthrough(self):
+        path = self.target("st-small", lambda c, _: c.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: b\r\n\r\nhello"))
+        r = self.na.http_get(self.port, path)
+        self.assertEqual((r["status"], r["body"], r["complete"]), (200, b"hello", True))
+        self.assertEqual(r["headers"]["x-a"], "b")
+
+    def test_declared_oversize_rejected_with_502(self):
+        def h(c, _):
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 900000000\r\n\r\n")
+            for _ in range(64):
+                c.sendall(b"x" * 65536)
+
+        path = self.target("st-declared", h)
+        with patch.object(self.app, "MAX_PROXY_RESPONSE_BYTES", 256 * 1024):
+            r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 502)
+        self.assertLess(len(r["body"]), 4096)
+
+    def test_endless_chunked_cut_at_cap(self):
+        path = self.target("st-endless", self.na.chunked_endless())
+        with patch.object(self.app, "MAX_PROXY_RESPONSE_BYTES", 256 * 1024):
+            r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 200)
+        self.assertLessEqual(len(r["body"]), 256 * 1024)
+        self.assertFalse(r["complete"])
+        self.assertNotEqual(r["end"], "timeout", "gateway must actually close the connection")
+        self.assertLess(r["elapsed"], 4)
+
+    def test_slow_drip_cut_at_total_deadline(self):
+        path = self.target("st-drip", self.na.chunked_drip())
+        with patch.object(self.app, "PROXY_RESPONSE_DEADLINE_S", 1.5):
+            r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 200)
+        self.assertFalse(r["complete"])
+        self.assertNotEqual(r["end"], "timeout")
+        self.assertLess(r["elapsed"], 4)
+
+    def test_slow_drip_headers_cut_at_total_deadline(self):
+        path = self.target("st-hdrip", self.na.header_drip())
+        with patch.object(self.app, "PROXY_RESPONSE_DEADLINE_S", 1.5):
+            r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 502)
+        self.assertLess(r["elapsed"], 4)
+
+    def test_downstream_write_bounded_by_deadline(self):
+        """客户端不读:控制面向客户端的阻塞写必须在总时限内结束(控制面 Handler 无 socket 超时)。"""
+        done: list[float] = []
+        orig = self.app.Handler._maybe_proxy
+
+        def wrapped(handler):
+            try:
+                return orig(handler)
+            finally:
+                done.append(time.monotonic())
+
+        path = self.target("st-stall", self.na.chunked_endless(max_chunks=4000))
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        with patch.object(self.app, "PROXY_RESPONSE_DEADLINE_S", 1.5), \
+             patch.object(self.app.Handler, "_maybe_proxy", wrapped):
+            s.connect(("127.0.0.1", self.port))
+            t0 = time.monotonic()
+            s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            while not done and time.monotonic() - t0 < 8:
+                time.sleep(0.05)  # nosemgrep: arbitrary-sleep -- 测试:故意不读,等待 handler 结束
+        s.close()
+        self.assertTrue(done, "gateway handler still blocked writing to a non-reading client")
+        self.assertLess(done[0] - t0, 4)
+
+    def _ws_expect_502(self, sid, handler):
+        buf, sock = self.na.ws_connect(self.port, self.target(sid, handler))
+        sock.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.0 502"), buf[:80])
+        self.assertLess(len(buf), 4096)
+
+    def test_ws_non_101_reply_not_tunneled(self):
+        def h(c, _):
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 900000000\r\n\r\n")
+            for _ in range(64):
+                c.sendall(b"x" * 65536)
+        self._ws_expect_502("st-ws", h)
+
+    def test_ws_status_only_101_rejected(self):
+        self._ws_expect_502("st-ws101", lambda c, _: c.sendall(
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\n"))
+
+    def test_ws_tunnel_write_to_non_reading_client_is_bounded(self):
+        done: list[float] = []
+        orig = self.app.Handler._tunnel_ws
+
+        def wrapped(handler, *a):
+            try:
+                return orig(handler, *a)
+            finally:
+                done.append(time.monotonic())
+
+        def guest(c, _):
+            c.sendall(self.na.ws_101())
+            for _ in range(4000):
+                c.sendall(b"x" * 65536)
+
+        path = self.target("st-wsstall", guest)
+        with patch.object(self.app, "WS_TUNNEL_WRITE_TIMEOUT_S", 1.0), \
+             patch.object(self.app.Handler, "_tunnel_ws", wrapped):
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            s.connect(("127.0.0.1", self.port))
+            t0 = time.monotonic()
+            s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n"
+                       f"Upgrade: websocket\r\nSec-WebSocket-Key: {self.na.WS_KEY}\r\n\r\n").encode())
+            while not done and time.monotonic() - t0 < 8:
+                time.sleep(0.05)  # nosemgrep: arbitrary-sleep -- 测试:故意不读,等待 handler 结束
+            s.close()
+        self.assertTrue(done, "gateway ws tunnel still blocked writing to a non-reading client")
+        self.assertLess(done[0] - t0, 5)
+
+    def test_http10_unknown_length_spooled_or_502(self):
+        path = self.target("st-h10", lambda c, _: c.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"))
+        r = self.na.http_get(self.port, path, version="HTTP/1.0")
+        self.assertEqual((r["status"], r["body"], r["headers"].get("content-length")), (200, b"abc", "3"))
+        path = self.target("st-h10cap", self.na.chunked_endless())
+        with patch.object(self.app, "PROXY_HTTP10_SPOOL_BYTES", 256 * 1024):
+            r = self.na.http_get(self.port, path, version="HTTP/1.0")
+        self.assertEqual(r["status"], 502)
+        path = self.target("st-h10drip", self.na.chunked_drip())
+        with patch.object(self.app, "PROXY_RESPONSE_DEADLINE_S", 1.5):
+            r = self.na.http_get(self.port, path, version="HTTP/1.0")
+        self.assertEqual(r["status"], 502)
+        self.assertLess(r["elapsed"], 4)
+
+    def test_two_hop_websocket_handshake_and_echo(self):
+        """client → 控制面 → 真实 node-agent → guest:合法 101 握手两跳都校验通过并能双向透传。"""
+        path = self.two_hop("th-ws", self.na.ws_echo_guest)
+        buf, sock = self.na.ws_connect(self.port, path)
+        try:
+            self.assertTrue(buf.startswith(b"HTTP/1.1 101"), buf[:80])
+            self.assertIn(b"Sec-WebSocket-Accept: " + self.na.WS_ACCEPT.encode(), buf)
+            self.assertIn(b"echo:ping", self.na.ws_ping(sock, buf))
+        finally:
+            sock.close()
+
+    def test_two_hop_streams_first_chunk_before_upstream_eof(self):
+        """两跳都不缓冲:guest 发出首块后挂起,客户端必须在 guest 结束前就收到首块。"""
+        released = threading.Event()
+        released_by_client = []
+
+        def guest(c, _):
+            c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")
+            released_by_client.append(released.wait(5))
+            c.sendall(b"4\r\nlast\r\n0\r\n\r\n")
+
+        path = self.two_hop("th-stream", guest)
+        r = self.na.http_get(self.port, path,
+                             on_data=lambda buf: b"first" in buf and released.set())
+        self.assertEqual(released_by_client, [True], "first chunk only arrived after upstream EOF")
+        self.assertEqual((r["status"], r["body"], r["complete"]), (200, b"firstlast", True))
+
+    def test_two_hop_truncation_is_visible_to_client(self):
+        """guest 发一块后不发结束块就断开:两跳都中止,客户端看到不完整的 chunked 响应。"""
+        path = self.two_hop("th-trunc", lambda c, _: c.sendall(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"))
+        r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 200)
+        self.assertFalse(r["complete"])
+        self.assertNotEqual(r["end"], "timeout")
+        self.assertLess(r["elapsed"], 4)
+
+    def test_two_hop_node_cap_truncates(self):
+        path = self.two_hop("th-cap", self.na.chunked_endless())
+        with patch.object(self.na.agent, "MAX_PROXY_RESPONSE_BYTES", 256 * 1024):
+            r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 200)
+        self.assertLessEqual(len(r["body"]), 256 * 1024)
+        self.assertFalse(r["complete"])
+        self.assertNotEqual(r["end"], "timeout")
+
+
 if __name__ == "__main__":
     loader = unittest.TestLoader()
     suite  = unittest.TestSuite()
@@ -1744,7 +2005,7 @@ if __name__ == "__main__":
                 TestAPIEndToEnd, TestAdminAggregates, TestCustomImage, TestPortExposure,
                 TestFileTransfer, TestWarmPool, TestAPIAuth,
                 TestNodeRegistry, TestObservability, TestLeaderLock,
-                TestReconcile, TestAutoSleep]:
+                TestReconcile, TestAutoSleep, TestProxyResponseStreaming]:
         suite.addTests(loader.loadTestsFromTestCase(cls))
 
     runner = unittest.TextTestRunner(verbosity=2)

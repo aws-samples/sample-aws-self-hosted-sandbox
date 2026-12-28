@@ -256,6 +256,7 @@ GET  /admin/images                        # 可用镜像列表(供 Portal 下拉
 > 先用 NLB 自带域名、零自定义 DNS。
 > - **任意端口**（`ALLOW_ALL_PORTS`,默认开）：用户在 guest 内起在任何端口都能访问,无需预声明。
 > - **WebSocket 透传**：Vite HMR / SSE / 交互式终端均可。
+> - **响应限制**：HTTP 响应按块流式转发,默认单个响应体上限 1 GiB、整次请求总时限 900 秒(不适用于 WebSocket);超限会返回 502 或中途断开连接,可经环境变量调整(见部署文档)。
 > - **交互式 Web Terminal**：Portal 详情页"打开终端"一键在 guest 内起 PTY-over-WebSocket 终端(xterm.js),无需重建 rootfs。终端带独立鉴权(每次打开生成一次性 secret + Origin 校验),secret 单次有效;终端端口 7682,网关始终拒绝旧版无鉴权终端的 7681(`PROXY_DENY_PORTS` 只能追加拒绝端口);非回环入口需 HTTPS(`PROXY_BASE_URL`)。在终端拥有独立 origin 前默认禁用,运维方确认风险后设 `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 开启。
 > - **文件上传/下载**：`PUT/GET /sandboxes/{id}/files?path=`(base64 over exec),Portal 详情页有拖拽上传/下载卡片。
 > - **可选鉴权**（`EXPOSE_TOKEN`）：设置后访问需带 `?token=`。网关校验后会剥离该凭证,不转发给 guest。

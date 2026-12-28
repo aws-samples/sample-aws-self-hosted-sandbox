@@ -566,6 +566,9 @@ EOF
 > - **`EXPOSE_TOKEN`**（默认空=公开）：设置后访问 `/s/` 必须带 token（`?token=xxx` / Cookie `sbx_token` / Header `X-Sbx-Token`）。多租户部署必须开启。网关校验后会剥离这些凭证,不转发给 guest。
 > - **预览 URL 不按租户隔离**：`/s/` 不走 API key 鉴权,`EXPOSE_TOKEN` 对所有租户相同 —— 应把它视为共享凭证,知道 URL 与 token 的任何人都能访问任意沙盒的已暴露端口。
 > - **WebSocket** 已支持透传（Vite HMR / SSE / Web Terminal 均可）。
+> - **反代响应限制**：`/s/` 与 node-agent `/proxy/` 按块流式转发 HTTP 响应,内存占用恒定。总时限覆盖:连接上游、发送请求、接收响应头与响应体、向客户端写响应头与响应体(每次写只给剩余时限);不含此前读取客户端请求体,也不含 101 之后的 WebSocket 隧道。声明的 `Content-Length` 超限,或收完响应头前已超过总时限,返回 502;传输中超过大小上限或总时限、或上游提前断开,则直接关闭客户端连接。上游给了 `Content-Length` 时客户端会看到长度不足;未给时对 HTTP/1.1 客户端用 chunked 回写,中止时不发结束块,客户端可识别截断(HTTP/1.0 客户端无法识别 chunked:长度未知的响应先在 `PROXY_HTTP10_SPOOL_BYTES` / `NODE_AGENT_PROXY_HTTP10_SPOOL_BYTES`(默认 4 MiB)内有界缓冲,读完再带 `Content-Length` 回写,超限或超时返回 502)。长时间的 SSE / 大文件下载会受影响;另外单次读上游最多等 30 秒,静默超过 30 秒的 SSE / 长轮询也会被中断。WebSocket 升级要求客户端带 `Sec-WebSocket-Key`(否则 400),并先校验上游握手:响应头 ≤ 64 KiB、≤ 30 秒,且必须是符合 RFC 6455 的 101(`Upgrade: websocket`、`Connection: Upgrade`、正确的 `Sec-WebSocket-Accept`),否则返回 502、不进入隧道;隧道期间两侧写超时 30 秒,对端不读即结束隧道。两层各自配置,放宽时需同时调整:
+>   - 控制面:`MAX_PROXY_RESPONSE_BYTES`(默认 `1073741824`,即 1 GiB)、`PROXY_RESPONSE_DEADLINE_S`(默认 `900`)。
+>   - node-agent:`NODE_AGENT_MAX_PROXY_RESPONSE_BYTES`(默认 1 GiB)、`NODE_AGENT_PROXY_RESPONSE_DEADLINE_S`(默认 `900`)。
 > - **交互式终端 / Demo Web**：Portal 详情页"打开终端""启动 Demo Web"按钮,一键在 guest 内起服务(无需重建 rootfs)。
 >   - 终端使用端口 `7682`;`ALLOW_ALL_PORTS=0` 时须在 `services` 中声明该端口。
 >   - **终端默认禁用**:终端页与所有租户预览共用 `/s/` 同一 origin,同源预览页面(如 service worker)可窃取终端凭证。在提供独立终端 origin(Continuum #7)前,运维方确认风险后在 **Portal** 环境(构建期)设 `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 开启。

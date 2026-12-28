@@ -36,9 +36,11 @@ node-agent — 每台 .metal 节点上的 on-host 执行手。
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -114,6 +116,15 @@ SNAPSHOT_S3_BUCKET = os.environ.get("SNAPSHOT_S3_BUCKET", "").strip()
 # 控制类请求(/vm/*、/reclaim/*)body 上限;/proxy/ 透传 body 上限另设。
 MAX_CONTROL_BODY_BYTES = int(os.environ.get("NODE_AGENT_MAX_BODY_BYTES", str(1024 * 1024)))
 MAX_PROXY_BODY_BYTES   = int(os.environ.get("NODE_AGENT_MAX_PROXY_BODY_BYTES", str(512 * 1024 * 1024)))
+# /proxy/ 回写 guest 响应:不整体缓冲,按块流式转发;响应体上限与整次请求总时限(guest 不可信)。
+MAX_PROXY_RESPONSE_BYTES = int(os.environ.get("NODE_AGENT_MAX_PROXY_RESPONSE_BYTES", str(1024 * 1024 * 1024)))
+PROXY_RESPONSE_DEADLINE_S = float(os.environ.get("NODE_AGENT_PROXY_RESPONSE_DEADLINE_S", "900"))
+PROXY_STREAM_CHUNK = 64 * 1024
+# HTTP/1.0 客户端无法识别长度未知(close 定界)响应的截断:先有界缓冲读完再带 Content-Length 回写,
+# 超出此上限或总时限则回 502,绝不把被截断的响应当成功发出。
+PROXY_HTTP10_SPOOL_BYTES = int(os.environ.get("NODE_AGENT_PROXY_HTTP10_SPOOL_BYTES", str(4 * 1024 * 1024)))
+# 总时限覆盖:连上游、发请求、收响应头与响应体、向客户端写响应头与响应体(每次写都用剩余时限);
+# 不含此前读取客户端请求体(另有 body 上限与 socket 超时),也不含 101 之后的 WebSocket 隧道。
 SBX_BASE     = os.environ.get("SBX_BASE", "/var/lib/sbx")       # 统一路径约定
 ROOTFS       = os.environ.get("FC_ROOTFS",  "/opt/sbx/rootfs.ext4")  # 基础(默认)rootfs 模板
 ROOTFS_DIR   = os.environ.get("FC_ROOTFS_DIR", "/opt/sbx")      # 命名 rootfs 模板目录
@@ -4878,6 +4889,139 @@ def _caller_denied(client_ip: str) -> bool:
     return _ip_in(client_ip, DENIED_CALLER_CIDR)
 
 
+class _ProxyResponseTooLarge(Exception):
+    pass
+
+
+def _write_before(client_sock, wfile, data: bytes, deadline: float) -> None:
+    """向客户端写数据,阻塞不得超过总时限(sendall 的超时是整次发送的总时长)。"""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("proxy response deadline exceeded")
+    client_sock.settimeout(remaining)
+    wfile.write(data)
+
+
+def _relay_proxy_body(resp, sock, wfile, client_sock, deadline: float, max_bytes: int,
+                      chunked: bool = False) -> int:
+    """按块把上游(不可信)响应体流式写给客户端,内存占用恒定。
+    超过 max_bytes、上游提前断开或超过总时限 deadline(time.monotonic)即抛异常中止;
+    读上游的 socket 超时取 min(30s, 剩余时限),写客户端也只给剩余时限。
+    用 read1:read(n) 会一直阻塞到凑满 n 字节,逐字节涂抹时检查不到时限。
+    chunked=True 时按 HTTP/1.1 chunked 编码回写,只有完整读完才发结束块,
+    中途中止时客户端能识别响应不完整。"""
+    sent = 0
+    while not resp.isclosed():  # 读完(含长度为 0)后 http.client 会关掉连接,不能再 settimeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("proxy response deadline exceeded")
+        if sock is not None:
+            sock.settimeout(min(30.0, remaining))
+        chunk = resp.read1(min(PROXY_STREAM_CHUNK, max_bytes - sent + 1))
+        if not chunk:
+            break
+        sent += len(chunk)
+        if sent > max_bytes:
+            raise _ProxyResponseTooLarge(f"upstream response exceeds {max_bytes} bytes")
+        _write_before(client_sock, wfile, b"%x\r\n%s\r\n" % (len(chunk), chunk) if chunked else chunk,
+                      deadline)
+    if resp.length:  # 声明了 Content-Length 但上游提前关闭
+        raise http.client.IncompleteRead(b"", resp.length)
+    if chunked:
+        _write_before(client_sock, wfile, b"0\r\n\r\n", deadline)
+    return sent
+
+
+class _DeadlineGuard:
+    """整次请求总时限:到点对上游 socket shutdown,打断 getresponse()/读 chunk 头/trailer 等
+    http.client 内部的多次阻塞读(逐字节涂抹时单次 socket 超时拦不住)。"""
+
+    def __init__(self, sock, seconds: float):
+        self.fired = False
+        self._sock = sock
+        self._timer = threading.Timer(max(seconds, 0.0), self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _fire(self) -> None:
+        self.fired = True
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def cancel(self) -> None:
+        self._timer.cancel()
+
+
+WS_HANDSHAKE_MAX_BYTES = 64 * 1024
+# 隧道期间两侧 socket 的有限写超时:对端不读时 sendall 超时即结束隧道,不会永久占住线程。
+WS_TUNNEL_WRITE_TIMEOUT_S = 30.0
+_WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class _WsHandshakeRejected(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"upstream answered {status} instead of 101")
+        self.status = status
+
+
+def _ws_accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1(key.strip().encode() + _WS_GUID).digest()).decode()
+
+
+def _read_ws_handshake(up, deadline: float, key: str) -> bytes:
+    """读并校验上游对 Upgrade 请求的响应头(限 64 KiB、限总时限 deadline)。
+    只接受符合 RFC 6455 的 101(Upgrade: websocket、Connection 含 upgrade、
+    Sec-WebSocket-Accept 与请求的 key 匹配);其余一律不进隧道,避免普通 HTTP 响应
+    借 Upgrade 路径绕过响应大小/时限。返回已读到的原始字节(响应头 + 其后已到达的帧)。"""
+    buf = b""
+    while True:
+        end = buf.find(b"\r\n\r\n")
+        if end >= 0:
+            break
+        if len(buf) >= WS_HANDSHAKE_MAX_BYTES + 4:
+            raise ValueError("websocket handshake response too large")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("websocket handshake timed out")
+        up.settimeout(remaining)
+        data = up.recv(min(4096, WS_HANDSHAKE_MAX_BYTES + 4 - len(buf)))
+        if not data:
+            raise ConnectionError("upstream closed during websocket handshake")
+        buf += data
+    if end + 4 > WS_HANDSHAKE_MAX_BYTES:
+        raise ValueError("websocket handshake response too large")
+    lines = buf[:end].decode("latin-1").split("\r\n")
+    parts = lines[0].split(None, 2)
+    if len(parts) < 2 or not parts[0].startswith("HTTP/") or not parts[1].isdigit():
+        raise ValueError("malformed websocket handshake response")
+    if int(parts[1]) != 101:
+        raise _WsHandshakeRejected(int(parts[1]))
+    headers: dict[str, list[str]] = {}
+    for ln in lines[1:]:
+        k, sep, v = ln.partition(":")
+        if not sep:
+            raise ValueError("malformed websocket handshake header")
+        headers.setdefault(k.strip().lower(), []).append(v.strip())
+
+    def tokens(name: str) -> set[str]:
+        return {t.strip().lower() for v in headers.get(name, []) for t in v.split(",")}
+
+    if "websocket" not in tokens("upgrade") or "upgrade" not in tokens("connection"):
+        raise ValueError("101 response lacks Upgrade: websocket / Connection: upgrade")
+    if headers.get("sec-websocket-accept") != [_ws_accept(key)]:
+        raise ValueError("101 response has a missing or wrong Sec-WebSocket-Accept")
+    return buf
+
+
+class _NullSock:
+    """有界缓冲(spool)时给 _relay_proxy_body 的占位客户端 socket。"""
+
+    def settimeout(self, _t) -> None:
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     # 单个 socket 读写超时:防止慢速连接(slowloris)占满线程。长耗时操作(suspend 等)
     # 是服务端计算,不受影响;WebSocket 隧道走 select,空闲 300s 自行结束。
@@ -5071,50 +5215,132 @@ class Handler(BaseHTTPRequestHandler):
                        if k.lower() not in hop and k.lower() not in agent_auth.AUTH_HEADERS}
         fwd_headers["Host"] = f"{guest_ip}:{port}"
 
+        deadline = time.monotonic() + PROXY_RESPONSE_DEADLINE_S
+        conn = guard = resp = None
         try:
-            conn = http.client.HTTPConnection(guest_ip, port, timeout=30)
-            conn.request(self.command, upstream_path, body=req_body, headers=fwd_headers)
-            resp = conn.getresponse()
-            data = resp.read()
-        except Exception as e:
-            self._send(502, {"error": "upstream unreachable",
-                             "hint": f"guest {guest_ip}:{port} — {e}"})
-            return True
+            try:
+                conn = http.client.HTTPConnection(guest_ip, port, timeout=min(30, PROXY_RESPONSE_DEADLINE_S))
+                conn.connect()
+                sock = conn.sock  # getresponse() 遇 close 语义会清掉 conn.sock,先留引用用于逐块限时
+                guard = _DeadlineGuard(sock, deadline - time.monotonic())
+                conn.request(self.command, upstream_path, body=req_body, headers=fwd_headers)
+                resp = conn.getresponse()
+                if guard.fired:  # shutdown 会让头部读到"正常 EOF",http.client 不报错
+                    raise TimeoutError("proxy response deadline exceeded")
+                length = resp.length  # Content-Length 已知时为 int;chunked / 读到 EOF 时为 None
+                if length is not None and length > MAX_PROXY_RESPONSE_BYTES:
+                    raise _ProxyResponseTooLarge(
+                        f"upstream Content-Length {length} > {MAX_PROXY_RESPONSE_BYTES}")
+                spooled = None
+                if length is None and self.request_version != "HTTP/1.1":
+                    buf = io.BytesIO()
+                    _relay_proxy_body(resp, sock, buf, _NullSock(), deadline,
+                                      min(MAX_PROXY_RESPONSE_BYTES, PROXY_HTTP10_SPOOL_BYTES))
+                    if guard.fired:
+                        raise TimeoutError("proxy response deadline exceeded")
+                    spooled = buf.getvalue()
+                    length = len(spooled)
+            except Exception as e:
+                self.connection.settimeout(10)  # 错误响应很小,单独给一个有界的写超时
+                self._send(502, {"error": "upstream unreachable",
+                                 "hint": f"guest {guest_ip}:{port} — {e}"})
+                return True
 
-        # 回写上游响应(状态码 + 头 + body),跳过会导致长度冲突的 hop-by-hop 头
-        self.send_response(resp.status)
-        for k, v in resp.getheaders():
-            if k.lower() in hop or k.lower() == "content-length":
-                continue
-            # 上游是不可信的 guest:丢弃含 CR/LF 的头,防止响应头注入/拆分
-            if any(c in k or c in v for c in ("\r", "\n")):
-                continue
-            self.send_header(k.replace("\r", "").replace("\n", ""),
-                             v.replace("\r", "").replace("\n", ""))
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-        conn.close()
+            # 长度未知:HTTP/1.1 客户端用 chunked 回写(中止时不发结束块,客户端可识别截断);
+            # HTTP/1.0 客户端已在上面有界缓冲并改用 Content-Length。
+            chunked = length is None and self.request_version == "HTTP/1.1"
+            if chunked:
+                self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+            # 回写上游响应(状态码 + 头 + body),跳过会导致长度冲突的 hop-by-hop 头
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() in hop or k.lower() in ("content-length", "connection"):
+                    continue
+                # 上游是不可信的 guest:丢弃含 CR/LF 的头,防止响应头注入/拆分
+                if any(c in k or c in v for c in ("\r", "\n")):
+                    continue
+                self.send_header(k.replace("\r", "").replace("\n", ""),
+                                 v.replace("\r", "").replace("\n", ""))
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            elif chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            _write_deadline = deadline - time.monotonic()
+            if _write_deadline <= 0:
+                raise TimeoutError("proxy response deadline exceeded")
+            self.connection.settimeout(_write_deadline)  # end_headers 一次性写出响应头
+            self.end_headers()
+            if spooled is not None:
+                _write_before(self.connection, self.wfile, spooled, deadline)
+            else:
+                _relay_proxy_body(resp, sock, self.wfile, self.connection, deadline,
+                                  MAX_PROXY_RESPONSE_BYTES, chunked)
+            if guard.fired:  # 总时限到点时 shutdown 会让读到"正常 EOF",不能当作完整响应
+                raise TimeoutError("proxy response deadline exceeded")
+        except Exception as e:
+            # 头可能已发出,无法改状态码:直接关闭连接。Content-Length 不足或缺 chunked 结束块,
+            # 客户端可识别截断。
+            self.close_connection = True
+            print(f"[proxy] abort {sid}:{port}: {e!r}", flush=True)
+        finally:
+            if guard is not None:
+                guard.cancel()
+            if resp is not None:
+                resp.close()
+            if conn is not None:
+                conn.close()
         return True
 
     def _tunnel_ws(self, guest_ip: str, port: int, upstream_path: str) -> bool:
         """WebSocket 反代:向 guest 建原始 TCP,重放本请求(含 Upgrade 头),
-        然后在 client<->guest 间双向透传字节。"""
+        校验 guest 的 101 握手后在 client<->guest 间双向透传字节。"""
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            self._send(400, {"error": "missing Sec-WebSocket-Key"})
+            return True
+        deadline = time.monotonic() + min(30.0, PROXY_RESPONSE_DEADLINE_S)
         try:
             up = socket.create_connection((guest_ip, port), timeout=10)
         except OSError as e:
             self._send(502, {"error": "ws upstream unreachable", "hint": f"{guest_ip}:{port} — {e}"})
             return True
-        # 重放请求行 + 原始头(WS 握手头如 Sec-WebSocket-Key 必须原样带上;Host 改成 guest)
-        lines = [f"{self.command} {upstream_path} HTTP/1.1"]
-        for k, v in self.headers.items():
-            if k.lower() == "host" or k.lower() in agent_auth.AUTH_HEADERS:
-                continue
-            lines.append(f"{k}: {v}")
-        lines.append(f"Host: {guest_ip}:{port}")
-        up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-        # 交出底层 socket,双向透传(guest 的 101 响应也会原样回给 client)
-        _raw_tunnel(self.connection, up)
+        try:
+            # 重放请求行 + 原始头(WS 握手头如 Sec-WebSocket-Key 必须原样带上;Host 改成 guest)
+            lines = [f"{self.command} {upstream_path} HTTP/1.1"]
+            for k, v in self.headers.items():
+                if k.lower() == "host" or k.lower() in agent_auth.AUTH_HEADERS:
+                    continue
+                lines.append(f"{k}: {v}")
+            lines.append(f"Host: {guest_ip}:{port}")
+            try:
+                up.settimeout(max(deadline - time.monotonic(), 0.001))
+                up.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+                head = _read_ws_handshake(up, deadline, key)
+            except _WsHandshakeRejected as e:
+                self.connection.settimeout(10)
+                self._send(502, {"error": "ws upgrade rejected by upstream", "status": e.status})
+                return True
+            except Exception as e:
+                self.connection.settimeout(10)
+                self._send(502, {"error": "ws upstream handshake failed", "hint": f"{guest_ip}:{port} — {e}"})
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("websocket handshake timed out")
+            # 101 响应头(及其后已读到的字节)在握手时限内回给 client,再双向透传;
+            # 隧道期间两侧保持有限写超时
+            self.connection.settimeout(remaining)
+            self.connection.sendall(head)
+            up.settimeout(WS_TUNNEL_WRITE_TIMEOUT_S)
+            self.connection.settimeout(WS_TUNNEL_WRITE_TIMEOUT_S)
+            _raw_tunnel(self.connection, up)
+        except Exception as e:
+            self.close_connection = True
+            print(f"[proxy] ws abort {guest_ip}:{port}: {e!r}", flush=True)
+        finally:
+            up.close()
         return True
 
     def do_GET(self):

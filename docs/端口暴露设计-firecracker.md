@@ -182,6 +182,11 @@ tap 网段），再由它转进 guest。
 - 控制面 `/s/` 与 node-agent `/proxy/` 均检测 `Upgrade: websocket`,命中则**原始 socket 双向隧道**
   (101 切换后是二进制帧流,代理不解析帧只转发字节)。支持 Vite HMR、SSE、以及下面的 Web Terminal。
 - 实现:`_raw_tunnel()` + `_tunnel_ws()`(app.py / node-agent 各一份)。
+- 进入隧道前先校验上游握手响应(RFC 6455:101 + Upgrade/Connection + 正确的 Sec-WebSocket-Accept),否则返回 502。
+
+### 反代响应限制
+- 两层反代对 HTTP 响应按块流式转发,并限制单个响应体大小与整次请求总时限(不适用于 101 之后的 WebSocket 隧道)。
+  默认值、超限行为与环境变量见 [`deploy.md`](deploy.md)。
 
 ### 端口暴露鉴权(`EXPOSE_TOKEN`,默认关)
 - 留空 = 公开可达(demo)。设置后访问 `/s/` 必须带 token:
