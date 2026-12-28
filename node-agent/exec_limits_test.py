@@ -195,7 +195,8 @@ class TestDispatchAndDeadlines(unittest.TestCase):
         self.addCleanup(agent._VMS.clear)
 
     def _vm(self, dirpath, ip="172.19.0.2"):
-        agent._VMS["abcd1234"] = {"state": "running", "dir": dirpath, "ip": ip}
+        agent._VMS["abcd1234"] = {"state": "running", "dir": dirpath, "ip": ip,
+                                  "tap": "fctap300" if ip else ""}
 
     def _silent_vsock(self):
         # 监听但从不回 ACK 的 vsock UDS

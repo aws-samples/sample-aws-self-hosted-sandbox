@@ -19,6 +19,8 @@ FC_MIN_VERSION="${FC_MIN_VERSION:-1.16.0}"
 VMM_SLICE="${VMM_SLICE:-sbx.slice}"
 VMM_SLICE_MEMORY_MAX="${VMM_SLICE_MEMORY_MAX:-88%}"
 JAILER_EXEC_NAME="${FC_BIN##*/}"
+CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
+STOP_WAIT_S="${STOP_WAIT_S:-15}"
 
 die() {
   echo "sbx-vmm-runtime: $*" >&2
@@ -297,6 +299,71 @@ start_vmm() {
     "$unit" "$pid" "$socket_path"
 }
 
+# 读取 unit 的权威状态到全局变量。任何一步读不到 → die(调用方一律当"未确认")。
+#   U_LOAD / U_ACTIVE / U_SUB / U_PID / U_CGROUP
+read_unit_state() {
+  local unit="$1" out line
+  out="$(systemctl show "$unit" -p LoadState -p ActiveState -p SubState \
+           -p MainPID -p ControlGroup 2>/dev/null)" || return 1
+  U_LOAD="" U_ACTIVE="" U_SUB="" U_PID="" U_CGROUP=""
+  while IFS= read -r line; do
+    case "$line" in
+      LoadState=*) U_LOAD="${line#LoadState=}" ;;
+      ActiveState=*) U_ACTIVE="${line#ActiveState=}" ;;
+      SubState=*) U_SUB="${line#SubState=}" ;;
+      MainPID=*) U_PID="${line#MainPID=}" ;;
+      ControlGroup=*) U_CGROUP="${line#ControlGroup=}" ;;
+    esac
+  done <<<"$out"
+  [[ -n "$U_ACTIVE" ]] || return 1   # LoadState / SubState / ControlGroup 缺失不致命;ActiveState 必须有
+  return 0
+}
+
+# unit 的 cgroup 里没有任何进程(含子 cgroup)。
+#   · cgroup 目录在:必须读得到 cgroup.events 且 populated 0;
+#   · cgroup 目录不在:只有"证明它不存在"才算空 —— 沿路径向上找到最近的存在的祖先目录,
+#     该目录必须能列出内容、且列表里确实没有下一级;列不出来(权限 / IO 错误)= 无法证明 = 未确认。
+# 只支持 cgroup v2(统一层级,有 cgroup.controllers);其它布局无法判定 → 未确认。
+unit_cgroup_empty() {
+  local unit="$1" cg="${2:-}" dir events cur next listing
+  [[ -r "$CGROUP_ROOT/cgroup.controllers" ]] || return 1
+  [[ -n "$cg" ]] || cg="/$VMM_SLICE/$unit"
+  dir="$CGROUP_ROOT$cg"
+  if [[ -d "$dir" ]]; then
+    events="$dir/cgroup.events"
+    [[ -r "$events" ]] || return 1
+    grep -q '^populated 0$' "$events"
+    return
+  fi
+  # dir 不是目录:区分"真的不存在"和"看不见"。
+  cur="$dir"
+  while true; do
+    next="$cur"
+    cur="$(dirname "$cur")"
+    if [[ -d "$cur" ]]; then
+      listing="$(ls -A "$cur" 2>/dev/null)" || return 1      # 列不出来:无法证明
+      if grep -qxF -- "$(basename "$next")" <<<"$listing"; then
+        return 1                                              # 列表里有、却不是目录:状态不一致
+      fi
+      return 0                                                # 祖先可读且没有这一级:已证明不存在
+    fi
+    [[ "$cur" != "$CGROUP_ROOT" && "$cur" != "/" ]] || return 1
+  done
+}
+
+# 明确已停:ActiveState 为 inactive/failed(deactivating / activating / reloading /
+# active 都不算),MainPID **明确为 0**(缺失 = 未确认,不等于 0),且 cgroup 为空(已证明)。
+unit_is_stopped() {
+  local unit="$1"
+  read_unit_state "$unit" || return 1
+  case "$U_ACTIVE" in
+    inactive|failed) ;;
+    *) return 1 ;;
+  esac
+  [[ "$U_PID" == "0" ]] || return 1
+  unit_cgroup_empty "$unit" "$U_CGROUP"
+}
+
 stop_vmm() {
   local sid="${1:-}"
   valid_id "$sid" || die "invalid sandbox id"
@@ -304,13 +371,20 @@ stop_vmm() {
   unit="$(unit_for "$sid")"
   jail_dir="$(jail_dir_for "$sid")"
 
-  if systemctl is-active --quiet "$unit"; then
-    systemctl stop "$unit" >/dev/null 2>&1 \
-      || die "failed to stop systemd unit: $unit"
-  fi
-  if systemctl is-active --quiet "$unit"; then
-    die "systemd unit is still active after stop: $unit"
-  fi
+  # 不管 is-active 的结果都发 stop:deactivating / failed / 读不到的状态也要走一遍。
+  # unit 已经不存在时 stop 会返回非零,这不是错误 —— 以随后读到的"明确已停"为准。
+  local stop_failed=0 waited=0
+  systemctl stop "$unit" >/dev/null 2>&1 || stop_failed=1
+  until unit_is_stopped "$unit"; do
+    if (( waited >= STOP_WAIT_S * 10 )); then
+      if (( stop_failed )); then
+        die "failed to stop systemd unit: $unit"
+      fi
+      die "systemd unit is not confirmed stopped after stop (state=${U_ACTIVE:-unknown}/${U_SUB:-unknown}): $unit"
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
 
   systemctl reset-failed "$unit" >/dev/null 2>&1 || true
   rm -rf "$jail_dir"
@@ -320,25 +394,25 @@ stop_vmm() {
 status_vmm() {
   local sid="${1:-}"
   valid_id "$sid" || die "invalid sandbox id"
-  local unit pid active socket stopped props active_state main_pid
+  local unit active socket stopped cg_empty
   unit="$(unit_for "$sid")"
-  pid="$(systemctl show "$unit" -p MainPID --value 2>/dev/null || echo 0)"
-  active=false
-  systemctl is-active --quiet "$unit" && active=true
   socket="$(existing_socket_for "$sid" || true)"
-  # "stopped" 是显式证明:systemd 查询成功,且 ActiveState 为 inactive/failed、MainPID 为 0。
-  # deactivating(MainPID 仍非 0)和查询失败都不算 stopped(active=false 对它们同样成立)。
-  stopped=false
-  if props="$(systemctl show "$unit" -p ActiveState -p MainPID 2>/dev/null)"; then
-    active_state="$(sed -n 's/^ActiveState=//p' <<<"$props")"
-    main_pid="$(sed -n 's/^MainPID=//p' <<<"$props")"
-    if [[ ("$active_state" == "inactive" || "$active_state" == "failed") \
-          && "$main_pid" == "0" ]]; then
-      stopped=true
-    fi
+  if ! read_unit_state "$unit"; then
+    # systemd 查询失败:不是"已停",也不让 helper 失败(node-agent 只认 stopped=true)。
+    printf '{"unit":"%s","pid":0,"active":false,"stopped":false,"socket":"%s","cgroup_empty":false,"active_state":"unknown"}\n' \
+      "$unit" "$socket"
+    return 0
   fi
-  printf '{"unit":"%s","pid":%s,"active":%s,"stopped":%s,"socket":"%s"}\n' \
-    "$unit" "${pid:-0}" "$active" "$stopped" "$socket"
+  active=false
+  [[ "$U_ACTIVE" == "active" ]] && active=true
+  cg_empty=false
+  unit_cgroup_empty "$unit" "$U_CGROUP" && cg_empty=true
+  stopped=false
+  if unit_is_stopped "$unit"; then stopped=true; fi
+  socket="$(existing_socket_for "$sid" || true)"
+  [[ "$U_PID" =~ ^[0-9]+$ ]] || U_PID=0
+  printf '{"unit":"%s","pid":%s,"active":%s,"socket":"%s","load_state":"%s","active_state":"%s","sub_state":"%s","cgroup_empty":%s,"stopped":%s}\n' \
+    "$unit" "$U_PID" "$active" "$socket" "$U_LOAD" "$U_ACTIVE" "$U_SUB" "$cg_empty" "$stopped"
 }
 
 case "${1:-}" in

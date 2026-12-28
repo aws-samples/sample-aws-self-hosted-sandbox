@@ -25,7 +25,17 @@ from sandbox_api.observability import (
     inject_trace_headers,
     traced_client_request,
 )
-from sandbox_api.driver import Capabilities, SandboxSpec, UnsupportedOperation
+from sandbox_api.driver import (
+    Capabilities,
+    RETRYABLE_NODE_ERRORS,
+    GuestAddressConflict,  # noqa: F401  (re-export for callers)
+    NodeInventoryUnavailable,
+    ResumeTargetPinned,
+    RetryableNodeError,
+    VmmStopUnconfirmed,
+    SandboxSpec,
+    UnsupportedOperation,
+)
 
 # node-agent 监听端口(DaemonSet hostNetwork 模式)
 NODE_AGENT_PORT = int(os.environ.get("NODE_AGENT_PORT", "8002"))
@@ -122,6 +132,37 @@ def _s3_prefix(snap_id: str) -> str:
 
 # 节点 vCPU 满时 create 换节点重试的次数
 VCPU_FULL_RETRIES = int(os.environ.get("SANDBOX_VCPU_FULL_RETRIES", "3"))
+# node-agent 报 tap_address_conflict(该 tap_idx 的 /30 在本节点已被别的沙盒占用)时,
+# 同节点换一个新 tap_idx 重试的次数。
+TAP_CONFLICT_RETRIES = int(os.environ.get("SANDBOX_TAP_CONFLICT_RETRIES", "5"))
+
+
+TAP_ADDRESS_CONFLICT = "tap_address_conflict"
+
+
+class NodeAgentError(RuntimeError):
+    """node-agent 返回非 2xx。status / reason(JSON body 的 reason 字段)供调用方精确匹配。"""
+
+    def __init__(self, message: str, status: int, reason: str = ""):
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+
+def _retryable(exc: BaseException) -> RetryableNodeError | None:
+    """node-agent 的可重试错误(精确匹配 status + reason)→ 对应的类型化异常;否则 None。"""
+    if not isinstance(exc, NodeAgentError):
+        return None
+    cls = RETRYABLE_NODE_ERRORS.get((exc.status, exc.reason))
+    return cls() if cls else None
+
+
+def _is_tap_conflict(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, NodeAgentError)
+        and exc.status == 409
+        and exc.reason == TAP_ADDRESS_CONFLICT
+    )
 
 
 def _has_vcpu_room(node: dict, vcpus: int) -> bool:
@@ -177,17 +218,26 @@ class FirecrackerDriver:
         # 节点 vCPU 已满(node-agent 409 vcpu_capacity_exceeded)时换节点重试。
         # 心跳上报的 vcpu_free 有 30 s 延迟,并发创建时可能同时挑中同一个快满的节点。
         full_nodes: set[str] = set()
-        for _attempt in range(VCPU_FULL_RETRIES + 1):
+        vcpu_retries = 0
+        tap_conflicts = 0
+        last_typed: RetryableNodeError | None = None
+        while True:
             if not node_id:
                 # M2:按目标池挑节点(pool=None → 不限池)。目标池无活节点时
                 # _pick_node 内部回退不限池。placement_group 若存在则始终为
                 # 硬约束，绝不跨恢复组回退。
-                node_id = self._pick_node(
-                    pool=pool,
-                    placement_group=requested_placement_group(spec),
-                    vcpus=spec.cpu,
-                    exclude=full_nodes,
-                )
+                try:
+                    node_id = self._pick_node(
+                        pool=pool,
+                        placement_group=requested_placement_group(spec),
+                        vcpus=spec.cpu,
+                        exclude=full_nodes,
+                    )
+                except RuntimeError:
+                    # 换节点换不出来:保留之前节点给出的类型化可重试结果(如单节点 503)
+                    if last_typed is not None:
+                        raise last_typed from None
+                    raise
             if current is not None:
                 db.force_update(
                     sandbox_id,
@@ -211,8 +261,22 @@ class FirecrackerDriver:
                 })
                 break
             except RuntimeError as exc:
-                if "vcpu_capacity_exceeded" not in str(exc) or _attempt == VCPU_FULL_RETRIES:
+                if _is_tap_conflict(exc) and tap_conflicts < TAP_CONFLICT_RETRIES:
+                    tap_conflicts += 1
+                    tap_idx = db.alloc_tap_idx()
+                    continue
+                typed = _retryable(exc)
+                node_unusable = (
+                    "vcpu_capacity_exceeded" in str(exc)
+                    or isinstance(typed, NodeInventoryUnavailable)
+                )
+                if not node_unusable or vcpu_retries >= VCPU_FULL_RETRIES:
+                    if typed is not None:
+                        raise typed from None
                     raise
+                # 节点 vCPU 满 / 读不到 tap 清单:换节点重试
+                last_typed = typed or last_typed
+                vcpu_retries += 1
                 full_nodes.add(node_id)
                 node_id = ""
         # agent 回包含 guest_ip
@@ -248,15 +312,42 @@ class FirecrackerDriver:
         *,
         require_ack: bool,
     ) -> None:
-        node = record.get("node")
-        if node:
+        # 先读"当前整行"(强一致;调用方此时持有租约),清理目标和 legacy 的 require_ack 策略都由它
+        # 推出,而不是由可能陈旧的 record:读不到就抛出,绝不在不知道 journal 的情况下"尽力而为"。
+        current = self._current_row(sandbox_id) or {}
+        rows = (current, record)
+        # 暖池 claim / resume 的 journal 还在(真实目标可能有丢了应答的 VM):必须逐节点确认,
+        # 不能吞掉"节点不可达"当作已删除。
+        require_ack = require_ack or any(
+            row.get("resume_target_node") or row.get("warm_source_id") for row in rows
+        )
+        # 记录里的 node 之外,还要清理 resume 时钉住的目标节点(丢了应答的 resume 可能已在那里起了 VM)。
+        nodes: list[str] = []
+        for candidate in (current.get("node"), record.get("node"),
+                          current.get("resume_target_node"),
+                          record.get("resume_target_node")):
+            if candidate and candidate not in nodes:
+                nodes.append(str(candidate))
+        for node in nodes:
             try:
                 self._agent(node, "POST", "/vm/destroy", {"id": sandbox_id})
-            except Exception:
+            except Exception as exc:
+                typed = _retryable(exc)
+                if typed is not None and isinstance(typed, VmmStopUnconfirmed):
+                    # node-agent 明确说"还不能确认已停,什么都没删":绝不能当作已销毁。
+                    raise typed from None
                 if require_ack:
                     raise
                 # Legacy behavior: node down and missing sandbox are treated
                 # as best-effort/idempotent cleanup.
+                pass
+        warm_id = str(current.get("warm_source_id") or record.get("warm_source_id") or "")
+        if warm_id:
+            # 暖池来源的快照目录已随真实沙盒一起销毁:交给补池循环确认后删记录。
+            try:
+                if db.get(warm_id):
+                    db.force_update(warm_id, {"pool_state": "discard_pending"})
+            except Exception:
                 pass
         if record.get("tap_idx"):
             db.release_tap_idx(record["tap_idx"])
@@ -287,13 +378,20 @@ class FirecrackerDriver:
 
         # Full 快照在慢速 EBS gp3 上可能 ~100s;开启 S3 时还含整份 snap_dir 上传(内存+磁盘)。
         # 纯本地给 300s;上传 S3 给足 600s 避免 API 超时。
-        resp = self._agent(node, "POST", "/vm/suspend", {
-            "id":                   sandbox_id,
-            "snapshot_local_path":  snap_local,
-            # 默认上传 S3(节点/卷丢失后可跨机恢复);关开关则传空串 → node-agent 只落本地。
-            "s3_prefix":            _s3_prefix(sandbox_id),
-            "upload_s3":            upload,
-        }, timeout=600 if upload else 300)
+        try:
+            resp = self._agent(node, "POST", "/vm/suspend", {
+                "id":                   sandbox_id,
+                "snapshot_local_path":  snap_local,
+                # 默认上传 S3(节点/卷丢失后可跨机恢复);关开关则传空串 → node-agent 只落本地。
+                "s3_prefix":            _s3_prefix(sandbox_id),
+                "upload_s3":            upload,
+            }, timeout=600 if upload else 300)
+        except NodeAgentError as exc:
+            typed = _retryable(exc)
+            if typed is not None:
+                # 快照已写好但 VMM 没确认停掉(vmm_stop_unconfirmed):沙盒仍是 running,可重试 suspend。
+                raise typed from None
+            raise
         return {
             "snapshot_type":          resp.get("snapshot_type", ""),
             "snapshot_size_bytes":    resp.get("mem_file_bytes", 0),
@@ -329,25 +427,50 @@ class FirecrackerDriver:
         # Spot recovery claims a specific same-AZ standby and mounts the
         # source node's state EBS there. Do not let generic load balancing pick
         # a different node that lacks the snapshot files.
-        node = record.get("recovery_target_node", "") or self._resume_node(
-            record.get("node", "")
-        )
+        # 先把"真正要 resume 到哪个节点"写进 sandbox_id 的记录(resume_target_node),再发请求;
+        # 应答丢了 / 超时之后重试必须回到同一节点(那里可能已经有 VM 在跑),
+        # 在该目标被接管(成功)或确认已清理之前不得换节点(见 WarmPool.claim 的围栏)。
+        # 钉子只在两种情况下放开:node-agent 明确回滚(类型化错误),或 resume 成功被接管。
+        # 连不上节点 / 心跳过期都不是"VM 已消失"的证据(node-agent 崩溃时 host-systemd 下的 VM
+        # 仍在跑),所以不做"节点已死"的猜测 —— 永久丢失的主机需要权威信号,见 PR follow-ups。
+        pinned = self._journaled_resume_target(sandbox_id)   # 强一致读
+        we_pinned = not pinned                                # 钉子是不是这次调用写的
+        desired = record.get("recovery_target_node", "")
+        if pinned and desired and desired != pinned:
+            # 未决的钉子不能因为"想去的目标不同"就被替换:先把旧目标接管或清理掉。
+            raise ResumeTargetPinned()
+        node = desired or pinned or self._resume_node(record.get("node", ""))
+        self._journal_resume_target(sandbox_id, node)
 
-        resp = self._agent(node, "POST", "/vm/resume", {
-            "id":                  sandbox_id,
-            "snapshot_local_path": snap_local,
-            "rootfs_path":         rootfs,        # 路径约定,跨机一致
-            "tap_idx":             record["tap_idx"],
-            # 同机 resume:本地 EBS 已有快照 → node-agent 跳过 S3 下载(亚秒)。
-            # 跨机 resume(原节点已死):本地无 → node-agent 从 s3_prefix 拉 snap_dir 再 load。
-            # 默认已上传 S3 故此处非空;若关了 SNAPSHOT_TO_S3 则为空,跨机不可恢复。
-            "s3_prefix":           snap_s3,
-            # rootfs 缺失时的兜底模板(与 create 一致);正常路径 rootfs 已随卷在,不用它。
-            "rootfs_template":     normalize_image(record.get("image", "")),
-        }, timeout=180)
+        try:
+            resp = self._agent(node, "POST", "/vm/resume", {
+                "id":                  sandbox_id,
+                "snapshot_local_path": snap_local,
+                "rootfs_path":         rootfs,        # 路径约定,跨机一致
+                "tap_idx":             record["tap_idx"],
+                # 同机 resume:本地 EBS 已有快照 → node-agent 跳过 S3 下载(亚秒)。
+                # 跨机 resume(原节点已死):本地无 → node-agent 从 s3_prefix 拉 snap_dir 再 load。
+                # 默认已上传 S3 故此处非空;若关了 SNAPSHOT_TO_S3 则为空,跨机不可恢复。
+                "s3_prefix":           snap_s3,
+                # rootfs 缺失时的兜底模板(与 create 一致);正常路径 rootfs 已随卷在,不用它。
+                "rootfs_template":     normalize_image(record.get("image", "")),
+            }, timeout=180)
+        except NodeAgentError as exc:
+            typed = _retryable(exc)
+            if typed is not None:
+                # 地址冲突 / 来源忙 / 清单暂不可用:node-agent 已明确回滚、什么都没留下 →
+                # 可以放开围栏;快照完好,保持可恢复,交给调用方退避重试。
+                # 只放开"这次调用自己钉的"钉子,且只在 node-agent 证明什么都没起时:
+                #   · 之前就有的钉子(上次丢了应答)保持,交给 warm claim 的确认销毁;
+                #   · tap_quarantined(沙盒自己的隔离)不证明没起 VM,钉子保持。
+                if we_pinned and not getattr(typed, "keeps_pin", False):
+                    db.clear_resume_target(sandbox_id, node)
+                raise typed from None
+            raise  # 其它(含超时 / 应答丢失):目标保持钉住
         info = self._agent(node, "GET", f"/vm/{sandbox_id}")
         return {
             "node":            node,
+            "resume_target_node": "",   # 已被接管:调用方落库时清掉围栏
             "guest_ip":        info.get("ip", ""),
             # 透传 node-agent 的恢复指标(P1 网络收敛结果 + 恢复/合并耗时),便于观测/验证。
             "restore_time_s":  resp.get("restore_time_s"),
@@ -355,6 +478,26 @@ class FirecrackerDriver:
             "restore_mode":    resp.get("restore_mode"),
             "net_fix_ok":      resp.get("net_fix_ok"),
         }
+
+    @staticmethod
+    def _current_row(sandbox_id: str) -> dict | None:
+        """强一致读整行(钉子 / warm journal / node)。读失败抛出,调用方 fail closed。"""
+        return db.get(sandbox_id, consistent=True)
+
+    @classmethod
+    def _journaled_resume_target(cls, sandbox_id: str) -> str:
+        return str((cls._current_row(sandbox_id) or {}).get("resume_target_node", "") or "")
+
+    @staticmethod
+    def _journal_resume_target(sandbox_id: str, node: str) -> None:
+        """条件写钉子(见 db.pin_resume_target):记录不存在就不钉(不凭空建行),已钉了别的节点就拒绝。
+        写不进去直接抛出 —— 宁可不 resume,也不要在没有 journal 的情况下起 VM。"""
+        result = db.pin_resume_target(sandbox_id, node)
+        if result == "conflict":
+            raise ResumeTargetPinned()
+        if result == "missing":
+            # 记录(强一致读)不存在:没地方写 journal(可能刚被并发 DELETE)—— 不能无 journal 地起 VM。
+            raise RuntimeError(f"sandbox {sandbox_id} record is missing; refusing to resume")
 
     def mount_recovery_volume(
         self,
@@ -659,6 +802,12 @@ class FirecrackerDriver:
                     body_txt = e.read(_ERROR_BODY_BYTES).decode(errors="replace")
                 finally:
                     e.close()
-                raise RuntimeError(
-                    f"node-agent {method} {path} → {e.code}: {body_txt}"
+                try:
+                    reason = str((json.loads(body_txt) or {}).get("reason", ""))
+                except (ValueError, AttributeError):
+                    reason = ""
+                raise NodeAgentError(
+                    f"node-agent {method} {path} → {e.code}: {body_txt}",
+                    e.code,
+                    reason,
                 ) from e

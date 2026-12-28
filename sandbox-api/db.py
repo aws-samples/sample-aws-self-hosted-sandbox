@@ -42,10 +42,52 @@ def put(item: dict) -> None:
     _sb().put_item(Item=item, ConditionExpression=Attr("id").not_exists())
 
 
-def get(sandbox_id: str) -> dict | None:
-    resp = _sb().get_item(Key={"id": sandbox_id})
+def get(sandbox_id: str, consistent: bool = False) -> dict | None:
+    """consistent=True:强一致读。resume 钉子 / 清理 / DELETE 这些"丢了就可能重复起 VM"的读必须用。"""
+    kwargs: dict = {"Key": {"id": sandbox_id}}
+    if consistent:
+        kwargs["ConsistentRead"] = True
+    resp = _sb().get_item(**kwargs)
     item = resp.get("Item")
     return _from_dynamo(item) if item else None
+
+
+def pin_resume_target(sandbox_id: str, node: str) -> str:
+    """条件写:只给"已存在且没有未决钉子(或钉的就是同一节点)"的记录钉 resume 目标。
+    返回 "pinned" / "missing"(记录不存在,不会凭空建行) / "conflict"(已钉了别的节点)。"""
+    try:
+        _sb().update_item(
+            Key={"id": sandbox_id},
+            UpdateExpression="SET resume_target_node = :n, updated_at = :now",
+            ConditionExpression=(
+                "attribute_exists(id) AND ("
+                "attribute_not_exists(resume_target_node) OR "
+                "resume_target_node = :empty OR resume_target_node = :n)"
+            ),
+            ExpressionAttributeValues={":n": node, ":empty": "", ":now": _utcnow()},
+        )
+        return "pinned"
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+    current = get(sandbox_id, consistent=True)
+    return "missing" if current is None else "conflict"
+
+
+def clear_resume_target(sandbox_id: str, expected_node: str) -> bool:
+    """条件清除:只在钉子仍是 expected_node 时清,不会抹掉别人后来钉的目标。"""
+    try:
+        _sb().update_item(
+            Key={"id": sandbox_id},
+            UpdateExpression="SET resume_target_node = :empty, updated_at = :now",
+            ConditionExpression="attribute_exists(id) AND resume_target_node = :n",
+            ExpressionAttributeValues={":n": expected_node, ":empty": "", ":now": _utcnow()},
+        )
+        return True
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+            return False
+        raise
 
 
 def get_by_idempotency_key(key: str) -> dict | None:
@@ -651,13 +693,14 @@ def mark_warm(sandbox_id: str) -> None:
     force_update(sandbox_id, {"pool_state": "warm", "state": "warm", "driver": os.environ.get("SANDBOX_DRIVER", "firecracker")})
 
 
-def _warm_items(driver: str, pool: str | None = None) -> list[dict]:
-    """List warm entries for one placement pool using the existing warm GSI."""
+def _warm_items(driver: str, pool: str | None = None,
+                pool_state: str = "warm") -> list[dict]:
+    """List warm-pool entries in one pool_state for one placement pool (existing GSI)."""
     items: list[dict] = []
     kwargs: dict = {
         "IndexName": "pool_state-driver-index",
         "KeyConditionExpression": "pool_state = :w AND driver = :d",
-        "ExpressionAttributeValues": {":w": "warm", ":d": driver},
+        "ExpressionAttributeValues": {":w": pool_state, ":d": driver},
     }
     while True:
         resp = _sb().query(**kwargs)
@@ -701,6 +744,10 @@ def claim_warm_item(driver: str, pool: str | None = None) -> str | None:
                 continue
             raise
     return None
+
+
+def list_pool_items(driver: str, pool: str | None, pool_state: str) -> list[dict]:
+    return _warm_items(driver, pool, pool_state)
 
 
 def count_warm(driver: str, pool: str | None = None) -> int:

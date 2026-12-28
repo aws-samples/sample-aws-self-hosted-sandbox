@@ -405,6 +405,103 @@ class TestSpotRecovery(unittest.TestCase):
         cluster_name.start()
         self.addCleanup(cluster_name.stop)
 
+    @mock_aws
+    def test_resume_address_conflict_leaves_sandbox_resumable(self) -> None:
+        _create_tables()
+        from sandbox_api import db, recovery
+        from sandbox_api.driver import GuestAddressConflict
+
+        class _ConflictDriver(_FakeDriver):
+            def resume(self, sandbox_id, record):
+                raise GuestAddressConflict()
+
+        db.put({"id": "sbx-c", "tenant_id": "t1", "state": "checkpointed",
+                "driver": "firecracker", "node": "10.0.1.9", "tap_idx": 300,
+                "updated_at": db._utcnow()})
+        manager = recovery.SpotRecoveryManager(_ConflictDriver(), ec2=_FakeEC2())
+        with self.assertRaises(GuestAddressConflict):
+            manager._resume_one(db.get("sbx-c"), "10.0.2.2", "i-standby")
+        rec = db.get("sbx-c")
+        self.assertEqual(rec["state"], "suspended")
+        self.assertEqual(rec["node"], "10.0.2.2")
+        self.assertEqual(rec["recovery_phase"], "tap_address_conflict")
+
+    @mock_aws
+    def test_unresolved_resume_pin_does_not_rewrite_node_or_state(self) -> None:
+        _create_tables()
+        from sandbox_api import db, recovery
+        from sandbox_api.driver import ResumeTargetPinned
+
+        class _PinnedDriver(_FakeDriver):
+            def resume(self, sandbox_id, record):
+                raise ResumeTargetPinned()
+
+        db.put({"id": "sbx-p", "tenant_id": "t1", "state": "checkpointed", "driver": "firecracker",
+                "node": "10.0.1.9", "tap_idx": 300, "resume_target_node": "10.0.1.9",
+                "updated_at": db._utcnow()})
+        manager = recovery.SpotRecoveryManager(_PinnedDriver(), ec2=_FakeEC2())
+        with self.assertRaises(ResumeTargetPinned):
+            manager._resume_one(db.get("sbx-p"), "10.0.2.2", "i-standby")
+        rec = db.get("sbx-p")
+        self.assertEqual(rec["node"], "10.0.1.9")                  # 没被覆盖成目标节点
+        self.assertEqual(rec["state"], "recovering")               # 下一轮仍会被选中重试
+        self.assertEqual(rec["recovery_phase"], "resume_target_pinned")
+        self.assertEqual(rec["resume_target_node"], "10.0.1.9")     # 钉子还在
+
+    @mock_aws
+    def test_pin_released_only_when_ec2_confirms_the_host_is_gone(self) -> None:
+        _create_tables()
+        from sandbox_api import db, recovery
+        from sandbox_api.driver import ResumeTargetPinned
+
+        class _Driver(_FakeDriver):
+            def resume(self, sandbox_id, record):
+                if db.get(sandbox_id, consistent=True).get("resume_target_node"):
+                    raise ResumeTargetPinned()
+                return super().resume(sandbox_id, record)
+
+        class _EC2(_FakeEC2):
+            state = "running"
+
+            def describe_instances(self, **kw):
+                if kw.get("Filters"):
+                    return {"Reservations": [{"Instances": [{"State": {"Name": self.state}}]}]}
+                return super().describe_instances(**kw)
+
+        db.put({"id": "sbx-q", "tenant_id": "t1", "state": "checkpointed", "driver": "firecracker",
+                "node": "10.0.1.9", "tap_idx": 300, "resume_target_node": "10.0.1.9",
+                "updated_at": db._utcnow()})
+        ec2 = _EC2()
+        manager = recovery.SpotRecoveryManager(_Driver(), ec2=ec2)
+        with self.assertRaises(ResumeTargetPinned):               # 主机还在:钉子保持
+            manager._resume_one(db.get("sbx-q"), "10.0.2.2", "i-standby")
+        self.assertEqual(db.get("sbx-q")["resume_target_node"], "10.0.1.9")
+        ec2.state = "terminated"                                   # EC2 确认已终止:放开
+        manager._resume_one(db.get("sbx-q"), "10.0.2.2", "i-standby")
+        self.assertEqual(db.get("sbx-q")["state"], "running")
+
+    @mock_aws
+    def test_resume_receives_the_selected_recovery_target_even_if_the_read_is_stale(self) -> None:
+        _create_tables()
+        from sandbox_api import db, recovery
+
+        seen = {}
+
+        class _Driver(_FakeDriver):
+            def resume(self, sandbox_id, record):
+                seen.update(record)
+                return super().resume(sandbox_id, record)
+
+        db.put({"id": "sbx-s", "tenant_id": "t1", "state": "checkpointed", "driver": "firecracker",
+                "node": "10.0.1.9", "tap_idx": 300, "updated_at": db._utcnow()})
+        stale = {"id": "sbx-s", "tenant_id": "t1", "state": "checkpointed", "driver": "firecracker",
+                 "node": "10.0.1.9", "tap_idx": 300}           # 读到的是写 recovery_target_node 之前的旧行
+        manager = recovery.SpotRecoveryManager(_Driver(), ec2=_FakeEC2())
+        with patch.object(recovery.db, "get", side_effect=lambda sid, consistent=False: dict(stale)):
+            manager._resume_one(dict(stale), "10.0.2.2", "i-standby")
+        self.assertEqual(seen["recovery_target_node"], "10.0.2.2")
+        self.assertEqual(seen["recovery_target_instance_id"], "i-standby")
+
     def test_enabled_recovery_requires_cluster_name(self) -> None:
         from sandbox_api import recovery
 

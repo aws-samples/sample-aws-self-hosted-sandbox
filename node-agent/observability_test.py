@@ -577,6 +577,7 @@ class TestNodeAgentObservability(unittest.TestCase):
 
         try:
             with patch.object(self.main, "_record_snapshot_verification"), \
+                 patch.object(self.main, "_kernel_tap_addrs", return_value=[]), \
                  patch.object(self.main, "_reserve_vcpus"), \
                  patch.object(self.main, "_launch_vmm", side_effect=fake_launch), \
                  patch.object(self.main, "_wait_sock", return_value=True), \
@@ -780,6 +781,7 @@ class TestNodeAgentObservability(unittest.TestCase):
             return {}
 
         with patch.object(self.main, "_record_snapshot_verification"), \
+             patch.object(self.main, "_kernel_tap_addrs", return_value=[]), \
              patch.object(self.main, "_reserve_vcpus"), \
              patch.object(self.main, "_launch_vmm", side_effect=fake_launch), \
              patch.object(self.main, "_wait_sock", return_value=True), \
@@ -922,10 +924,18 @@ class TestNodeAgentObservability(unittest.TestCase):
             [str(HERE.parent / "scripts" / "sbx-vmm-runtime"),
              "status", "--id", "f9000001"],
             env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
-                 "SBX_BASE": self.tmp.name},
+                 "SBX_BASE": self.tmp.name,
+                 # cgroup v2 根(helper 的 stopped 还要求 unit 的 cgroup 为空;这里 cgroup 目录不存在 = 空)
+                 "CGROUP_ROOT": self._fake_cgroup_root()},
             capture_output=True, text=True, check=False)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return json.loads(completed.stdout)
+
+    def _fake_cgroup_root(self) -> str:
+        root = pathlib.Path(self.tmp.name, "cgroup-root")
+        root.mkdir(exist_ok=True)
+        (root / "cgroup.controllers").write_text("cpu memory pids\n")
+        return str(root)
 
     def test_helper_stopped_field_contract(self):
         def show(active_state, pid):
@@ -994,23 +1004,26 @@ class TestNodeAgentObservability(unittest.TestCase):
                 return False
 
         cmdline = f"firecracker\0--api-sock\0{resume_sock}\0".encode()
-        with patch.object(self.main, "VMM_LAUNCH_MODE", "subprocess"):
+        # 严格模式只在 Linux 上把"进程表不可读"当作未确认;本机测试(macOS)模拟成 Linux。
+        with patch.object(self.main, "VMM_LAUNCH_MODE", "subprocess"), \
+             patch.object(self.main.sys, "platform", "linux"), \
+             patch.object(self.main.os, "access", return_value=True):
             with patch.object(self.main.os, "scandir", return_value=Entries()), \
                  patch.object(self.main, "_read_proc_cmdline",
                               return_value=cmdline):
-                with self.assertRaisesRegex(RuntimeError, "still running"):
+                with self.assertRaisesRegex(RuntimeError, "not confirmed stopped"):
                     self.main._clear_stale_vsock_socket("f9000002")
             self.assertTrue(stale.exists())
             with patch.object(self.main.os, "scandir",
                               side_effect=PermissionError("no /proc")):
-                with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                with self.assertRaisesRegex(RuntimeError, "not confirmed stopped"):
                     self.main._clear_stale_vsock_socket("f9000002")
             self.assertTrue(stale.exists())
             # One PID whose cmdline cannot be read: liveness unknown, keep v.sock.
             with patch.object(self.main.os, "scandir", return_value=Entries()), \
                  patch.object(self.main, "_read_proc_cmdline",
                               side_effect=PermissionError("denied")):
-                with self.assertRaisesRegex(RuntimeError, "unreadable"):
+                with self.assertRaisesRegex(RuntimeError, "not confirmed stopped"):
                     self.main._clear_stale_vsock_socket("f9000002")
             self.assertTrue(stale.exists())
             # A PID that vanished mid-scan is skipped.
@@ -1112,9 +1125,7 @@ class TestNodeAgentObservability(unittest.TestCase):
             with self.assertRaisesRegex(
                 RuntimeError, "snapshot source warm-active is still running"
             ):
-                self.main._ensure_resume_source_available(
-                    "real-active", str(source_dir / "snap")
-                )
+                self.main._reserve_tap("real-active", 7, "warm-active")
         finally:
             self.main._VMS.pop("warm-active", None)
 
@@ -1210,15 +1221,17 @@ class TestNodeAgentObservability(unittest.TestCase):
             patch.object(
                 self.main,
                 "_runtime_status",
-                return_value={
+                side_effect=[{
                     "active": True,
+                    "stopped": False,
                     "pid": 4321,
                     "unit": f"sbx-vmm-{sandbox_id}.service",
                     "socket": (
                         "/srv/jailer/firecracker/untracked-host/"
                         "root/run/api.sock"
                     ),
-                },
+                }, {"active": False, "stopped": True},
+                   {"active": False, "stopped": True}],  # 第二次:destroy 确认;第三次:删 tap 前复核
             ) as runtime_status,
             patch.object(self.main, "_host_control") as host_control,
             patch.object(self.main, "_teardown_tap") as teardown_tap,
@@ -1226,7 +1239,10 @@ class TestNodeAgentObservability(unittest.TestCase):
             result = self.main.op_destroy({"id": sandbox_id})
 
         self.assertEqual(result, {"deleted": True})
-        runtime_status.assert_called_once_with(sandbox_id, strict=True)
+        self.assertEqual(
+            runtime_status.call_args_list,
+            [unittest.mock.call(sandbox_id, strict=True)] * 3,
+        )
         host_control.assert_called_once_with(
             self.main.HOST_VMM_CTL,
             ["stop", "--id", sandbox_id],

@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""VMM 停止确认(Continuum #1/#5 round 4):
+
+只有"明确已停"(systemd inactive/failed + MainPID=0 + cgroup 为空 + 无遗留 legacy 进程)才算停;
+deactivating / 状态读不到 / cgroup 非空 / 遗留进程一律是"未确认",destroy 因此什么都不删。
+脚本部分用假 systemctl + 临时 cgroup 目录真实执行 scripts/sbx-vmm-runtime。
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+_TMP = tempfile.TemporaryDirectory()
+os.environ.update({"SBX_BASE": _TMP.name, "NODE_AGENT_AUTH_KEY": "k" * 48})
+
+_SPEC = importlib.util.spec_from_file_location("node_agent_main_vmmstop", HERE / "main.py")
+assert _SPEC and _SPEC.loader
+agent = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(agent)
+
+HELPER = HERE.parent / "scripts" / "sbx-vmm-runtime"
+
+FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+case "$1" in
+  show)
+    [[ -z "${FAKE_SHOW_FAIL:-}" ]] || exit 1
+    cat "$FAKE_STATE" ;;
+  stop)
+    [[ "${FAKE_STOP_RC:-0}" == "0" ]] || exit "$FAKE_STOP_RC"
+    [[ -z "${FAKE_AFTER_STOP:-}" ]] || cp "$FAKE_AFTER_STOP" "$FAKE_STATE"
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+"""
+
+
+def _state(active="inactive", sub="dead", pid=0, load="loaded",
+           cgroup="/sbx.slice/sbx-vmm-s1.service") -> str:
+    return (f"LoadState={load}\nActiveState={active}\nSubState={sub}\n"
+            f"MainPID={pid}\nControlGroup={cgroup}\n")
+
+
+class ScriptStatusAndStop(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        sc = bin_dir / "systemctl"
+        sc.write_text(FAKE_SYSTEMCTL)
+        sc.chmod(sc.stat().st_mode | stat.S_IEXEC)
+        self.cg = self.tmp / "cgroup"
+        self.cg.mkdir()
+        (self.cg / "cgroup.controllers").write_text("cpu memory pids\n")
+        (self.cg / "sbx.slice" / "sbx-vmm-s1.service").mkdir(parents=True)
+        self.jail_base = self.tmp / "jailer"
+        self.jail = self.jail_base / "firecracker" / "s1"
+        self.jail.mkdir(parents=True)
+        self.state = self.tmp / "state"
+        self.env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "CGROUP_ROOT": str(self.cg),
+            "JAILER_BASE": str(self.jail_base),
+            "FC_BIN": "/usr/local/bin/firecracker",
+            "SBX_BASE": str(self.tmp / "sbx"),
+            "FAKE_STATE": str(self.state),
+            "STOP_WAIT_S": "1",
+        }
+
+    def _events(self, populated: int) -> None:
+        (self.cg / "sbx.slice" / "sbx-vmm-s1.service" / "cgroup.events").write_text(
+            f"populated {populated}\nfrozen 0\n")
+
+    def _run(self, cmd: str, **extra):
+        env = {**self.env, **{k: str(v) for k, v in extra.items()}}
+        return subprocess.run([str(HELPER), cmd, "--id", "s1"], env=env,
+                              capture_output=True, text=True)
+
+    def _status(self, **extra) -> dict:
+        out = self._run("status", **extra)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        return json.loads(out.stdout)
+
+    def test_explicit_stopped_requires_inactive_pid0_and_empty_cgroup(self) -> None:
+        self.state.write_text(_state("inactive"))
+        self._events(0)
+        st = self._status()
+        self.assertIs(st["stopped"], True)
+        self.assertIs(st["cgroup_empty"], True)
+        self.assertEqual(st["active_state"], "inactive")
+
+    def test_failed_with_empty_cgroup_is_stopped(self) -> None:
+        self.state.write_text(_state("failed", "failed"))
+        self._events(0)
+        self.assertIs(self._status()["stopped"], True)
+
+    def test_unit_gone_and_cgroup_removed_is_stopped(self) -> None:
+        self.state.write_text(_state("inactive", "dead", load="not-found", cgroup=""))
+        shutil.rmtree(self.cg / "sbx.slice")
+        (self.cg / "sbx.slice").mkdir()
+        self.assertIs(self._status()["stopped"], True)
+
+    def test_ambiguous_states_are_never_stopped(self) -> None:
+        self._events(0)
+        for active, sub in (("deactivating", "stop-sigterm"), ("deactivating", "final-sigkill"),
+                            ("activating", "start"), ("reloading", "reload"),
+                            ("active", "running"), ("maintenance", "")):
+            self.state.write_text(_state(active, sub))
+            st = self._status()
+            self.assertIs(st["stopped"], False, (active, sub))
+            self.assertEqual(st["active"], active == "active")
+
+    def test_inactive_but_cgroup_still_populated_or_unreadable(self) -> None:
+        self.state.write_text(_state("inactive"))
+        self._events(1)                       # 仍有进程
+        self.assertIs(self._status()["stopped"], False)
+        (self.cg / "sbx.slice" / "sbx-vmm-s1.service" / "cgroup.events").unlink()
+        self.assertIs(self._status()["stopped"], False)  # 目录在、读不到 events → 未确认
+
+    def test_missing_main_pid_is_not_stopped(self) -> None:
+        self._events(0)
+        for body in ("LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
+                     "ControlGroup=/sbx.slice/sbx-vmm-s1.service\n",       # 没有 MainPID 行
+                     "LoadState=loaded\nActiveState=inactive\nSubState=dead\nMainPID=\n"
+                     "ControlGroup=/sbx.slice/sbx-vmm-s1.service\n"):      # MainPID 为空
+            self.state.write_text(body)
+            self.assertIs(self._status()["stopped"], False)
+        self.state.write_text(_state("inactive", pid=0))
+        self.assertIs(self._status()["stopped"], True)                      # 明确的 0 才算
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read everything; cannot simulate EACCES")
+    def test_unreadable_cgroup_ancestor_is_not_proof_of_absence(self) -> None:
+        self.state.write_text(_state("inactive", cgroup="/sbx.slice/sbx-vmm-s1.service"))
+        shutil.rmtree(self.cg / "sbx.slice" / "sbx-vmm-s1.service")
+        self.assertIs(self._status()["stopped"], True)              # 祖先可读、确实没有这一级 → 证明不存在
+        slice_dir = self.cg / "sbx.slice"
+        slice_dir.chmod(0)                                          # 看不见 ≠ 不存在
+        self.addCleanup(slice_dir.chmod, 0o755)
+        st = self._status()
+        self.assertIs(st["stopped"], False)
+        self.assertIs(st["cgroup_empty"], False)
+
+    def test_cgroup_entry_that_exists_but_is_not_a_directory_is_not_stopped(self) -> None:
+        self.state.write_text(_state("inactive"))
+        shutil.rmtree(self.cg / "sbx.slice" / "sbx-vmm-s1.service")
+        (self.cg / "sbx.slice" / "sbx-vmm-s1.service").write_text("odd")
+        self.assertIs(self._status()["stopped"], False)
+
+    def test_inactive_but_main_pid_set_is_not_stopped(self) -> None:
+        self.state.write_text(_state("inactive", pid=4242))
+        self._events(0)
+        self.assertIs(self._status()["stopped"], False)
+
+    def test_unreadable_systemd_state_is_never_stopped(self) -> None:
+        self.state.write_text(_state())
+        out = self._run("status", FAKE_SHOW_FAIL="1")      # 查询失败:helper 成功返回,但 stopped=false
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIs(json.loads(out.stdout)["stopped"], False)
+        self.state.write_text("LoadState=loaded\n")        # 没有 ActiveState:不完整
+        self.assertIs(self._status()["stopped"], False)
+
+    def test_cgroup_root_missing_is_unconfirmed(self) -> None:
+        self.state.write_text(_state())
+        out = self._run("status", CGROUP_ROOT=self.tmp / "nope")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIs(json.loads(out.stdout)["stopped"], False)
+
+    def test_stop_waits_for_deactivating_and_keeps_jail_if_never_confirmed(self) -> None:
+        self.state.write_text(_state("deactivating", "stop-sigterm"))
+        self._events(1)
+        out = self._run("stop")                       # stop 返回 0 但 unit 一直是 deactivating
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("not confirmed stopped", out.stderr)
+        self.assertTrue(self.jail.is_dir())           # jail 目录没动
+
+    def test_stop_succeeds_only_after_explicit_stopped(self) -> None:
+        self.state.write_text(_state("active", "running", pid=77))
+        self._events(1)
+        after = self.tmp / "after"
+        after.write_text(_state("inactive"))
+        # stop 后 cgroup 仍 populated 1 → 不算停
+        out = self._run("stop", FAKE_AFTER_STOP=after)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertTrue(self.jail.is_dir())
+        # cgroup 清空 → 明确已停,才删 jail
+        self._events(0)
+        self.state.write_text(_state("active", "running", pid=77))
+        out = self._run("stop", FAKE_AFTER_STOP=after)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(self.jail.exists())
+
+    def test_stop_of_an_already_gone_unit_is_not_an_error(self) -> None:
+        # 假 systemctl 的 stop 返回 5(unit 不存在),但随后读到的是明确已停 → 成功
+        self.state.write_text(_state("inactive", "dead", load="not-found", cgroup=""))
+        shutil.rmtree(self.cg / "sbx.slice" / "sbx-vmm-s1.service")
+        out = self._run("stop", FAKE_STOP_RC=5)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(self.jail.exists())
+
+    def test_stop_failure_keeps_jail(self) -> None:
+        self.state.write_text(_state("active", "running", pid=77))
+        out = self._run("stop", FAKE_STOP_RC=1)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertTrue(self.jail.is_dir())
+
+
+class ConfirmStopped(unittest.TestCase):
+    def setUp(self) -> None:
+        agent._VMS.clear()
+        agent._TAP_RESERVATIONS.clear()
+        agent._TAP_QUARANTINE.clear()
+        self.addCleanup(agent._VMS.clear)
+        self.addCleanup(agent._TAP_RESERVATIONS.clear)
+        self.addCleanup(agent._TAP_QUARANTINE.clear)
+        for p in (patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"),
+                  patch.object(agent, "_legacy_vmm_pid", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def _confirm(self, status, **kw) -> bool:
+        with patch.object(agent, "_runtime_status", status):
+            return agent._confirm_vmm_stopped("s1", timeout=0, **kw)
+
+    def test_only_explicit_stopped_true_counts(self) -> None:
+        self.assertTrue(self._confirm(lambda *a, **k: {"stopped": True, "active": False}))
+        for status in ({"stopped": False, "active": False},           # deactivating
+                       {"active": False},                              # 旧 helper:无 stopped 字段
+                       {"stopped": "true"},                            # 非布尔
+                       {}):
+            self.assertFalse(self._confirm(lambda *a, status=status, **k: status), status)
+
+    def test_unavailable_status_is_unconfirmed(self) -> None:
+        def boom(*a, **k):
+            raise RuntimeError("host control unavailable")
+        self.assertFalse(self._confirm(boom))
+
+    def test_legacy_child_makes_it_unconfirmed_even_if_systemd_says_stopped(self) -> None:
+        stopped = lambda *a, **k: {"stopped": True}
+        with patch.object(agent, "_legacy_vmm_pid", return_value=555):
+            self.assertFalse(self._confirm(stopped))
+        with patch.object(agent, "_pid_alive", return_value=True):
+            self.assertFalse(self._confirm(stopped, pids=(4321,)))
+        with patch.object(agent, "_pid_alive", return_value=False):
+            self.assertTrue(self._confirm(stopped, pids=(4321,)))
+
+    def test_zombie_child_does_not_count_as_alive(self) -> None:
+        import subprocess as sp
+        child = sp.Popen([sys.executable, "-c", "pass"])
+        child.wait = lambda *a, **k: None           # 不回收:留下僵尸
+        deadline = __import__("time").monotonic() + 5
+        while __import__("time").monotonic() < deadline:
+            try:
+                with open(f"/proc/{child.pid}/stat", "rb") as f:
+                    if f.read().rsplit(b")", 1)[1].split()[0] == b"Z":
+                        break
+            except OSError:
+                break                              # 非 Linux:没有 /proc,跳过
+            __import__("time").sleep(0.05)
+        else:
+            self.fail("child did not become a zombie")
+        if os.path.exists(f"/proc/{child.pid}/stat"):
+            self.assertFalse(agent._pid_alive(child.pid))
+        sp.Popen.wait(child)
+
+    def test_reused_pid_of_another_program_is_not_our_vmm(self) -> None:
+        import builtins
+        real_open = builtins.open
+
+        def fake_open(path, *a, **k):
+            if str(path) == "/proc/777/stat":
+                import io
+                return io.BytesIO(b"777 (python3) S 1 1 1")
+            if str(path) == "/proc/777/cmdline":
+                import io
+                return io.BytesIO(b"python3\0app.py\0")
+            return real_open(path, *a, **k)
+
+        with patch.object(agent.os, "kill"), patch("builtins.open", fake_open):
+            self.assertFalse(agent._pid_alive(777))
+
+    def test_unscannable_proc_is_unconfirmed(self) -> None:
+        with patch.object(agent, "_proc_scannable", return_value=False):
+            self.assertFalse(self._confirm(lambda *a, **k: {"stopped": True}))
+
+    def test_legacy_mode_scans_for_children(self) -> None:
+        with patch.object(agent, "VMM_LAUNCH_MODE", "legacy"):
+            with patch.object(agent, "_legacy_vmm_pid", return_value=9):
+                self.assertFalse(agent._confirm_vmm_stopped("s1", timeout=0))
+            with patch.object(agent, "_legacy_vmm_pid", return_value=None):
+                self.assertTrue(agent._confirm_vmm_stopped("s1", timeout=0))
+
+
+class DestroyKeepsStateWhenUnconfirmed(unittest.TestCase):
+    def setUp(self) -> None:
+        agent._VMS.clear()
+        agent._TAP_RESERVATIONS.clear()
+        agent._TAP_QUARANTINE.clear()
+        self.sid = "s1"
+        self.dir = pathlib.Path(agent.SBX_BASE, self.sid)
+        (self.dir / "snap").mkdir(parents=True, exist_ok=True)
+        (self.dir / "rootfs.ext4").write_bytes(b"data")
+        agent._persist_runtime_metadata(self.sid, {
+            "state": "running", "tap": "fctap41", "tap_idx": 41, "ip": "172.18.41.2",
+            "runtime_unit": "sbx-vmm-s1.service", "owned_dirs": [str(self.dir)]})
+        agent._TAP_RESERVATIONS[self.sid] = ("fctap41", agent._tap_block(41))
+        for p in (patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"),
+                  patch.object(agent, "_legacy_vmm_pid", return_value=None),
+                  patch.object(agent, "_live_runtime_socket", return_value=None)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(lambda: shutil.rmtree(self.dir, ignore_errors=True))
+        self.addCleanup(agent._TAP_RESERVATIONS.clear)
+
+    def _assert_untouched(self) -> None:
+        self.assertTrue((self.dir / "rootfs.ext4").exists())
+        self.assertIn(self.sid, agent._TAP_RESERVATIONS)
+
+    def test_deactivating_after_stop_keeps_everything(self) -> None:
+        status = {"active": False, "stopped": False, "active_state": "deactivating",
+                  "unit": "sbx-vmm-s1.service", "pid": 99}
+        with (
+            patch.object(agent, "_runtime_status", return_value=status),
+            patch.object(agent, "_host_control"),
+            patch.object(agent, "_teardown_tap") as teardown,
+        ):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_destroy({"id": self.sid})
+        teardown.assert_not_called()
+        self._assert_untouched()
+
+    def test_unavailable_systemd_keeps_everything(self) -> None:
+        with (
+            patch.object(agent, "_runtime_status", side_effect=RuntimeError("no host ctl")),
+            patch.object(agent, "_teardown_tap") as teardown,
+        ):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_destroy({"id": self.sid})
+        teardown.assert_not_called()
+        self._assert_untouched()
+
+    def test_tracked_vm_with_live_legacy_child_keeps_everything(self) -> None:
+        agent._VMS[self.sid] = {"state": "running", "pid": 31337, "tap": "fctap41",
+                                "tap_idx": 41, "ip": "172.18.41.2", "dir": str(self.dir),
+                                "runtime_unit": ""}
+        with (
+            patch.object(agent, "_runtime_status", return_value={"stopped": True}),
+            patch.object(agent.os, "kill"),            # SIGTERM 发出了,但进程还在
+            patch.object(agent, "_pid_alive", return_value=True),
+            patch.object(agent, "_teardown_tap") as teardown,
+        ):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_destroy({"id": self.sid})
+        teardown.assert_not_called()
+        self._assert_untouched()
+        self.assertIn(self.sid, agent._VMS)
+
+    def test_untracked_stop_that_never_completes_keeps_everything(self) -> None:
+        status = {"active": False, "stopped": False, "unit": "sbx-vmm-s1.service", "pid": 0}
+        with (
+            patch.object(agent, "_runtime_status", return_value=status),
+            patch.object(agent, "_host_control", side_effect=RuntimeError("stop timed out")),
+            patch.object(agent, "_teardown_tap") as teardown,
+        ):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_destroy({"id": self.sid})
+        teardown.assert_not_called()
+        self._assert_untouched()
+
+    def test_explicit_stop_proceeds(self) -> None:
+        first = {"stopped": False, "active": True, "unit": "sbx-vmm-s1.service", "pid": 7}
+        calls = iter([first])
+        with (
+            patch.object(agent, "_runtime_status",
+                         side_effect=lambda *a, **k: next(calls, {"stopped": True, "active": False})),
+            patch.object(agent, "_host_control"),
+            patch.object(agent, "_teardown_tap") as teardown,
+        ):
+            self.assertEqual(agent.op_destroy({"id": self.sid}), {"deleted": True})
+        teardown.assert_called_once_with("fctap41")
+        self.assertFalse(self.dir.exists())
+        self.assertNotIn(self.sid, agent._TAP_RESERVATIONS)
+
+    def test_http_destroy_returns_typed_409_without_leaking_detail(self) -> None:
+        import hashlib, http.client, time, uuid
+        import agent_auth
+        key = b"k" * 48
+        body = json.dumps({"id": self.sid}).encode()
+        ts, nonce, sha = str(int(time.time())), uuid.uuid4().hex, hashlib.sha256(body).hexdigest()
+        headers = {
+            agent_auth.HEADER_TIMESTAMP: ts, agent_auth.HEADER_NONCE: nonce,
+            agent_auth.HEADER_CONTENT_SHA256: sha,
+            agent_auth.HEADER_SIGNATURE: agent_auth.sign(key, ts, nonce, "POST", "/vm/destroy", sha),
+            "Content-Type": "application/json",
+        }
+        with (
+            patch.object(agent, "_AUTH", agent_auth.Verifier(key)),
+            patch.object(agent, "_check_caller_allowed", return_value=True),
+            patch.object(agent, "_runtime_status",
+                         return_value={"stopped": False, "unit": "sbx-vmm-s1.service"}),
+            patch.object(agent, "_host_control"),
+        ):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), agent.Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            conn.request("POST", "/vm/destroy", body=body, headers=headers)
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+        self.assertEqual((resp.status, data["reason"]), (409, "vmm_stop_unconfirmed"))
+        self._assert_untouched()
+
+
+class TeardownRequiresPositiveStop(unittest.TestCase):
+    """每条会删 TAP 的失败 / 回滚路径,都必须先过唯一的严格停止检查;未确认 → 不删、保留预留。"""
+
+    IDX = 300
+
+    def setUp(self) -> None:
+        agent._VMS.clear()
+        agent._TAP_RESERVATIONS.clear()
+        agent._TAP_QUARANTINE.clear()
+        agent._TAP_QUARANTINE_DIRS.clear()
+        agent._LAUNCHED_PIDS.clear()
+        patches = [
+            patch.object(agent, "_confirm_vmm_stopped", return_value=False),
+            patch.object(agent, "_teardown_tap"),
+            patch.object(agent, "_stop_vmm"),
+            patch.object(agent, "_kernel_tap_addrs", return_value=[]),
+            patch.object(agent, "_setup_tap_locked",
+                         side_effect=lambda i: (f"fctap{i}", *agent._tap_addresses(i))),
+            patch.object(agent, "_persist_runtime_metadata"),
+        ]
+        self.confirm, self.teardown, self.stop = [p.start() for p in patches[:3]]
+        for p in patches[3:]:
+            p.start()
+        self.addCleanup(patch.stopall)
+        for name in os.listdir(agent.SBX_BASE):
+            shutil.rmtree(f"{agent.SBX_BASE}/{name}", ignore_errors=True)
+        self.addCleanup(lambda: [shutil.rmtree(f"{agent.SBX_BASE}/{n}", ignore_errors=True)
+                                 for n in os.listdir(agent.SBX_BASE)])
+
+    def _assert_kept(self, sid: str) -> None:
+        self.teardown.assert_not_called()
+        self.assertIn(sid, agent._TAP_RESERVATIONS)
+        self.assertIn(sid, agent._TAP_QUARANTINE)
+
+    # ---- :2129 / :2154 create ----
+    def _create(self, sid: str):
+        with patch.object(agent, "_cached_rootfs_template", return_value="/dev/null"), \
+                patch.object(agent, "_rootfs_template_path", return_value="/dev/null"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.os, "chmod"):
+            return agent._create_reserved(sid, {}, self.IDX, 1, 128, "vmlinux", {})
+
+    def test_create_start_failure_does_not_remove_tap(self) -> None:
+        with patch.object(agent, "_start_fc", side_effect=RuntimeError("fc failed")):
+            with self.assertRaises(RuntimeError):
+                self._create("c1")
+        self._assert_kept("c1")
+
+    def test_create_persist_failure_does_not_remove_tap_and_keeps_pid(self) -> None:
+        with patch.object(agent, "_start_fc", return_value=(4242, "/s", "unit")), \
+                patch.object(agent, "_persist_runtime_metadata", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self._create("c2")
+        self._assert_kept("c2")
+        self.assertIn(4242, [c.kwargs.get("pids") or (c.args[2] if len(c.args) > 2 else ())
+                             for c in self.confirm.call_args_list][0])
+
+    # ---- :2665 / :2674 template ----
+    def _template(self, sid: str, **patches):
+        tdir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tdir, True)
+        for name in ("vm.mem", "vm.snapshot", "rootfs.ext4"):
+            pathlib.Path(tdir, name).write_bytes(b"x")
+        meta = {"source_id": "tplsrc", "sha256": "0" * 64, "vcpus": 1}
+        stack = [patch.object(agent.subprocess, "run",
+                              side_effect=lambda argv, *a, **k: shutil.copyfile(argv[-2], argv[-1])
+                              if argv[:1] == ["cp"] else None)]
+        stack += [patch.object(agent, k, **v) for k, v in patches.items()]
+        for p in stack:
+            p.start()
+        return agent._create_from_template_reserved(sid, tdir, self.IDX, meta, "tplsrc")
+
+    def test_template_launch_failure_does_not_remove_tap(self) -> None:
+        with self.assertRaises(RuntimeError):
+            self._template("t1", _launch_vmm={"side_effect": RuntimeError("boom")})
+        self._assert_kept("t1")
+
+    def test_template_persist_failure_does_not_remove_tap(self) -> None:
+        with self.assertRaises(OSError):
+            self._template(
+                "t2",
+                _launch_vmm={"return_value": (4343, "/s", "unit")},
+                _wait_sock={"return_value": True}, _prepin_vmm={},
+                _fc={"return_value": {}}, _pin_vcpu_threads={"return_value": []},
+                _persist_runtime_metadata={"side_effect": OSError("disk")})
+        self._assert_kept("t2")
+
+    # ---- :3194 / :3251 resume ----
+    def _resume(self, sid: str, **patches):
+        d = pathlib.Path(agent.SBX_BASE, sid)
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.snapshot").write_bytes(b"s")
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        (d / "rootfs.ext4").write_bytes(b"r")
+        base = {
+            "_record_snapshot_verification": {},
+            "_launch_vmm": {"return_value": (4444, "/s", "unit")},
+            "_wait_sock": {"return_value": True}, "_prepin_vmm": {},
+            "_pin_vcpu_threads": {"return_value": []},
+        }
+        base.update(patches)
+        for k, v in base.items():
+            patch.object(agent, k, **v).start()
+        return agent._op_resume_impl({
+            "id": sid, "snapshot_local_path": str(d / "snap"),
+            "rootfs_path": str(d / "rootfs.ext4"), "tap_idx": self.IDX})
+
+    def test_resume_load_failure_does_not_remove_tap(self) -> None:
+        with self.assertRaises(RuntimeError):
+            self._resume("r1", _fc={"side_effect": RuntimeError("load failed")})
+        self._assert_kept("r1")
+
+    def test_resume_register_failure_does_not_remove_tap(self) -> None:
+        with self.assertRaises(RuntimeError):
+            self._resume("r2", _fc={"return_value": {}},
+                         _register_resumed_vm={"side_effect": RuntimeError("register failed")})
+        self._assert_kept("r2")
+
+    def test_resume_failure_with_confirmed_stop_does_remove_tap(self) -> None:
+        self.confirm.return_value = True
+        with self.assertRaises(RuntimeError):
+            self._resume("r3", _fc={"side_effect": RuntimeError("load failed")})
+        self.teardown.assert_called_once()
+        self.assertNotIn("r3", agent._TAP_RESERVATIONS)
+
+    # ---- suspend ----
+    def test_suspend_with_unconfirmed_stop_keeps_tap_and_raises(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su1")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("su1", self.IDX)
+        agent._VMS["su1"] = {"state": "running", "pid": 5151, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+        with patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc"), \
+                patch.object(agent, "_write_snapshot_manifest"), \
+                patch.object(agent, "_record_snapshot_verification"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_suspend({"id": "su1", "snapshot_local_path": str(d / "snap")})
+        self._assert_kept("su1")
+        self.assertEqual(agent._VMS["su1"]["state"], "suspending")  # 没标成 suspended;也不是 running
+
+    def test_suspend_retry_after_unconfirmed_stop_skips_snapshot_and_unblocks_resume(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su2")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("su2", self.IDX)
+        agent._VMS["su2"] = {"state": "running", "pid": 5252, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+        body = {"id": "su2", "snapshot_local_path": str(d / "snap")}
+        with patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc") as fc, \
+                patch.object(agent, "_write_snapshot_manifest"), \
+                patch.object(agent, "_record_snapshot_verification"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_suspend(body)
+            first_calls = fc.call_count
+            self.assertGreater(first_calls, 0)
+            self._assert_kept("su2")
+            # 之后 VMM 确认已停:重试只做停止 / 确认 / 删 tap,不再 pause / 打快照
+            self.confirm.return_value = True
+            out = agent.op_suspend(body)
+            self.assertEqual(fc.call_count, first_calls)
+        self.teardown.assert_called_once_with(f"fctap{self.IDX}")
+        self.assertEqual(agent._VMS["su2"]["state"], "suspended")
+        self.assertNotIn("suspend_pending_stop", agent._VMS["su2"])
+        self.assertIn("snapshot_type", out)
+        # 隔离已解除:同一个沙盒之后可以 resume 回自己的地址(预留仍在)
+        self.assertNotIn("su2", agent._TAP_QUARANTINE)
+        self.assertFalse(os.path.exists(d / agent._TAP_QUARANTINE_FILE))
+        agent._reserve_tap("su2", self.IDX)
+
+    def test_pending_suspend_fences_checkpoint_and_other_resumers(self) -> None:
+        """快照定稿、等停止确认期间沙盒是 "suspending":checkpoint 等要求 running 的操作一律拒绝,
+        没有人能在重试前恢复 guest、改动 base / rootfs。"""
+        d = pathlib.Path(agent.SBX_BASE, "su3")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        (d / "snap" / "vm.mem.base").write_bytes(b"b")
+        (d / "snap" / "vm.snapshot.base").write_bytes(b"b")
+        agent._reserve_tap("su3", self.IDX)
+        agent._VMS["su3"] = {"state": "running", "pid": 5353, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+        with patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc") as fc, \
+                patch.object(agent, "_write_snapshot_manifest"), \
+                patch.object(agent, "_record_snapshot_verification"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_suspend({"id": "su3", "snapshot_local_path": str(d / "snap")})
+            calls = fc.call_count
+            with self.assertRaises(RuntimeError):          # checkpoint 要求 running
+                agent.op_checkpoint({"id": "su3"})
+            self.assertEqual(fc.call_count, calls)         # 没有对 VMM 发过 Resumed / 快照
+        self.assertEqual(agent._VMS["su3"]["state"], "suspending")
+
+    def test_pending_suspend_survives_node_agent_restart(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su4")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        (d / "api.sock").write_bytes(b"")
+        agent._reserve_tap("su4", self.IDX)
+        patch.stopall()
+        vm = {"state": "suspending", "pid": 5454, "sock": str(d / "api.sock"),
+              "tap": f"fctap{self.IDX}", "tap_idx": self.IDX,
+              "ip": agent._tap_addresses(self.IDX)[1], "dir": str(d), "runtime_unit": "",
+              "suspend_pending_stop": str(d / "snap"), "suspend_pending_meta": ("diff", 1.5)}
+        agent._persist_runtime_metadata("su4", vm)
+        meta = agent._load_runtime_metadata("su4")
+        self.assertEqual(meta["suspend_pending_stop"], str(d / "snap"))
+        agent._VMS.clear()                                       # node-agent 重启
+        with patch.object(agent, "_wait_sock", return_value=True), \
+                patch.object(agent, "_fc", return_value={"state": "Paused"}), \
+                patch.object(agent, "_adopt_pinning"), patch.object(agent, "_link_runtime_socket"):
+            agent._recover_vms()
+        got = agent._VMS["su4"]
+        self.assertEqual(got["state"], "suspending")
+        self.assertEqual(got["suspend_pending_stop"], str(d / "snap"))
+        self.assertEqual(got["suspend_pending_meta"], ("diff", 1.5))
+        self.assertIn("su4", agent._local_running_vms())         # 疏散会把它收尾
+
+    def test_pending_suspend_is_rebuilt_even_when_the_vmm_socket_is_gone(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su5")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("su5", self.IDX)
+        patch.stopall()
+        agent._persist_runtime_metadata("su5", {
+            "state": "suspending", "tap": f"fctap{self.IDX}", "tap_idx": self.IDX,
+            "ip": agent._tap_addresses(self.IDX)[1], "runtime_unit": "u",
+            "suspend_pending_stop": str(d / "snap"), "suspend_pending_meta": ("full", 2.0)})
+        agent._VMS.clear()
+        with patch.object(agent, "_runtime_status", return_value={"stopped": True}):
+            agent._recover_vms()
+        self.assertEqual(agent._VMS["su5"]["state"], "suspending")
+        # 重试 suspend:VMM 已退出 → 只做停止 / 确认 / 删 tap,不碰已死的 socket
+        with patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc") as fc, \
+                patch.object(agent, "_stop_vmm"), patch.object(agent, "_confirm_vmm_stopped", return_value=True), \
+                patch.object(agent, "_teardown_tap"), patch.object(agent.time, "sleep"), \
+                patch.object(agent.subprocess, "run"):
+            out = agent.op_suspend({"id": "su5", "snapshot_local_path": str(d / "snap")})
+        fc.assert_not_called()
+        self.assertEqual(out["snapshot_type"], "full")
+        self.assertEqual(agent._VMS["su5"]["state"], "suspended")
+
+    # ---- host stop failures ----
+    def test_host_stop_failure_in_suspend_is_typed_not_a_generic_error(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "hs1")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("hs1", self.IDX)
+        for tap in (f"fctap{self.IDX}", ""):                     # 有 / 没有 tap 名都一样
+            agent._VMS["hs1"] = {"state": "running", "pid": 5555, "sock": "/s", "tap": tap,
+                                 "tap_idx": 0 if not tap else self.IDX, "ip": "172.19.0.9",
+                                 "dir": str(d), "runtime_unit": "u"}
+            self.stop.side_effect = RuntimeError("sbx-vmm-runtime: failed to stop systemd unit")
+            with patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc"), \
+                    patch.object(agent, "_write_snapshot_manifest"), \
+                    patch.object(agent, "_record_snapshot_verification"), \
+                    patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+                with self.assertRaises(agent.VmmStopUnconfirmed):
+                    agent.op_suspend({"id": "hs1", "snapshot_local_path": str(d / "snap")})
+            self.assertNotEqual(agent._VMS["hs1"]["state"], "suspended")
+            agent._VMS["hs1"].pop("suspend_pending_stop", None)
+        self.teardown.assert_not_called()
+
+    def test_host_stop_failure_does_not_mask_the_original_error_or_skip_quarantine(self) -> None:
+        self.stop.side_effect = RuntimeError("host control exploded")
+        with patch.object(agent, "_start_fc", return_value=(4242, "/s", "unit")), \
+                patch.object(agent, "_persist_runtime_metadata", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):                      # 原始错误,不是 stop 的 RuntimeError
+                self._create("hs2")
+        self._assert_kept("hs2")
+
+    def test_host_stop_failure_over_http_is_409_not_500(self) -> None:
+        import hashlib, http.client, time as _t, uuid
+        import agent_auth
+        d = pathlib.Path(agent.SBX_BASE, "hs3")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("hs3", self.IDX)
+        agent._VMS["hs3"] = {"state": "running", "pid": 5656, "sock": "/s",
+                             "tap": f"fctap{self.IDX}", "tap_idx": self.IDX,
+                             "ip": agent._tap_addresses(self.IDX)[1], "dir": str(d),
+                             "runtime_unit": "u"}
+        self.stop.side_effect = RuntimeError("stop failed")
+        body = json.dumps({"id": "hs3", "snapshot_local_path": str(d / "snap")}).encode()
+        key = b"k" * 48
+        ts, nonce, sha = str(int(_t.time())), uuid.uuid4().hex, hashlib.sha256(body).hexdigest()
+        headers = {agent_auth.HEADER_TIMESTAMP: ts, agent_auth.HEADER_NONCE: nonce,
+                   agent_auth.HEADER_CONTENT_SHA256: sha,
+                   agent_auth.HEADER_SIGNATURE: agent_auth.sign(key, ts, nonce, "POST", "/vm/suspend", sha),
+                   "Content-Type": "application/json"}
+        with patch.object(agent, "_AUTH", agent_auth.Verifier(key)), \
+                patch.object(agent, "_check_caller_allowed", return_value=True), \
+                patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc"), \
+                patch.object(agent, "_write_snapshot_manifest"), \
+                patch.object(agent, "_record_snapshot_verification"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), agent.Handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            conn.request("POST", "/vm/suspend", body=body, headers=headers)
+            resp = conn.getresponse()
+            data = json.loads(resp.read())
+        self.assertEqual((resp.status, data["reason"]), (409, "vmm_stop_unconfirmed"))
+
+    # ---- quarantine conflict is its own typed reason ----
+    def test_own_quarantine_conflict_is_tap_quarantined_not_plain_conflict(self) -> None:
+        agent._reserve_tap("q9", self.IDX)
+        agent._TAP_QUARANTINE.add("q9")
+        with self.assertRaises(agent.TapQuarantined) as ctx:
+            agent._reserve_tap("q9", self.IDX)
+        self.assertIsInstance(ctx.exception, agent.TapAddressConflict)
+        with self.assertRaises(agent.TapAddressConflict) as other:
+            agent._reserve_tap("someone-else", self.IDX + agent._TAP_EXT_BLOCKS)
+        self.assertNotIsInstance(other.exception, agent.TapQuarantined)
+
+    # ---- :1568 /proc enumeration ----
+    def test_proc_enumeration_failure_is_unconfirmed_not_no_process(self) -> None:
+        patch.stopall()                                           # 用真实的 _confirm_vmm_stopped
+        with patch.object(agent, "VMM_LAUNCH_MODE", "legacy"), \
+                patch.object(agent.sys, "platform", "linux"), \
+                patch.object(agent.os, "scandir", side_effect=PermissionError("hidepid")):
+            with self.assertRaises(OSError):
+                agent._legacy_vmm_pid("/x/api.sock", strict=True)
+            self.assertIsNone(agent._legacy_vmm_pid("/x/api.sock"))  # 宽松模式(恢复路径)不变
+            self.assertFalse(agent._confirm_vmm_stopped("e1", timeout=0))
+
+    def test_unreadable_process_cmdline_is_unconfirmed(self) -> None:
+        patch.stopall()
+
+        class Entry:
+            name = "123"
+
+        class Scan:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def __iter__(self): return iter([Entry()])
+
+        with patch.object(agent, "VMM_LAUNCH_MODE", "legacy"), \
+                patch.object(agent.sys, "platform", "linux"), \
+                patch.object(agent.os, "scandir", return_value=Scan()), \
+                patch.object(agent.os, "access", return_value=True):
+            with patch.object(agent, "_read_proc_cmdline", side_effect=PermissionError("denied")):
+                self.assertFalse(agent._confirm_vmm_stopped("e2", timeout=0))
+            with patch.object(agent, "_read_proc_cmdline", side_effect=FileNotFoundError()):
+                self.assertTrue(agent._confirm_vmm_stopped("e2", timeout=0))  # 进程已退出:正常
+
+    def test_launched_pid_is_kept_for_every_confirmation(self) -> None:
+        patch.stopall()
+        with patch.object(agent, "VMM_LAUNCH_MODE", "subprocess"), \
+                patch.object(agent, "_legacy_vmm_pid", return_value=None), \
+                patch.object(agent, "_pid_alive", return_value=True) as alive:
+            agent._LAUNCHED_PIDS["e3"] = 6161
+            self.assertFalse(agent._confirm_vmm_stopped("e3", timeout=0))
+            alive.assert_called_with(6161)
+        agent._LAUNCHED_PIDS.pop("e3", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

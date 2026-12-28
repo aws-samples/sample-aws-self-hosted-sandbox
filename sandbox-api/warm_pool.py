@@ -15,12 +15,19 @@ import time
 import uuid
 
 from sandbox_api import db
-from sandbox_api.driver import SandboxSpec, ServiceSpec
+from sandbox_api.driver import (
+    ClaimUnconfirmed,
+    RetryableNodeError,
+    SandboxSpec,
+    ServiceSpec,
+)
 from sandbox_api.observability import log_event, record_loop, register_loop
 
 POOL_SIZE    = int(os.environ.get("WARM_POOL_SIZE", "5"))
 REFILL_EVERY = int(os.environ.get("WARM_POOL_REFILL_S", "30"))
 SNAPSHOT_SETTLE_S = float(os.environ.get("WARM_SNAPSHOT_SETTLE_S", "1"))
+# 可重试失败时把 warm 放回池子的最多次数,超过则确认销毁后丢弃。
+CLAIM_REQUEUE_MAX = int(os.environ.get("WARM_CLAIM_REQUEUE_MAX", "3"))
 _POOL_PLACEMENT_ENABLED = os.environ.get(
     "POOL_PLACEMENT_ENABLED", "1"
 ).lower() in ("1", "true")
@@ -75,7 +82,7 @@ class WarmPool:
         # Journal the source before the node side effect. If the operator dies
         # after resume but before the DDB migration, the retry reuses this
         # exact warm VM instead of consuming another one.
-        real_record = db.get(real_id) or {}
+        real_record = db.get(real_id, consistent=True) or {}
         warm_id = str(real_record.get("warm_source_id", ""))
         if not warm_id:
             warm_id = db.claim_warm_item(self._driver_name, pool) or ""
@@ -84,6 +91,13 @@ class WarmPool:
 
         record = db.get(warm_id)
         if not record:
+            # 来源记录没了。若上一次尝试已把 real_id 钉到某个目标节点,先确认那里没有遗留
+            # 运行时,再放开(否则冷建可能与丢了应答的 VM 并存)。
+            target = str(real_record.get("resume_target_node") or "")
+            if target and not self._confirm_target_gone(real_id, target):
+                raise ClaimUnconfirmed()
+            if target:
+                db.clear_resume_target(real_id, target)
             db.force_update(
                 real_id,
                 {"warm_source_id": "", "runtime_operation": ""},
@@ -133,7 +147,10 @@ class WarmPool:
             # the VM running. Probe the journaled node and retry the now
             # idempotent resume once before treating the source as damaged.
             try:
-                journal = db.get(real_id) or {}
+                journal = dict(db.get(real_id, consistent=True) or {})
+                # 以 driver 实际钉住的目标节点为准(不是 warm 记录里的原节点)
+                if journal.get("resume_target_node"):
+                    journal["node"] = journal["resume_target_node"]
                 if self._driver.get_runtime_state(
                     real_id, journal
                 ) == "running":
@@ -144,12 +161,27 @@ class WarmPool:
                     return True
             except Exception:
                 pass
-            # resume 失败:该 warm 快照/VM 可能已损坏,删掉避免反复领到坏实例;
             # 打印异常(不静默吞)——否则暖池全回退冷建时无从排查(可观测性)。
             log_event(
                 "error", "warm_pool_claim_failed",
                 sandbox_id=warm_id, error_type=type(e).__name__,
             )
+            if getattr(e, "keeps_record", False):
+                # 另一个未决的 resume 钉子挡住了这次 resume:什么都不动,稍后重试。
+                raise ClaimUnconfirmed() from None
+            # 强一致读钉子:driver 的类型化回滚会把自己的钉子清掉,清不掉说明还有未决目标。
+            pin = str((db.get(real_id, consistent=True) or {}).get("resume_target_node") or "")
+            typed = isinstance(e, RetryableNodeError) and not pin
+            if not typed:
+                # 非类型化失败(超时 / 应答丢失 / 未知错误),或钉子还在:real_id 可能已经在目标节点上
+                # 跑起来。必须先确认那里清理干净(destroy_confirmed),再放开 journal 让调用方冷建;
+                # 确认不了就围栏:journal(warm_source_id / 目标节点 / tap_idx)原样保留,
+                # 冷建不会发生,稍后重试 claim 会再次尝试接管或清理。
+                target = pin or str(record.get("node", "") or "")
+                if not self._confirm_target_gone(real_id, target):
+                    raise ClaimUnconfirmed() from None
+                if pin:
+                    db.clear_resume_target(real_id, pin)   # 条件清除:只清确认过的那个
             db.force_update(
                 real_id,
                 {
@@ -159,14 +191,57 @@ class WarmPool:
                     "tap_idx": 0,
                 },
             )
-            db.delete(warm_id)
+            requeues = int(record.get("claim_requeues", 0) or 0)
+            if typed and requeues < CLAIM_REQUEUE_MAX:
+                # 类型化的可重试失败(地址冲突 / 来源忙 / 清单暂不可用):warm 快照完好,
+                # node-agent 已把预留还给来源 → 放回池子,稍后可再被领取(有次数上限,
+                # 持续冲突的条目最终走下面的确认销毁)。
+                db.force_update(warm_id, {"pool_state": "warm",
+                                          "claim_requeues": requeues + 1})
+            else:
+                # 其它失败(real_id 的清理上面已确认):快照/VM 可能已损坏。确认 warm 来源销毁后
+                # 才删记录;确认不了就标 discard_pending,由 replenish 重试,绝不只删记录。
+                self._discard(warm_id, record)
             return False
+
+    def _confirm_target_gone(self, real_id: str, node: str) -> bool:
+        """node-agent 确认 real_id 在 node 上已无运行时(VMM 已停、产物已清)才返回 True。"""
+        if not node:
+            return True
+        try:
+            self._driver.destroy_confirmed(real_id, {"node": node})
+            return True
+        except Exception as exc:
+            log_event("error", "warm_pool_claim_cleanup_unconfirmed",
+                      sandbox_id=real_id, error_type=type(exc).__name__)
+            return False
+
+    def _discard(self, warm_id: str, record: dict) -> bool:
+        try:
+            if record.get("node"):
+                self._driver.destroy_confirmed(warm_id, record)
+        except Exception as exc:
+            log_event(
+                "error", "warm_pool_discard_failed",
+                sandbox_id=warm_id, error_type=type(exc).__name__,
+            )
+            db.force_update(warm_id, {"pool_state": "discard_pending"})
+            return False
+        db.delete(warm_id)
+        return True
+
+    def _retry_discards(self) -> None:
+        for item in db.list_pool_items(
+            self._driver_name, self.placement_pool, "discard_pending"
+        ):
+            self._discard(item["id"], item)
 
     # ------------------------------------------------------------------
     # replenish — 后台补充暖池水位
     # ------------------------------------------------------------------
 
     def replenish(self) -> dict[str, int]:
+        self._retry_discards()
         current = db.count_warm(self._driver_name, self.placement_pool)
         need    = POOL_SIZE - current
         stats = {"created": 0, "errors": 0}
@@ -218,7 +293,9 @@ class WarmPool:
                     sandbox_id=warm_id, error_type=type(exc).__name__,
                 )
                 try:
-                    db.delete(warm_id)
+                    partial = db.get(warm_id)
+                    if partial:
+                        self._discard(warm_id, partial)
                 except Exception:
                     pass
         return stats

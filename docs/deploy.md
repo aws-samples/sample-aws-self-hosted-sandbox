@@ -70,7 +70,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     在不兼容的宿主上，node-agent 不会就绪，并拒绝启动或恢复任何 VMM（destroy/stop 仍可用），
     心跳也以 `draining=true` 发布，控制面不会再往该节点放置。
     新 node-agent 还要求 helper `status` 返回 `stopped` 字段：启动 VMM 前清理遗留 `v.sock` 时，
-    只有 `stopped=true`（systemd 查询成功、unit 为 `inactive`/`failed` 且 `MainPID=0`）才放行。
+    只有 `stopped=true`（systemd 查询成功、unit 为 `inactive`/`failed`、`MainPID` 明确为 0 且 cgroup 已证明为空）才放行。
     只换了 Firecracker、helper 仍是旧版的宿主可能通过版本检查，但冷建 VM 会以
     `runtime is not confirmed stopped` 失败。
     升级到修复 Continuum #3 的 node-agent 后：
@@ -290,6 +290,34 @@ bash scripts/build_and_push.sh \
 
 node-agent 镜像不包含 SSH 私钥，exec 默认使用 vsock。若确需 SSH fallback，应在
 运行时通过 Kubernetes Secret 只读挂载 `/root/.ssh/id_ed25519`，不要写入镜像层。
+
+guest 网络隔离:每个沙盒的 guest IP 由 `tap_idx` 派生(/30,>255 后取模回绕,不同 idx 可能撞同一 /30)。
+node-agent 维护本节点的 tap 名/子网预留表:create / 模板 create / resume 在写任何文件前预留,冲突返回 409
+`{"reason": "tap_address_conflict"}`(不含占用方信息);预留一直保留到 destroy(suspend 期间也保留,IP 固化在快照里),
+node-agent 重启或接管 state EBS 后从各沙盒 `runtime.json` 重建(`runtime.json` 存在但读不出时记 error 日志
+`tap_reservation_metadata_unreadable`,该沙盒的地址无法预留);读不到内核地址清单时返回 503 拒绝建 tap。
+内核里无主的 tap 设备(含同名残留)同样视为占用,不删不复用。
+控制面 create 收到该 409 会换新 `tap_idx` 重试(控制面 env `SANDBOX_TAP_CONFLICT_RETRIES`,默认 5 次);resume 无法换址,沙盒保持 suspended/slept(API 返回 409),冲突解除后可再次 resume。
+Spot 恢复中的 resume 遇到该冲突时,沙盒置为 suspended(`node` 指向目标节点,`recovery_phase` 为错误 reason(如 `tap_address_conflict`),
+原因见 `recovery_error`),不转 `recovery_failed`;迁回(repatriation)遇到冲突沿用其会话重试(`repatriation_failed`,下一轮再试)。
+可重试的节点错误(409 `tap_address_conflict` / 409 `sandbox_busy`(暖池来源正被别的操作占用)/ 503
+`tap_inventory_unavailable` / 409 `tap_quarantined` / 409 `vmm_stop_unconfirmed`)在控制面是类型化结果:CRD 模式下 Operator 记 `retry_operation_id/retry_reason/retry_not_before`
+并按指数退避(`CRD_RETRY_BASE_S`=5、`CRD_RETRY_MAX_S`=300)重试,API 对该操作直接返回 409/503(含 `retry_after_s`)而不是 504;
+create 遇 503 换节点;CRD create 遇可重试错误返回 202(含 `id`、`retrying: true`,Operator 退避后继续创建,不要重复 create)。非 CRD 模式下 create 遇可重试错误返回 409/503(含 `reason`),占位记录已删,可直接重试(例外:`warm_claim_unconfirmed` 保留占位记录,见下)。暖池 claim 遇可重试错误(且没有残留的 resume 钉子)把 warm 放回池子(最多 `WARM_CLAIM_REQUEUE_MAX`=3 次);其它失败(含钉子仍在)先 `destroy_confirmed` 再删记录,确认不了标
+`discard_pending` 由补池循环重试。失败路径若无法确认 VMM 已停,node-agent 把该沙盒的预留"隔离"
+(`{SBX_BASE}/{id}/tap-quarantine.json`,重启后恢复),不删文件、同 id 重试也拒绝(409 `{"reason": "tap_quarantined"}`),直到 destroy 确认 VMM 已停;
+destroy 确认不了就报错、什么都不删。"明确已停"的判定:`sbx-vmm-runtime status` 新增 `stopped` 字段(与 `active` 并存、含义不变),仅当 systemd ActiveState 为
+inactive/failed、MainPID 明确为 0(缺失不算)且 cgroup 为空时为 true(cgroup 目录不存在时,须能从可读的祖先目录证明它确实不存在);deactivating / 状态读不到 / cgroup 非空或无法证明为空一律是未确认(cgroup 判定只支持 cgroup v2,
+`CGROUP_ROOT` 下读不到 `cgroup.controllers` 同样算未确认),node-agent 还会扫
+legacy(systemd 之前)遗留的 Firecracker 子进程,扫不了也算未确认。未确认时 destroy 返回 409 `vmm_stop_unconfirmed`;suspend 同样要先确认停止,否则返回该 409 且不把沙盒标为 suspended(宿主 stop 命令失败或超时也由这项检查判定,不再直接变成通用 500)
+(旧版 DELETE 同样透传并保留记录)。resume 前把真实目标节点写进记录的 `resume_target_node`,应答丢失后的重试必须回到同一节点;
+暖池 claim 失败后在该节点确认 real id 已清理之前,不允许冷建(409 `warm_claim_unconfirmed`,记录与 journal 原样保留;非 CRD 模式的 create 响应带 `id`,需先 DELETE 该 id 再重新 create)。该钉子只在 node-agent 明确回滚(类型化错误,且钉子是本次 resume 调用写入的;`tap_quarantined` 除外)、resume 成功被接管,或暖池 claim 失败后已确认目标节点清理干净时放开;连不上节点 / 心跳过期都不算"VM 已消失"。例外:Spot 恢复流程中,若 EC2 `DescribeInstances` 按私网 IP 确认钉住节点的实例已全部 `terminated` / `stopped`,也会放开钉子并重试 resume(查不到实例则保持钉住;已终止实例可能按 IP 查不到)。
+对这种沙盒 DELETE 会同时清理记录节点与钉住的节点(清理确认不了就返回 409 / 保留记录,CRD 模式下 Operator 退避重试)。
+非 CRD 模式下,DELETE 清理因其它错误拿不到确认(如钉住的节点连不上)时返回 503 `sandbox cleanup is not confirmed; retry later`,沙盒与记录原样保留,稍后重试 DELETE。
+**升级顺序**:先升级宿主上的 `sbx-vmm-runtime`(新增 `stopped` 字段),再升级 node-agent;反过来 node-agent 读不到
+`stopped` 会把所有 destroy 当作未确认(409)。state 卷移交(recovery unmount)时,本节点内存中的预留与隔离状态一并清空,隔离标记随卷走,目标节点 mount 后重建。state 卷同卷重入 mount 幂等(迁回重试时已 resume 的沙盒不再阻塞)。
+入站反代与 WebSocket 隧道用 `SO_BINDTODEVICE` 绑定沙盒自己的 tap;SSH 兜底(exec 与 JuiceFS suspend flush)经
+`ProxyCommand=guest_relay.py` 走同样的设备绑定连接,不按 IP 路由。
 
 ---
 
