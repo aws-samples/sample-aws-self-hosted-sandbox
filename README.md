@@ -358,7 +358,11 @@ Kubernetes 仍负责平台组件的副本、滚动发布、服务发现和故障
 - 新建/恢复的 VMM 由宿主 PID 1 管理为独立的 `sbx-vmm-<id>.service`，不再位于
   node-agent Pod cgroup；Pod 重建不会直接杀死 live microVM。**但首次从旧版本升级时，
   旧 VMM 仍在 Pod cgroup 中**，必须先 checkpoint/drain 旧节点，并先让 phase3
-  Launch Template 下发 jailer 和 host helper，再升级 node-agent。
+  Launch Template 下发 jailer 和 host helper，再升级 node-agent。此外，node-agent 要求
+  Firecracker ≥ `v1.16.0`（resume 依赖 `vsock_override`）：已有部署升级时同样须先滚动宿主
+  （新 Firecracker + 新 `sbx-vmm-runtime`），否则新 node-agent 不会就绪、拒绝启动/恢复 VMM，并以
+  draining 上报心跳。升级前还须疏散/重建由暖池 claim 而来、或创建时 vsock 配置失败的沙盒，
+  否则它们升级后无法 resume（见 [docs/deploy.md](docs/deploy.md) 注意事项 14）。
 - 同 AZ Spot 中断已具备 EBS 接管、OD standby 恢复、迁回空闲 Spot、旧卷回收和 OD
   精确缩容状态机；跨 AZ 故障仍依赖 S3/跨 AZ 权威副本。本轮 host-systemd、鉴权和
   OD 回收改造已通过本地回归，尚未在更新后的真实节点上重新做破坏性 FIS 验证。

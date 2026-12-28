@@ -48,6 +48,7 @@ import signal
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -231,6 +232,61 @@ FC_BIN       = os.environ.get("FC_BIN",     "/usr/local/bin/firecracker")
 VMM_LAUNCH_MODE = os.environ.get(
     "VMM_LAUNCH_MODE", "subprocess"
 ).strip().lower()
+# resume 依赖 /snapshot/load 的 vsock_override(Firecracker v1.16.0 起支持;更早版本
+# 拒绝未知字段 → 每次 resume 都失败)。readiness 据此拒绝不兼容的宿主。
+FC_MIN_VERSION = "1.16.0"
+_FC_VERSION_CACHE: dict[str, str] = {}
+
+
+def _version_at_least(actual, minimum: str) -> bool:
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(actual or "").strip())
+    if not match:
+        return False
+    return tuple(map(int, match.groups())) >= tuple(map(int, minimum.split(".")))
+
+
+_FC_COMPAT_CACHE: dict[str, float] = {"ok_until": 0.0}
+
+
+def _firecracker_version() -> str:
+    if VMM_LAUNCH_MODE == "host-systemd":
+        try:
+            return str(_host_control(HOST_VMM_CTL, ["check"], timeout=3)
+                       .get("firecracker_version", ""))
+        except Exception:
+            return ""
+    return _local_firecracker_version()
+
+
+def _firecracker_compatible() -> bool:
+    """宿主 Firecracker 是否满足 FC_MIN_VERSION(成功结果缓存 60s)。"""
+    if time.monotonic() < _FC_COMPAT_CACHE["ok_until"]:
+        return True
+    ok = _version_at_least(_firecracker_version(), FC_MIN_VERSION)
+    if ok:
+        _FC_COMPAT_CACHE["ok_until"] = time.monotonic() + 60
+    return ok
+
+
+def _require_compatible_firecracker() -> None:
+    """启动/恢复 VMM 前的准入:不兼容宿主上拒绝新工作负载;destroy/stop 不受影响。"""
+    if not _firecracker_compatible():
+        raise RuntimeError(
+            f"host Firecracker is older than v{FC_MIN_VERSION} or unverified; "
+            "roll the host runtime before scheduling VMs on this node"
+        )
+
+
+def _local_firecracker_version() -> str:
+    if FC_BIN not in _FC_VERSION_CACHE:
+        try:
+            out = subprocess.run([FC_BIN, "--version"], capture_output=True,
+                                 text=True, timeout=5).stdout
+            match = re.search(r"v(\d+\.\d+\.\d+)", out)
+            _FC_VERSION_CACHE[FC_BIN] = match.group(1) if match else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    return _FC_VERSION_CACHE[FC_BIN]
 # Keep the historical USE_BARE_FC switch as a compatibility fallback, while
 # making the positive production setting explicit.
 VMM_USE_JAILER = os.environ.get(
@@ -1135,6 +1191,7 @@ def _launch_vmm(
     /var/lib/sbx/{alias_id}(内存模板恢复用,见 op_create_from_template)。
     """
     sid = _validated_vmm_id(sandbox_id)
+    _require_compatible_firecracker()
     d = f"{SBX_BASE}/{sid}"
     os.makedirs(d, exist_ok=True)
     if socket_name not in {"api.sock", "api-resume.sock"}:
@@ -1211,15 +1268,19 @@ def _runtime_status(sandbox_id: str, *, strict: bool = False) -> dict:
         return {}
 
 
-def _legacy_vmm_pid(api_socket: str) -> int | None:
-    """Find a pre-systemd Firecracker child during an in-place rollout."""
-    expected = {
-        api_socket,
-        os.path.realpath(api_socket),
-    }
+def _legacy_vmm_pid(api_socket, *, strict: bool = False) -> int | None:
+    """Find a pre-systemd Firecracker child during an in-place rollout.
+
+    api_socket 可以是单个路径或路径集合。strict=True 时进程表不可读按"无法判断"
+    抛错,而不是当成没有 VMM。
+    """
+    sockets = [api_socket] if isinstance(api_socket, str) else list(api_socket)
+    expected = set(sockets) | {os.path.realpath(path) for path in sockets}
     try:
         proc_entries = os.scandir("/proc")
     except OSError:
+        if strict:
+            raise
         return None
     with proc_entries:
         for entry in proc_entries:
@@ -1237,7 +1298,11 @@ def _legacy_vmm_pid(api_socket: str) -> int | None:
                 for index, value in enumerate(argv[:-1]):
                     if value == "--api-sock" and argv[index + 1] in expected:
                         return int(entry.name)
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # 进程已退出,不再是候选
             except (OSError, ValueError):
+                if strict:
+                    raise  # 读不到该 PID 的 cmdline:存活状态未知,不能当作没有 VMM
                 continue
     return None
 
@@ -1275,6 +1340,49 @@ def _stop_vmm(sandbox_id: str, vm: dict) -> None:
 
 # ---------- Firecracker 启动 ----------
 
+def _clear_stale_vsock_socket(sandbox_id: str) -> None:
+    """清掉上一次(已停止的)VMM 遗留在 {SBX_BASE}/{id}/v.sock 的 UDS。
+
+    vsock 现在是必需设备(Continuum #3):VMM 在 PUT /vsock 之后退出会把 socket 文件
+    留在状态目录里,同 ID 的创建重试就会卡在 EADDRINUSE。只删这一个固定的 per-ID 路径,
+    且只在确认该 ID 的运行时已明确停止后才删;与该 ID 的 create/destroy/resume 共用
+    同一对生命周期锁(均可重入),不会和它们交错。无法确认(状态不可得、仍 active、仍被
+    跟踪)一律拒绝而不是猜测。
+    """
+    sid = _validated_vmm_id(sandbox_id)
+    with _vm_operation_lock(sid), _vm_lifecycle(sid):
+        with _LOCK:
+            tracked = sid in _VMS
+        if tracked:
+            raise RuntimeError(f"sandbox {sid} is tracked; refusing to clear vsock socket")
+        if VMM_LAUNCH_MODE == "host-systemd":
+            # 只认 helper 的显式 stopped 证明;active=false 也可能是 deactivating
+            # (MainPID 仍存在)或 systemd 查询失败,不能当作已停止。
+            status = _runtime_status(sid, strict=True)
+            if status.get("stopped") is not True:
+                raise RuntimeError(
+                    f"sandbox {sid} runtime is not confirmed stopped; "
+                    "refusing to clear vsock socket"
+                )
+        else:
+            try:
+                running = _legacy_vmm_pid(
+                    [f"{SBX_BASE}/{sid}/api.sock",
+                     f"{SBX_BASE}/{sid}/api-resume.sock"],
+                    strict=True,
+                )
+            except OSError as exc:
+                raise RuntimeError(
+                    f"sandbox {sid} process table unreadable; "
+                    "refusing to clear vsock socket"
+                ) from exc
+            if running:
+                raise RuntimeError(f"sandbox {sid} VMM is still running")
+        path = f"{SBX_BASE}/{sid}/v.sock"
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+            os.remove(path)
+
+
 def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
                mem_mib: int, kernel: str, env: dict,
                guest_ip: str = "", host_ip: str = "",
@@ -1287,6 +1395,8 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
         raise RuntimeError(JUICEFS_UNSUPPORTED_MSG)
     d    = f"{SBX_BASE}/{sandbox_id}"
     os.makedirs(d, exist_ok=True)
+    # 同 ID 重试:先清上次遗留的 v.sock,否则必需的 PUT /vsock 会 EADDRINUSE。
+    _clear_stale_vsock_socket(sandbox_id)
     pid, sock, runtime_unit = _launch_vmm(
         sandbox_id,
         "api.sock",
@@ -1346,16 +1456,15 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
                 **({"free_page_reporting": True}
                    if balloon.get("free_page_reporting") else {}),
             })
-        # vsock 配置失败不阻断 VM 启动(exec 回退 SSH)。
+        # vsock 是必需设备:resume 总是用 vsock_override 把 UDS 固定到 {d}/v.sock
+        # (Continuum #3),而 Firecracker 对无 vsock 设备的快照会拒绝该 override。
+        # 配置失败即创建失败,保证每个快照都带 vsock 设备。
         vsock_path = f"{d}/v.sock"
-        try:
-            _fc(sock, "PUT", "/vsock", {
-                "vsock_id": "vsock0",
-                "guest_cid": 3,
-                "uds_path": vsock_path,
-            })
-        except Exception:
-            pass
+        _fc(sock, "PUT", "/vsock", {
+            "vsock_id": "vsock0",
+            "guest_cid": 3,
+            "uds_path": vsock_path,
+        })
         _fc(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
         _pin_vcpu_threads(sandbox_id, pid)
     except Exception:
@@ -1820,6 +1929,10 @@ def _persist_runtime_metadata(sid: str, vm: dict) -> None:
         for path in vm.get("owned_dirs") or []
         if (managed := _managed_sandbox_dir(str(path)))
     ]
+    _write_ownership(
+        sid,
+        owned_dirs=vm["owned_dirs"] if "owned_dirs" in vm else None,
+    )
     payload = {
         "version": 1,
         "state": str(vm.get("state", "")),
@@ -1860,6 +1973,178 @@ def _load_runtime_metadata(sid: str) -> dict:
     if payload.get("version") != 1:
         return {}
     return payload
+
+
+# ---- 目录归属账本(Continuum #3 / CWE-73)----
+# owned_dirs 决定 resume 时哪些目录 bind 进 jail(并 chown 给该 VM 的 uid)、destroy 时
+# rmtree 哪些目录,必须只来自节点自己可信的记录。runtime.json 位于沙盒目录内,
+# 该目录会 chown 给 VMM uid(VMM 可改写),旧版本还曾把快照解析出的路径写进去,
+# 故归属改存在 {SBX_BASE}/.ownership/(root 0700;"." 开头不是合法沙盒 id,
+# 永远不会被 bind 进任何 jail)。该目录随状态 EBS 一起迁移。
+_OWNERSHIP_DIR = os.path.join(SBX_BASE, ".ownership")
+_OWNERSHIP_VERSION = 2
+
+
+def _ownership_path(sid: str) -> str:
+    return os.path.join(_OWNERSHIP_DIR, f"{_validated_vmm_id(sid)}.json")
+
+
+def _ownership_dir_trusted() -> bool:
+    try:
+        st = os.lstat(_OWNERSHIP_DIR)
+    except OSError:
+        return False
+    return (
+        stat.S_ISDIR(st.st_mode)
+        and st.st_uid == os.geteuid()
+        and not st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    )
+
+
+def _valid_owned_dir_list(sid: str, value) -> list[str] | None:
+    if not isinstance(value, list):
+        return None
+    own = _managed_sandbox_dir(f"{SBX_BASE}/{sid}")
+    result: list[str] = []
+    for path in value:
+        managed = _managed_sandbox_dir(path) if isinstance(path, str) else None
+        if (not managed or managed != path
+                or not _VMM_ID_RE.fullmatch(os.path.basename(managed))):
+            return None
+        if managed not in result:
+            result.append(managed)
+    if own not in result:
+        return None
+    return sorted(result)
+
+
+def _read_ownership(sid: str) -> dict | None:
+    """读取并校验归属账本;不存在/不可信/格式不符一律返回 None。"""
+    path = _ownership_path(sid)
+    if not os.path.lexists(path):
+        return None
+    try:
+        st = os.lstat(path)
+        if (not _ownership_dir_trusted() or not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            raise ValueError("untrusted ownership record")
+        with open(path, encoding="utf-8") as stream:
+            payload = json.load(stream)
+        if not isinstance(payload, dict) or payload.get("version") != _OWNERSHIP_VERSION:
+            raise ValueError("unsupported ownership record")
+        if set(payload) != {"version", "owned_dirs"}:
+            raise ValueError("unexpected ownership record fields")
+        owned_dirs = _valid_owned_dir_list(sid, payload.get("owned_dirs"))
+        if owned_dirs is None:
+            raise ValueError("invalid ownership record")
+    except (OSError, ValueError, TypeError) as exc:
+        log_event("error", "ownership_record_rejected", sandbox_id=sid,
+                  error_type=type(exc).__name__)
+        return None
+    return {"owned_dirs": owned_dirs}
+
+
+def _write_ownership(sid: str, owned_dirs=None) -> None:
+    """写归属账本。owned_dirs 为 None 时保留已有值(无记录则只含自身目录)。"""
+    own = _managed_sandbox_dir(f"{SBX_BASE}/{_validated_vmm_id(sid)}")
+    if not own:
+        raise ValueError("unsafe sandbox ownership path")
+    existing = _read_ownership(sid) or {}
+    if owned_dirs is None:
+        owned_dirs = existing.get("owned_dirs") or [own]
+    dirs = _valid_owned_dir_list(
+        sid,
+        sorted({own, *(m for p in owned_dirs
+                       if (m := _managed_sandbox_dir(str(p))))}),
+    )
+    if dirs is None:
+        raise ValueError("unsafe sandbox ownership dirs")
+    os.makedirs(_OWNERSHIP_DIR, mode=0o700, exist_ok=True)
+    os.chmod(_OWNERSHIP_DIR, 0o700)
+    target = _ownership_path(sid)
+    temporary = f"{target}.tmp-{os.getpid()}-{threading.get_ident()}"
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+                     | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"version": _OWNERSHIP_VERSION, "owned_dirs": dirs},
+                      stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, target)
+    finally:
+        try:
+            os.remove(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _remove_ownership(sid: str) -> None:
+    try:
+        os.remove(_ownership_path(sid))
+    except FileNotFoundError:
+        pass
+
+
+def _verified_legacy_owned_dirs(sid: str, candidates) -> list[str]:
+    """旧版(v1 runtime.json)归属记录一律隔离,只保留 sid 自己的目录。
+
+    旧版本会把快照解析出的 vsock 路径/symlink 目标写进 owned_dirs,而节点上没有
+    独立、可信的 warm claim 历史可用来证明某个额外目录确实属于 sid(重启后合法的
+    warm 槽位同样不在 _VMS、也没有存活 socket)。因此 fail closed:额外目录不 bind、
+    不 chown、不 rmtree(宁可泄漏也不误删/越权),记录日志供运维人工核对后迁移
+    (见 docs/deploy.md)。
+    """
+    own = _managed_sandbox_dir(f"{SBX_BASE}/{sid}")
+    for path in candidates or []:
+        managed = _managed_sandbox_dir(str(path))
+        if managed and managed != own:
+            log_event("warning", "legacy_owned_dir_quarantined", sandbox_id=sid,
+                      owned_dir=os.path.basename(managed))
+    return [own] if own else []
+
+
+def _node_owned_dirs(sid: str) -> list[str]:
+    """sid 拥有的目录,只来自节点可信记录,绝不取自快照内容或 VMM 可写文件。
+
+    有账本就用账本;没有(升级前的旧沙盒)则只认 sid 自己的目录,旧记录里的额外
+    目录被隔离,并把结果写入账本固化(一次性迁移)。不取 _LOCK,可在任意上下文调用。
+    """
+    record = _read_ownership(sid)
+    if record:
+        return list(record["owned_dirs"])
+    verified = _verified_legacy_owned_dirs(
+        sid, _load_runtime_metadata(sid).get("owned_dirs") or []
+    )
+    if os.path.isdir(f"{SBX_BASE}/{sid}"):
+        try:
+            _write_ownership(sid, verified)
+        except Exception as exc:
+            log_event("error", "ownership_migration_failed", sandbox_id=sid,
+                      error_type=type(exc).__name__)
+    return verified
+
+
+def _exec_vsock_path(sid: str, sandbox_dir: str) -> str | None:
+    """exec 可用的 vsock UDS。{d}/v.sock 若是 symlink(只可能是旧版本按快照内容
+    建的),一律拒绝:其目标无法被可信记录证明属于本沙盒,跟随它可能把命令路由到
+    其他租户的 guest。新版本 resume 总是把 vsock 直接绑在 {d}/v.sock。"""
+    path = os.path.join(sandbox_dir, "v.sock")
+    if os.path.islink(path):
+        log_event("warning", "legacy_vsock_link_refused", sandbox_id=sid)
+        return None
+    return path if os.path.exists(path) else None
+
+
+def _drop_unverified_vsock_link(sid: str, sandbox_dir: str) -> None:
+    path = os.path.join(sandbox_dir, "v.sock")
+    if os.path.islink(path):
+        log_event("warning", "legacy_vsock_link_removed", sandbox_id=sid)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def _try_persist_runtime_metadata(sid: str, vm: dict) -> bool:
@@ -1907,6 +2192,9 @@ def _register_resumed_vm(sid: str, vm: dict, snap_dir: str) -> None:
         path for path in (sandbox_dir, source_dir)
         if path is not None
     }
+    # After a node-agent restart a suspended warm-claimed sandbox is absent
+    # from _VMS; keep the warm source recorded in the ownership ledger too.
+    owned_dirs.update(_node_owned_dirs(sid))
     with _LOCK:
         # A warm-claimed sandbox can later suspend into real_id/snap and
         # resume again. That second resume no longer exposes warm_id through
@@ -1923,6 +2211,9 @@ def _register_resumed_vm(sid: str, vm: dict, snap_dir: str) -> None:
             if source and source.get("state") == "suspended":
                 _VMS.pop(source_sid, None)
     _persist_runtime_metadata(sid, vm)
+    if source_sid:
+        # 源目录归属已转给 sid;删掉源自己的账本,避免两份记录同时声明它。
+        _remove_ownership(source_sid)
 
 
 def _owned_runtime_dirs(sid: str, vm: dict) -> list[str]:
@@ -1971,7 +2262,7 @@ def _op_destroy_locked(sid: str) -> dict:
                     str(runtime.get("unit", ""))
                     or _runtime_unit_name(sid)
                 ),
-                "owned_dirs": metadata.get("owned_dirs", []),
+                "owned_dirs": _node_owned_dirs(sid),
             }
     if not vm and sandbox_dir and _live_runtime_socket(sandbox_dir):
         raise RuntimeError(
@@ -1997,6 +2288,7 @@ def _op_destroy_locked(sid: str) -> dict:
     for owned_dir in _owned_runtime_dirs(sid, cleanup_vm):
         shutil.rmtree(owned_dir, ignore_errors=True)
         _clear_base_hash_cache(owned_dir)
+    _remove_ownership(sid)
     return {"deleted": True}
 
 
@@ -2483,31 +2775,6 @@ def _merge_diff_into_base(base_mem: str, diff_mem: str, merged: str) -> None:
         os.fsync(fm.fileno())
 
 
-def _vsock_uds_in_snapshot(snapshot_path: str) -> list[str]:
-    """
-    从 Firecracker 的 vm.snapshot 里解析出【固化的 vsock host UDS 路径】。
-
-    为什么需要:load 时 FC 会绑定快照里写死的那个 UDS 路径,不是我们约定的路径。
-    暖池领取(claim)的沙盒,快照固化的是【暖池源目录】的 v.sock
-    (如 {SBX_BASE}/warm-xxxx/v.sock),≠ 本沙盒 sid 目录。若那个路径残留 stale
-    socket(上次失败的 FC 尝试留下的),bind 报 "Address in use (os error 98)"
-    → resume 必失败。仅按 sid/dirname 猜路径清不掉它(实测 bug)。
-    故直接从快照里把真实路径抠出来清理,冷建/暖池两种来源统一覆盖。
-
-    快照是 bincode 二进制,但 UDS 路径以可读字符串内嵌,按 SBX_BASE 前缀正则扫描即可。
-    """
-    try:
-        with open(snapshot_path, "rb") as f:
-            blob = f.read()
-    except OSError:
-        return []
-    pat = re.escape(SBX_BASE.encode()) + rb"/([A-Za-z0-9._\-]+)/v\.sock"
-    # 快照文件可能来自 S3(不完全可信):目录段必须是合法沙盒 id,拒绝 "." / ".." 之类,
-    # 否则后续 os.remove / os.symlink 会作用到 SBX_BASE 之外。
-    owners = {m.decode("ascii", "ignore") for m in re.findall(pat, blob)}
-    return sorted(f"{SBX_BASE}/{o}/v.sock" for o in owners if _SANDBOX_ID_RE.fullmatch(o))
-
-
 def _existing_resume_result(sid: str, snap_dir: str = "") -> dict | None:
     # Reconciliation may retry after a successful response was lost. Do not
     # start a second Firecracker process or rebuild tap/rootfs. A normal
@@ -2616,19 +2883,12 @@ def _op_resume_impl(body: dict) -> dict:
     os.makedirs(d, exist_ok=True)
 
     # 快照来源目录:暖池 claim 时 snap_dir=SBX_BASE/{warm_id}/snap,其父目录
-    # (warm_id 目录)是快照固化的 vsock UDS 所在(v.sock 路径写死在快照里,
-    # load 时 FC 会重新绑定它)。当 sid(real_id)≠ 快照来源 id 时,vsock 仍绑
-    # 在来源目录,需清理来源目录的 v.sock,并在 sid 目录建 symlink 供 exec 用。
+    # (warm_id 目录)含快照引用的 rootfs/内存文件,需 bind 进 jail。
+    # vsock 一律用 vsock_override 绑到 {d}/v.sock(与 op_create_from_template 一致),
+    # 不再从 vm.snapshot 字节里解析 UDS 路径:快照内容不可信(guest 可控寄存器字节/
+    # 存储篡改),解析出的路径可能属于同节点其他沙盒(CWE-73)。
     src_dir = os.path.dirname(snap_dir)
-    guessed_vsock = f"{src_dir}/v.sock"
-    # 权威来源:直接从快照里抠出固化的 vsock UDS 路径。warm claim 后再次
-    # suspend 时，snap_dir 已是 real_id/snap，但设备仍绑定 warm_id/v.sock；
-    # 只按 snap_dir 推测会漏建 real_id -> warm_id symlink，导致 resume 后 exec 失联。
-    snapshot_vsocks = _vsock_uds_in_snapshot(f"{snap_dir}/vm.snapshot")
-    vsock_bound = snapshot_vsocks[0] if snapshot_vsocks else guessed_vsock
-    # 合并成待清理集合，避免 load 时因残留 socket 报 Address in use。
-    stale_vsocks = {f"{d}/v.sock", vsock_bound}
-    stale_vsocks.update(snapshot_vsocks)
+    vsock_path = f"{d}/v.sock"
 
     # rootfs 准备:方案C 下 rootfs 就在状态 EBS 的 {sid}/rootfs.ext4(随卷迁移,含装的软件)。
     # 回退:本地已有→直接用;快照目录里有→复制;都没有→基础镜像 CoW。
@@ -2666,17 +2926,15 @@ def _op_resume_impl(body: dict) -> dict:
 
     # resume 前清理旧 vsock socket(快照含 vsock 设备,残留的 v.sock 会导致
     # "Address in use" → snapshot load 失败)。这是 Firecracker 快照恢复已知坑。
-    # 清理集合含:sid 目录、目录约定路径、以及从快照抠出的固化真实路径(暖池来源)。
-    for stale in stale_vsocks:
-        try:
-            os.remove(stale)
-        except FileNotFoundError:
-            pass
+    # 只清理本沙盒自己的 v.sock(旧版本可能留下指向 warm 源的 symlink,一并删)。
+    try:
+        os.remove(vsock_path)
+    except FileNotFoundError:
+        pass
 
     runtime_bind_dirs = [d, src_dir]
-    for path in stale_vsocks:
-        managed = _managed_sandbox_dir(os.path.dirname(path))
-        if managed:
+    for managed in _node_owned_dirs(sid):
+        if managed not in runtime_bind_dirs and os.path.isdir(managed):
             runtime_bind_dirs.append(managed)
     snapshot_mem_mib = max(
         1,
@@ -2703,11 +2961,10 @@ def _op_resume_impl(body: dict) -> dict:
     # 快照本身已含 vsock 设备配置（含 host UDS 路径 v.sock）。load 时 Firecracker
     # 会自动重建 vsock 并绑定该 UDS；若旧 v.sock 文件残留会导致
     # "Address in use (os error 98)" → 必须先删旧 socket 文件。
-    for stale in stale_vsocks:
-        try:
-            os.remove(stale)
-        except FileNotFoundError:
-            pass
+    try:
+        os.remove(vsock_path)
+    except FileNotFoundError:
+        pass
 
     # 先重建 tap,再 load 快照。
     # 顺序关键:snapshot/load(resume_vm=True) 会立即恢复快照里保存的网络设备并
@@ -2728,6 +2985,9 @@ def _op_resume_impl(body: dict) -> dict:
             },
             "track_dirty_pages": True,
             "resume_vm": True,
+            # 总是覆盖:快照里固化的 UDS 路径不可信。旧版创建时 PUT /vsock 失败、
+            # 不带 vsock 设备的快照会被 Firecracker 拒绝(fail closed,需重建)。
+            "vsock_override": {"uds_path": vsock_path},
         })
         dt = time.monotonic() - t0
         pinned = _pin_vcpu_threads(sid, pid)
@@ -2765,16 +3025,7 @@ def _op_resume_impl(body: dict) -> dict:
             pass  # 转正失败不影响本次已 resume 成功的 VM;下轮 suspend 会降级 Full 兜底
 
     # 注:tap 已在 snapshot/load 之前重建(见上,顺序关键,避免 Resource busy)。
-    # 暖池 claim(sid=real_id ≠ 快照来源):FC 已把 vsock 绑到来源目录的
-    # v.sock(快照固化路径),但 exec 按 sid 目录找 {d}/v.sock。建 symlink 让
-    # exec 的 vsock 主通道能连上,否则 exec 掉到 SSH 兜底甚至失败。
-    if os.path.abspath(vsock_bound) != os.path.abspath(f"{d}/v.sock"):
-        try:
-            if os.path.lexists(f"{d}/v.sock"):
-                os.remove(f"{d}/v.sock")
-            os.symlink(vsock_bound, f"{d}/v.sock")
-        except OSError:
-            pass
+    # vsock 已由 vsock_override 直接绑到 {d}/v.sock,无需再建 symlink。
 
     resumed_vm = {
         "state":   "running",
@@ -2859,8 +3110,8 @@ def op_exec(body: dict) -> dict:
     deadline = started + timeout
     setup_until = min(deadline, started + VSOCK_SETUP_BUDGET_S)  # vsock 建链/重试的总预算
     d     = vm.get("dir", f"{SBX_BASE}/{sid}")
-    vsock = f"{d}/v.sock"
-    if os.path.exists(vsock):
+    vsock = _exec_vsock_path(sid, d)
+    if vsock:
         last_err = None
         for attempt in range(10):  # 最多重试 ~10s，覆盖 guest boot + agent 启动
             try:
@@ -3276,11 +3527,18 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
                     HOST_VMM_CTL, ["check"], timeout=3
                 )
                 checks["host_runtime"] = bool(host_runtime.get("ok"))
+                checks["firecracker_version"] = str(
+                    host_runtime.get("firecracker_version", ""))
             except Exception:
                 checks["host_runtime"] = False
         else:
             checks["host_nsenter"] = True
             checks["host_runtime"] = not VMM_USE_JAILER
+            checks["firecracker_version"] = (
+                _local_firecracker_version() if checks["firecracker"] else "")
+        # 旧宿主 helper 不报版本或版本过低 → 不就绪(须先滚动宿主再升级 node-agent)。
+        checks["firecracker_version_ok"] = _version_at_least(
+            checks.get("firecracker_version"), FC_MIN_VERSION)
         checks["node_agent_auth"] = _AUTH.configured
         checks["state_path"] = os.path.isdir(SBX_BASE) and os.access(SBX_BASE, os.W_OK)
         heartbeat_age = (
@@ -3300,6 +3558,7 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
             checks["firecracker"],
             checks["host_nsenter"],
             checks["host_runtime"],
+            checks["firecracker_version_ok"],
             checks["node_agent_auth"],
             checks["state_path"],
             heartbeat_ok,
@@ -3691,7 +3950,8 @@ def _heartbeat_once() -> None:
         ":vol": {"S": state_volume_id},
         ":role": {"S": _effective_recovery_role(configured_role)},
         ":recovery_group": {"S": recovery_group},
-        ":draining": {"BOOL": draining},
+        # 不兼容的 Firecracker(< FC_MIN_VERSION)按 draining 发布,控制面不再往这里放置。
+        ":draining": {"BOOL": draining or not _firecracker_compatible()},
         ":phase": {"S": reclaim_phase},
         ":session": {"S": reclaim_session_id},
         ":vcpu_free": {"N": str(_vcpu_usage()["vcpu_free"])},
@@ -3742,15 +4002,17 @@ def start_heartbeat_loop() -> None:
 # ---------- 启动自恢复(P0-1:重建 _VMS,防重启后状态漂移) ----------
 
 def _recovered_owned_dirs(sandbox_dir: str) -> list[str]:
-    """Infer warm-source ownership from the recovered vsock symlink."""
+    """Recover ownership from the node's ownership ledger only.
+
+    Never follow the v.sock symlink: older releases pointed it at a path parsed
+    from vm.snapshot, which a hostile guest could steer at another sandbox's
+    directory, turning destroy into a cross-sandbox rmtree.
+    """
     owned = {_managed_sandbox_dir(sandbox_dir)}
-    vsock = os.path.join(sandbox_dir, "v.sock")
-    if os.path.islink(vsock):
-        source_dir = _managed_sandbox_dir(
-            os.path.dirname(os.path.realpath(vsock))
-        )
-        if source_dir:
-            owned.add(source_dir)
+    try:
+        owned.update(_node_owned_dirs(os.path.basename(sandbox_dir)))
+    except Exception:
+        pass
     return sorted(path for path in owned if path)
 
 
@@ -3797,6 +4059,11 @@ def _recover_vms() -> int:
             if socket_name in {"api.sock", "api-resume.sock"}:
                 _link_runtime_socket(sid, socket_name, sock)
             _adopt_pinning(sid, recovered_pid)
+            # 旧版本按快照内容建的 v.sock symlink:未通过归属校验的直接删除
+            # (exec 也会拒绝),避免把命令路由到其他沙盒的 guest。
+            _drop_unverified_vsock_link(sid, d)
+            # 归属迁移会读写账本/记日志,必须在 _LOCK 之外完成(_LOCK 不可重入)。
+            recovered_owned_dirs = _recovered_owned_dirs(d)
             with _LOCK:
                 _VMS[sid] = {
                     "state": state,
@@ -3815,23 +4082,10 @@ def _recover_vms() -> int:
                         str(runtime.get("unit", ""))
                         if runtime.get("active") else ""
                     ),
-                    # Warm-claimed VMs keep a symlink to the snapshot source
-                    # vsock. Recover that source directory so a later destroy
-                    # still removes all locally-owned state after restart.
-                    "owned_dirs": sorted(set(
-                        _recovered_owned_dirs(d)
-                        + [
-                            managed
-                            for path in metadata.get(
-                                "owned_dirs", []
-                            )
-                            if (
-                                managed := _managed_sandbox_dir(
-                                    str(path)
-                                )
-                            )
-                        ]
-                    )),
+                    # Warm-claimed VMs own their snapshot source directory.
+                    # Recover it from runtime.json so a later destroy still
+                    # removes all locally-owned state after restart.
+                    "owned_dirs": recovered_owned_dirs,
                 }
             recovered += 1
             break

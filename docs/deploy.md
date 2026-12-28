@@ -61,9 +61,32 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
 14. **首次从旧 Pod-cgroup 版本升级有固定顺序**：先 apply phase3 并替换/疏散旧
     sandbox 与 recovery 节点，确认宿主存在 `/usr/local/sbin/sbx-vmm-runtime`、
     `/usr/local/sbin/sbx-state-volume` 和固定版本的 `firecracker-jailer`，再升级
-    stage2/node-agent。当前默认固定 `v1.16.1`；宿主 helper 会拒绝低于
-    `v1.14.1` 的 Firecracker/jailer。
-    直接先删旧 node-agent Pod 会连带杀死仍在旧 Pod cgroup 内的 VMM。
+    stage2/node-agent。直接先删旧 node-agent Pod 会连带杀死仍在旧 Pod cgroup 内的 VMM。
+    当前默认固定 `v1.16.1`；宿主 helper 会拒绝低于
+    `v1.16.0` 的 Firecracker/jailer（resume 依赖 `/snapshot/load` 的
+    `vsock_override`，v1.16.0 才支持；更早版本会拒绝每一次 resume）。
+    node-agent 的 readiness 也要求宿主 helper `check` 报告 ≥ `v1.16.0`，
+    所以**必须先滚动宿主（phase3：新 Firecracker + 新 `sbx-vmm-runtime`）再升级 node-agent**。
+    在不兼容的宿主上，node-agent 不会就绪，并拒绝启动或恢复任何 VMM（destroy/stop 仍可用），
+    心跳也以 `draining=true` 发布，控制面不会再往该节点放置。
+    新 node-agent 还要求 helper `status` 返回 `stopped` 字段：启动 VMM 前清理遗留 `v.sock` 时，
+    只有 `stopped=true`（systemd 查询成功、unit 为 `inactive`/`failed` 且 `MainPID=0`）才放行。
+    只换了 Firecracker、helper 仍是旧版的宿主可能通过版本检查，但冷建 VM 会以
+    `runtime is not confirmed stopped` 失败。
+    升级到修复 Continuum #3 的 node-agent 后：
+    - 沙盒目录归属改记在 `/var/lib/sbx/.ownership/`（root 0700，VMM 不可写）。
+    - 旧版 `runtime.json` 里的额外 `owned_dirs`（例如暖池 claim 的 `warm-*` 源目录）
+      **一律隔离**，因为节点上没有可信的 claim 历史能证明它们属于谁。隔离的目录不 bind、
+      不 chown、不 rmtree，并记 `legacy_owned_dir_quarantined` 日志。
+    - 旧版按快照内容建的 `v.sock` symlink 一律拒绝（exec 不跟随），启动恢复时删除。
+    - vsock 成为必需设备：冷建时 `PUT /vsock` 失败即创建失败；resume 总是传
+      `vsock_override`。
+    - 因此升级前应先疏散/重建旧节点上**由暖池 claim 而来**的沙盒，以及创建时 vsock
+      配置失败的沙盒。否则它们升级后 resume 会失败（快照引用的 warm 源目录不再 bind，
+      或快照没有 vsock 设备），exec 只能走 SSH 兜底，destroy 也会遗留隔离的 warm 目录，
+      需人工清理。确需保留时，运维核对控制面记录后，可以 root 身份按 v2 格式
+      `{"version":2,"owned_dirs":[...]}`（0600）写入 `/var/lib/sbx/.ownership/<sid>.json`
+      手工授权。
 15. **VMM 统一归入 `sbx.slice` 并设内存上限**：`sbx-vmm-runtime` 现用
     `systemd-run --slice sbx.slice` 启动所有 Firecracker VMM，并把该 slice 的
     `MemoryMax` 设为 `88%`（可用环境变量 `VMM_SLICE`、`VMM_SLICE_MEMORY_MAX` 覆盖）。

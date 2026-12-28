@@ -11,7 +11,8 @@ SBX_BASE="${SBX_BASE:-/var/lib/sbx}"
 JAILER_BASE="${JAILER_BASE:-/srv/jailer}"
 FC_BIN="${FC_BIN:-/usr/local/bin/firecracker}"
 JAILER_BIN="${JAILER_BIN:-/usr/local/bin/firecracker-jailer}"
-FC_MIN_VERSION="${FC_MIN_VERSION:-1.14.1}"
+# v1.16.0 起 /snapshot/load 支持 vsock_override;node-agent resume 依赖它(Continuum #3)。
+FC_MIN_VERSION="${FC_MIN_VERSION:-1.16.0}"
 # 所有 VMM 归入同一个 slice,并给 slice 设内存上限:超分越过物理内存时由
 # slice 内的 cgroup OOM 杀掉单个 VM(OOMPolicy=stop),而不是全局内存耗尽把
 # kubelet/containerd/SSM 一起拖进颠簸、整机 NotReady(真机实测)。
@@ -319,20 +320,31 @@ stop_vmm() {
 status_vmm() {
   local sid="${1:-}"
   valid_id "$sid" || die "invalid sandbox id"
-  local unit pid active socket
+  local unit pid active socket stopped props active_state main_pid
   unit="$(unit_for "$sid")"
   pid="$(systemctl show "$unit" -p MainPID --value 2>/dev/null || echo 0)"
   active=false
   systemctl is-active --quiet "$unit" && active=true
   socket="$(existing_socket_for "$sid" || true)"
-  printf '{"unit":"%s","pid":%s,"active":%s,"socket":"%s"}\n' \
-    "$unit" "${pid:-0}" "$active" "$socket"
+  # "stopped" 是显式证明:systemd 查询成功,且 ActiveState 为 inactive/failed、MainPID 为 0。
+  # deactivating(MainPID 仍非 0)和查询失败都不算 stopped(active=false 对它们同样成立)。
+  stopped=false
+  if props="$(systemctl show "$unit" -p ActiveState -p MainPID 2>/dev/null)"; then
+    active_state="$(sed -n 's/^ActiveState=//p' <<<"$props")"
+    main_pid="$(sed -n 's/^MainPID=//p' <<<"$props")"
+    if [[ ("$active_state" == "inactive" || "$active_state" == "failed") \
+          && "$main_pid" == "0" ]]; then
+      stopped=true
+    fi
+  fi
+  printf '{"unit":"%s","pid":%s,"active":%s,"stopped":%s,"socket":"%s"}\n' \
+    "$unit" "${pid:-0}" "$active" "$stopped" "$socket"
 }
 
 case "${1:-}" in
   check)
     check_runtime
-    echo '{"ok":true}'
+    printf '{"ok":true,"firecracker_version":"%s"}\n' "$(binary_version "$FC_BIN")"
     ;;
   start)
     shift

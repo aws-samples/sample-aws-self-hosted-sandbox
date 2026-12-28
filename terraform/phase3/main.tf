@@ -55,7 +55,7 @@ variable "node_arch" {
 variable "firecracker_version" {
   type        = string
   default     = "v1.16.1"
-  description = "固定的 Firecracker/jailer release。宿主 helper 另会拒绝低于 v1.14.1 的版本，避免使用已知 jailer chroot 安全缺陷版本。"
+  description = "固定的 Firecracker/jailer release。宿主 helper 另会拒绝低于 v1.16.0 的版本：既避开已知的 jailer chroot 安全缺陷，也保证 resume 所需的 vsock_override 可用。"
   validation {
     condition     = can(regex("^v[0-9]+\\.[0-9]+\\.[0-9]+$", var.firecracker_version))
     error_message = "firecracker_version 必须是 vMAJOR.MINOR.PATCH，例如 v1.16.1。"
