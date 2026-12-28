@@ -395,6 +395,35 @@ _KERNEL_NAME_RE = re.compile(r"vmlinux[A-Za-z0-9._-]*")              # 用 fullm
 MAX_TAP_IDX = 9_999_999_999
 MAX_VCPU    = int(os.environ.get("NODE_AGENT_MAX_VCPU", "64"))
 MAX_MEM_MIB = int(os.environ.get("NODE_AGENT_MAX_MEM_MIB", str(512 * 1024)))
+# exec 回包(guest vsock agent 的一行 JSON / SSH 兜底的 stdout+stderr)的字节上限。
+# guest 是敌对方,不能让它把 node-agent 内存撑爆;超限即断开并返回 413。
+
+
+def _positive_int_env(name: str, default: int, maximum: int) -> int:
+    """读取正整数环境变量;非数字/≤0/超过 maximum 时启动即失败(避免负数变成"无上限")。"""
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError:
+        raise SystemExit(f"{name} must be an integer, got {raw!r}") from None
+    if not 0 < value <= maximum:
+        raise SystemExit(f"{name} must be in 1..{maximum}, got {value}")
+    return value
+
+
+# 上限作用于序列化后的那一行 JSON(含转义),不是解析后的 stdout/stderr 字符数。
+MAX_EXEC_OUTPUT_BYTES = _positive_int_env("MAX_EXEC_OUTPUT_BYTES", 16 * 1024 * 1024, 256 * 1024 * 1024)
+# 同时在途的 exec 回包内存预算(按 EXEC_REPLY_AMPLIFICATION 倍线上字节计),从读取起一直持有到
+# HTTP 响应写完。实测(16MiB 的 \n / \uXXXX / 引号 / 反斜杠回包)解析+归一化+序列化峰值约 2.5~3 倍;
+# ASCII 夹少量 emoji(UCS4 字符串)的回包 + 响应序列化实测可达 ~13 倍,取 16。
+EXEC_REPLY_AMPLIFICATION = 16
+# vsock 建链阶段(connect + ACK + 发请求)单次尝试的上限,以及 op_exec 重试的总预算;
+# 都在整体 deadline 之内。vsock 一直不应答时留出时间给 SSH 兜底(请求没发出,安全)。
+VSOCK_SETUP_TIMEOUT_S = 5
+VSOCK_SETUP_BUDGET_S = 15
+# 内部探针(NET_OK / NETFIX_DONE)的回包上限:只是几字节标记,不该被 guest 撑大,也不占全局预算
+_PROBE_REPLY_BYTES = 4096
+EXEC_REPLY_BUDGET_BYTES = _positive_int_env("EXEC_REPLY_BUDGET_BYTES", 1024 * 1024 * 1024, 64 * 1024 ** 3)
 
 
 class RequestValidationError(ValueError):
@@ -404,6 +433,26 @@ class RequestValidationError(ValueError):
         super().__init__(f"invalid {field}")
         self.reason = reason
         self.field = field
+
+
+class ExecOutputTooLarge(RuntimeError):
+    """exec 输出超过 MAX_EXEC_OUTPUT_BYTES → 413。不重试、不回退 SSH。"""
+
+
+class ExecDeadlineExceeded(RuntimeError):
+    """exec 总耗时超过请求的 timeout(墙钟)→ 504。不重试、不回退 SSH。"""
+
+
+class ExecNotDispatched(RuntimeError):
+    """请求行尚未完整发给 guest agent 就失败(连接/握手/发送阶段)→ 命令一定没跑过,可安全重试。"""
+
+
+class ExecReplyInvalid(RuntimeError):
+    """请求已发出但回包缺失/损坏/类型不符 → 502。命令可能已执行:不重试、不回退 SSH。"""
+
+
+class ExecReplyBudgetExceeded(RuntimeError):
+    """同时在途的 exec 回包占用超过 EXEC_REPLY_BUDGET_BYTES → 503。"""
 
 
 def _sandbox_id(value, field: str = "id") -> str:
@@ -2189,7 +2238,8 @@ def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
         try:
             r = _vsock_exec(f"{d}/v.sock",
                             f"ip addr flush dev eth0; ip addr add {guest_ip}/30 dev eth0; "
-                            f"ip route replace default via {host_ip}; echo NET_OK", timeout=8)
+                            f"ip route replace default via {host_ip}; echo NET_OK", timeout=8,
+                            max_reply_bytes=_PROBE_REPLY_BYTES)
             if "NET_OK" in (r.get("stdout") or ""):
                 net_ok = True
                 break
@@ -2753,7 +2803,8 @@ def _op_resume_impl(body: dict) -> dict:
                    "echo NETFIX_DONE")
         for _ in range(8):  # 等 guest vsock agent 就绪(resume 后 agent 随内存恢复,通常立即可用)
             try:
-                r = _vsock_exec(vsock_uds, fix_cmd, timeout=8)
+                r = _vsock_exec(vsock_uds, fix_cmd, timeout=8,
+                                max_reply_bytes=_PROBE_REPLY_BYTES)
                 if "NETFIX_DONE" in (r.get("stdout") or ""):
                     net_fix_ok = True
                     break
@@ -2791,33 +2842,49 @@ def op_exec(body: dict) -> dict:
     # Firecracker vsock: host 端 UDS = {d}/v.sock，需先发 "CONNECT <port>\n" 握手，
     # FC 回 "OK <assigned_port>\n" 后进入透传，再收发与 guest agent 约定的 JSON 协议。
     # create 乐观返回 running，VM 可能仍在 boot / agent 未起 → 短重试等就绪。
+    # 整个 op_exec(含重试、SSH 兜底)共用一个单调时钟 deadline;只重试"请求尚未发出"的失败,
+    # 请求发出后任何失败都不再重试/回退(否则会重复执行命令)。
+    started = time.monotonic()
+    deadline = started + timeout
+    setup_until = min(deadline, started + VSOCK_SETUP_BUDGET_S)  # vsock 建链/重试的总预算
     d     = vm.get("dir", f"{SBX_BASE}/{sid}")
     vsock = f"{d}/v.sock"
     if os.path.exists(vsock):
         last_err = None
         for attempt in range(10):  # 最多重试 ~10s，覆盖 guest boot + agent 启动
             try:
-                return _vsock_exec(vsock, cmd, timeout)
-            except Exception as e:
+                return _finalize_exec_result(
+                    _vsock_exec(vsock, cmd, timeout, deadline=deadline,
+                                setup_deadline=setup_until))
+            except ExecNotDispatched as e:
                 last_err = e
-                time.sleep(1)  # nosemgrep: arbitrary-sleep -- 等 guest vsock agent 就绪的退避
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
+                if time.monotonic() >= setup_until:
+                    break  # vsock 建链预算用完 → 回退 SSH(请求从未发出,安全)
+                time.sleep(min(1, remaining, max(0.0, setup_until - time.monotonic())))  # nosemgrep: arbitrary-sleep -- 等 guest vsock agent 就绪的退避
         # vsock 始终不通则回退 SSH（记录最后错误供排查）
         _ = last_err
 
     # --- 方式 2: TAP SSH（兜底，需 rootfs 内 sshd + 正确 guest IP）---
     guest_ip = vm.get("ip", "")
     if guest_ip:
-        r = subprocess.run(
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline")
+        r = _run_bounded(
             ["ssh",
              "-o", "StrictHostKeyChecking=no",
              "-o", "UserKnownHostsFile=/dev/null",
              "-o", f"ConnectTimeout=5",
              "-o", "BatchMode=yes",
              f"root@{guest_ip}", "--", cmd],
-            capture_output=True, text=True, timeout=timeout,
+            timeout=remaining, max_bytes=MAX_EXEC_OUTPUT_BYTES,
         )
         if r.returncode != 255:  # 255=SSH 连接失败,其他为命令退出码
-            return {"rc": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
+            return _finalize_exec_result(
+                {"rc": r.returncode, "stdout": r.stdout, "stderr": r.stderr})
 
     raise RuntimeError(
         f"sandbox {sid}: exec failed (vsock agent unreachable, SSH unreachable). "
@@ -2825,36 +2892,300 @@ def op_exec(body: dict) -> dict:
     )
 
 
-def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222) -> dict:
-    """通过 Firecracker vsock UDS 把命令发给 guest 的 vsock-exec-agent。"""
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(timeout)
+def _exec_too_large_msg() -> str:
+    return f"exec output exceeded {MAX_EXEC_OUTPUT_BYTES} bytes (MAX_EXEC_OUTPUT_BYTES)"
+
+
+class _ExecReservation:
+    """一次 exec 请求占用的回包内存预算(全局 EXEC_REPLY_BUDGET_BYTES)。"""
+
+    _lock = threading.Lock()
+    _used = 0
+
+    def __init__(self) -> None:
+        self.reserved = 0
+
+    def add(self, wire_bytes: int) -> int:
+        n = wire_bytes * EXEC_REPLY_AMPLIFICATION
+        with _ExecReservation._lock:
+            if _ExecReservation._used + n > EXEC_REPLY_BUDGET_BYTES:
+                raise ExecReplyBudgetExceeded(
+                    "too many large exec replies in flight "
+                    f"(EXEC_REPLY_BUDGET_BYTES={EXEC_REPLY_BUDGET_BYTES}); retry later")
+            _ExecReservation._used += n
+        self.reserved += n
+        return n
+
+    def give_back(self, n: int) -> None:
+        with _ExecReservation._lock:
+            _ExecReservation._used -= n
+        self.reserved -= n
+
+    def release(self) -> None:
+        self.give_back(self.reserved)
+
+
+_EXEC_TLS = threading.local()
+
+
+@contextmanager
+def _exec_reservation():
+    """HTTP 处理线程用它把预算一直持有到响应写完;内部调用者无外层时自建一个。"""
+    outer = getattr(_EXEC_TLS, "res", None)
+    if outer is not None:
+        yield outer
+        return
+    res = _ExecReservation()
+    _EXEC_TLS.res = res
     try:
-        s.connect(vsock_uds)
-        # Firecracker vsock 握手：CONNECT <guest_port>\n → "OK <host_port>\n"
-        s.sendall(f"CONNECT {port}\n".encode())
-        ack = b""
-        while b"\n" not in ack:
-            chunk = s.recv(64)
-            if not chunk:
-                raise RuntimeError("vsock handshake: no ACK from firecracker")
-            ack += chunk
-        if not ack.startswith(b"OK"):
-            raise RuntimeError(f"vsock handshake failed: {ack!r}")
-        # 发请求（一行 JSON）
-        s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
-        # 收响应（一行 JSON）
-        resp = b""
-        while b"\n" not in resp:
-            chunk = s.recv(65536)
-            if not chunk:
+        yield res
+    finally:
+        _EXEC_TLS.res = None
+        res.release()
+
+
+# 合法 exec 回包去掉所有 JSON 字符串后,只剩 {"":0,"":"","":""} 这种极小骨架。
+_MAX_REPLY_SKELETON = 256
+_MAX_REPLY_STRINGS = 16
+
+
+def _is_flat_object(line) -> bool:
+    """线性扫描(只用 bytes.find,不用正则:转义密集输入会让 re 占数百 MB 或二次回溯):
+    去掉所有 JSON 字符串后只剩一个 { 的极小骨架,才是扁平对象。"""
+    n = len(line)
+    pos = 0
+    skeleton = b""
+    nstr = 0
+    while True:
+        q = line.find(b'"', pos)
+        end = n if q < 0 else q
+        if end - pos + len(skeleton) > _MAX_REPLY_SKELETON:
+            return False
+        skeleton += bytes(line[pos:end])
+        if q < 0:
+            break
+        nstr += 1
+        if nstr > _MAX_REPLY_STRINGS:
+            return False
+        i = q + 1
+        while True:
+            j = line.find(b'"', i)
+            if j < 0:
+                return False
+            k = j
+            while k > i and line[k - 1] == 92:
+                k -= 1
+            if (j - k) % 2 == 0:
                 break
-            resp += chunk
-        line = resp.split(b"\n", 1)[0]
-        data = json.loads(line.decode(errors="replace"))
-        return {"rc": data.get("rc", -1),
-                "stdout": data.get("stdout", ""),
-                "stderr": data.get("stderr", "")}
+            i = j + 1
+        pos = j + 1
+    return skeleton.count(b"{") == 1 and b"[" not in skeleton
+
+
+def _parse_exec_reply(line) -> dict:
+    """在分配任何容器/大对象前强制回包为扁平标量 {rc:int, stdout:str, stderr:str}。"""
+    if not _is_flat_object(line):
+        raise ExecReplyInvalid("guest exec reply is not a flat JSON object")
+    try:
+        data = json.loads(bytes(line).decode(errors="replace"))
+    except ValueError:
+        raise ExecReplyInvalid("guest exec reply is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise ExecReplyInvalid("guest exec reply is not a JSON object")
+    rc = data.get("rc", -1)
+    out = data.get("stdout", "")
+    err = data.get("stderr", "")
+    if (not isinstance(rc, int) or isinstance(rc, bool)
+            or not isinstance(out, str) or not isinstance(err, str)):
+        raise ExecReplyInvalid("guest exec reply has wrong field types")
+    return {"rc": rc, "stdout": out, "stderr": err}
+
+
+def _escaped_json_len(text: str) -> int:
+    """json.dumps(text, ensure_ascii=False).encode() 的字节数,不分配序列化后的整串。"""
+    n = len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
+    n += text.count('"') + text.count("\\")
+    for c in "\n\r\t\b\f":
+        n += text.count(c)
+    other = sum(text.count(chr(i)) for i in range(32) if chr(i) not in "\n\r\t\b\f")
+    return n + 5 * other + 2
+
+
+def _finalize_exec_result(result: dict) -> dict:
+    """归一化并按"实际要发出的字节数"复核上限,先算大小再决定是否分配:
+    孤立代理字符 → ?(否则 _send 编码抛错,而命令已执行);非法 UTF-8/控制字符转义可能让
+    序列化后比 guest 原始行更大。非 ASCII 的归一化/计数会有临时拷贝,先向预算预留。"""
+    out, err = result["stdout"], result["stderr"]
+    # 字符数 ≤ 序列化字节数:明显超限的直接拒,不做任何拷贝
+    if len(out) + len(err) > MAX_EXEC_OUTPUT_BYTES:
+        raise ExecOutputTooLarge(_exec_too_large_msg())
+    with _exec_reservation() as res:
+        temp = res.add(len(out) + len(err))
+        try:
+            for k in ("stdout", "stderr"):
+                if not result[k].isascii():
+                    result[k] = result[k].encode("utf-8", "replace").decode("utf-8")
+            wire = 64 + _escaped_json_len(result["stdout"]) + _escaped_json_len(result["stderr"])
+        finally:
+            res.give_back(temp)
+    if wire > MAX_EXEC_OUTPUT_BYTES:
+        raise ExecOutputTooLarge(_exec_too_large_msg())
+    return result
+
+
+def _run_bounded(argv: list[str], timeout: float, max_bytes: int):
+    """subprocess.run(capture_output, text) 的有界版本:stdout+stderr 合计 ≤ max_bytes、
+    总耗时 ≤ timeout(墙钟);超限即 kill 子进程并抛 ExecOutputTooLarge / ExecDeadlineExceeded。"""
+    import selectors
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    sel = None
+    reserved = 0
+    try:
+        bufs = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+        total = 0
+        sel = selectors.DefaultSelector()
+        for f in bufs:
+            sel.register(f, selectors.EVENT_READ)
+        with _exec_reservation() as res:
+            try:
+                while sel.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ExecDeadlineExceeded(f"exec exceeded {int(timeout)}s deadline")
+                    for key, _ in sel.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            sel.unregister(key.fileobj)
+                            continue
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ExecOutputTooLarge(_exec_too_large_msg())
+                        # 解码 + 换行归一化 + 转义的临时拷贝比 vsock 路径多,按 2 倍计
+                        reserved += res.add(len(chunk) * 2)
+                        bufs[key.fileobj] += chunk
+                proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise ExecDeadlineExceeded(f"exec exceeded {int(timeout)}s deadline") from None
+            except BaseException:
+                res.give_back(reserved)  # 失败不占预算;成功则持有到响应写完
+                raise
+    finally:
+        if sel is not None:
+            sel.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+
+    def _text(b: bytearray) -> str:
+        # 与 subprocess text=True 一致:universal newlines(\r\n、\r → \n)
+        return b.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+    return subprocess.CompletedProcess(
+        argv, proc.returncode, _text(bufs[proc.stdout]), _text(bufs[proc.stderr]))
+
+
+def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222,
+                deadline: float | None = None, setup_deadline: float | None = None,
+                max_reply_bytes: int | None = None) -> dict:
+    """通过 Firecracker vsock UDS 把命令发给 guest 的 vsock-exec-agent。
+
+    deadline:单调时钟绝对截止时间(op_exec 跨重试共用);缺省 = 现在 + timeout。
+    连接/握手/发送阶段失败抛 ExecNotDispatched(可重试);请求发出后的失败一律不可重试。
+    建链阶段另有更短的上限(VSOCK_SETUP_TIMEOUT_S / setup_deadline),超时算"未发出"而不是整体超时。
+    max_reply_bytes:内部探针(NET_OK 之类的小标记)用,回包硬上限很小,不占全局预算,
+    调用方在返回后立即消费、不长期持有 guest 输出。
+    """
+    now = time.monotonic()
+    if deadline is None:
+        deadline = now + timeout
+    setup_until = min(deadline, now + VSOCK_SETUP_TIMEOUT_S)
+    if setup_deadline is not None:
+        setup_until = min(setup_until, setup_deadline)
+    cap = MAX_EXEC_OUTPUT_BYTES if max_reply_bytes is None else min(max_reply_bytes, MAX_EXEC_OUTPUT_BYTES)
+
+    def _remaining() -> float:
+        r = deadline - time.monotonic()
+        if r <= 0:
+            raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline")
+        return r
+
+    def _setup_remaining() -> float:
+        _remaining()  # 整体 deadline 优先
+        r = setup_until - time.monotonic()
+        if r <= 0:
+            raise ExecNotDispatched("vsock setup timed out")
+        return r
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # ---- 请求发出前:任何失败都证明命令没跑过 ----
+        try:
+            s.settimeout(_setup_remaining())
+            s.connect(vsock_uds)
+            # Firecracker vsock 握手：CONNECT <guest_port>\n → "OK <host_port>\n"
+            s.sendall(f"CONNECT {port}\n".encode())
+            ack = b""
+            while b"\n" not in ack:
+                s.settimeout(_setup_remaining())
+                chunk = s.recv(64)
+                if not chunk:
+                    raise RuntimeError("vsock handshake: no ACK from firecracker")
+                ack += chunk
+                if len(ack) > 256:
+                    raise RuntimeError("vsock handshake: oversized ACK")
+            if not ack.startswith(b"OK"):
+                raise RuntimeError(f"vsock handshake failed: {ack!r}")
+            # 发请求（一行 JSON）
+            s.settimeout(_setup_remaining())
+            s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
+        except (ExecDeadlineExceeded, ExecNotDispatched):
+            raise
+        except socket.timeout:
+            if time.monotonic() >= deadline:
+                raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
+            raise ExecNotDispatched("vsock setup timed out") from None
+        except (OSError, RuntimeError) as e:
+            raise ExecNotDispatched(str(e)) from e
+
+        # ---- 请求已发出:命令可能已执行,以下失败都不可重试 ----
+        # 收响应（一行 JSON）。读取有界:总字节 ≤ MAX_EXEC_OUTPUT_BYTES,总耗时 ≤ deadline(墙钟),
+        # 内存计入全局预算;只在新到的 chunk 里找换行,不重复扫描整个缓冲。
+        buf = bytearray()
+        reserved = 0
+        with (_exec_reservation() if max_reply_bytes is None else nullcontext(None)) as res:
+            try:
+                while True:
+                    s.settimeout(_remaining())
+                    try:
+                        chunk = s.recv(65536)
+                    except socket.timeout:
+                        raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
+                    except OSError as e:
+                        raise ExecReplyInvalid(f"vsock read failed: {e}") from e
+                    if not chunk:
+                        break
+                    nl = chunk.find(b"\n")
+                    piece = chunk if nl < 0 else chunk[:nl]
+                    if len(buf) + len(piece) > cap:
+                        raise ExecOutputTooLarge(
+                            _exec_too_large_msg() if max_reply_bytes is None
+                            else f"internal probe reply exceeded {cap} bytes")
+                    if res is not None:
+                        reserved += res.add(len(piece))
+                    buf += piece
+                    if nl >= 0:
+                        break
+                if not buf:
+                    raise ExecReplyInvalid("guest exec agent closed without a reply")
+                return _parse_exec_reply(buf)
+            except BaseException:
+                if res is not None:
+                    res.give_back(reserved)  # 失败不占预算;成功则持有到响应写完
+                raise
     finally:
         s.close()
 
@@ -4888,8 +5219,9 @@ class Handler(BaseHTTPRequestHandler):
                             return self._send(200, self._run_vm_operation(
                                 "resume", lambda: op_resume(body)))
                         if path == "/vm/exec":
-                            return self._send(200, self._run_vm_operation(
-                                "exec", lambda: op_exec(body)))
+                            with _exec_reservation():  # 回包内存预算持有到响应写完
+                                return self._send(200, self._run_vm_operation(
+                                    "exec", lambda: op_exec(body)))
                         if path == "/vm/checkpoint":
                             return self._send(200, self._run_vm_operation(
                                 "checkpoint", lambda: op_checkpoint(body)))
@@ -4923,6 +5255,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send(409, {"error": str(e), "reason": "vcpu_capacity_exceeded"})
         except RequestValidationError as e:
             self._deny(400, e.reason, kind="invalid_request", field=e.field)
+        except ExecOutputTooLarge as e:
+            self._send(413, {"error": str(e), "reason": "exec_output_too_large"})
+        except ExecDeadlineExceeded as e:
+            self._send(504, {"error": str(e), "reason": "exec_deadline_exceeded"})
+        except ExecReplyInvalid as e:
+            self._send(502, {"error": str(e), "reason": "exec_reply_invalid"})
+        except ExecReplyBudgetExceeded as e:
+            self._send(503, {"error": str(e), "reason": "exec_reply_budget_exhausted"})
         except KeyError:
             self._send(404, {"error": "not found"})
         except Exception as e:

@@ -1273,6 +1273,9 @@ resource "kubernetes_daemon_set_v1" "node_agent" {
           # 每个 guest 的 MemoryMax 由宿主 runtime 按 mem_mib 单独设置。
           resources {
             requests = { cpu = "100m", memory = "256Mi" }
+            # 内存上限:防止被敌对 guest 的 exec 回包等输入撑爆宿主(finding #6)。
+            # exec 回包已有 MAX_EXEC_OUTPUT_BYTES(16MiB)硬上限;2Gi 为宽松上限,仅防失控,不是容量规划值。
+            limits = { memory = "2Gi" }
           }
           readiness_probe {
             http_get {
