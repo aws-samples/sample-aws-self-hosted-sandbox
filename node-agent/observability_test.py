@@ -842,6 +842,100 @@ class TestNodeAgentObservability(unittest.TestCase):
                                     "fctap79", 1, 256, "", {})
         self.assertEqual(stopped, ["f6000001"])
 
+    def test_same_id_create_retry_clears_stale_vsock_socket(self):
+        # First attempt: VMM bound v.sock then died / create failed after
+        # PUT /vsock. The retry must clear the leftover before PUT /vsock.
+        sandbox = pathlib.Path(self.tmp.name) / "f8000001"
+        sandbox.mkdir()
+        stale = sandbox / "v.sock"
+        stale.write_text("stale-socket")
+        seen = []
+
+        def fake_fc(sock, method, path, body=None, **kwargs):
+            if path == "/vsock":
+                seen.append(stale.exists())
+                if stale.exists():
+                    raise RuntimeError("EADDRINUSE")
+                stale.write_text("bound")
+            return {}
+
+        with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"), \
+             patch.object(self.main, "_runtime_status",
+                          return_value={"active": False}), \
+             patch.object(self.main, "_launch_vmm",
+                          return_value=(99, str(sandbox / "api.sock"), "u")), \
+             patch.object(self.main, "_wait_sock", return_value=True), \
+             patch.object(self.main, "_prepin_vmm"), \
+             patch.object(self.main, "_pin_vcpu_threads"), \
+             patch.object(self.main, "_fc", side_effect=fake_fc):
+            self.main._start_fc("f8000001", str(sandbox / "rootfs.ext4"),
+                                "fctap80", 1, 256, "", {})
+        self.assertEqual(seen, [False])
+
+    def test_stale_vsock_clear_requires_confirmed_stopped_runtime(self):
+        sandbox = pathlib.Path(self.tmp.name) / "f8000002"
+        sandbox.mkdir()
+        stale = sandbox / "v.sock"
+        stale.write_text("live")
+        other = sandbox / "api.sock"
+        other.write_text("keep")
+        with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"):
+            # active runtime, unavailable status, missing key: all refuse.
+            for status in ({"active": True}, {}):
+                with patch.object(self.main, "_runtime_status",
+                                  return_value=status):
+                    with self.assertRaisesRegex(RuntimeError, "not confirmed"):
+                        self.main._clear_stale_vsock_socket("f8000002")
+                self.assertTrue(stale.exists())
+            with patch.object(self.main, "_runtime_status",
+                              side_effect=RuntimeError("host unavailable")):
+                with self.assertRaises(RuntimeError):
+                    self.main._clear_stale_vsock_socket("f8000002")
+            self.assertTrue(stale.exists())
+            # tracked VM: refuse.
+            self.main._VMS["f8000002"] = {"state": "running"}
+            try:
+                with patch.object(self.main, "_runtime_status",
+                                  return_value={"active": False}):
+                    with self.assertRaisesRegex(RuntimeError, "tracked"):
+                        self.main._clear_stale_vsock_socket("f8000002")
+            finally:
+                self.main._VMS.pop("f8000002", None)
+            self.assertTrue(stale.exists())
+            # explicit stopped: only v.sock is removed.
+            with patch.object(self.main, "_runtime_status",
+                              return_value={"active": False}):
+                self.main._clear_stale_vsock_socket("f8000002")
+        self.assertFalse(stale.exists())
+        self.assertTrue(other.exists())
+
+    def test_stale_vsock_clear_serializes_with_id_lifecycle(self):
+        sandbox = pathlib.Path(self.tmp.name) / "f8000003"
+        sandbox.mkdir()
+        (sandbox / "v.sock").write_text("x")
+        entered = threading.Event()
+        finished = threading.Event()
+
+        def worker():
+            entered.set()
+            with patch.object(self.main, "_runtime_status",
+                              return_value={"active": False}):
+                self.main._clear_stale_vsock_socket("f8000003")
+            finished.set()
+
+        with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"):
+            with self.main._vm_operation_lock("f8000003"), \
+                 self.main._vm_lifecycle("f8000003"):
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                entered.wait(5)
+                time.sleep(0.3)
+                self.assertFalse(finished.is_set())
+                self.assertTrue((sandbox / "v.sock").exists())
+            thread.join(5)
+        self.assertTrue(finished.is_set())
+        self.assertFalse((sandbox / "v.sock").exists())
+
     def test_incompatible_firecracker_blocks_launch(self):
         self.main._FC_COMPAT_CACHE["ok_until"] = 0.0
         try:

@@ -1332,6 +1332,35 @@ def _stop_vmm(sandbox_id: str, vm: dict) -> None:
 
 # ---------- Firecracker 启动 ----------
 
+def _clear_stale_vsock_socket(sandbox_id: str) -> None:
+    """清掉上一次(已停止的)VMM 遗留在 {SBX_BASE}/{id}/v.sock 的 UDS。
+
+    vsock 现在是必需设备(Continuum #3):VMM 在 PUT /vsock 之后退出会把 socket 文件
+    留在状态目录里,同 ID 的创建重试就会卡在 EADDRINUSE。只删这一个固定的 per-ID 路径,
+    且只在确认该 ID 的运行时已明确停止后才删;与该 ID 的 create/destroy/resume 共用
+    同一对生命周期锁(均可重入),不会和它们交错。无法确认(状态不可得、仍 active、仍被
+    跟踪)一律拒绝而不是猜测。
+    """
+    sid = _validated_vmm_id(sandbox_id)
+    with _vm_operation_lock(sid), _vm_lifecycle(sid):
+        with _LOCK:
+            tracked = sid in _VMS
+        if tracked:
+            raise RuntimeError(f"sandbox {sid} is tracked; refusing to clear vsock socket")
+        if VMM_LAUNCH_MODE == "host-systemd":
+            status = _runtime_status(sid, strict=True)
+            if status.get("active") is not False:
+                raise RuntimeError(
+                    f"sandbox {sid} runtime is not confirmed stopped; "
+                    "refusing to clear vsock socket"
+                )
+        elif _legacy_vmm_pid(f"{SBX_BASE}/{sid}/api.sock"):
+            raise RuntimeError(f"sandbox {sid} VMM is still running")
+        path = f"{SBX_BASE}/{sid}/v.sock"
+        if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
+            os.remove(path)
+
+
 def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
                mem_mib: int, kernel: str, env: dict,
                guest_ip: str = "", host_ip: str = "",
@@ -1344,6 +1373,8 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
         raise RuntimeError(JUICEFS_UNSUPPORTED_MSG)
     d    = f"{SBX_BASE}/{sandbox_id}"
     os.makedirs(d, exist_ok=True)
+    # 同 ID 重试:先清上次遗留的 v.sock,否则必需的 PUT /vsock 会 EADDRINUSE。
+    _clear_stale_vsock_socket(sandbox_id)
     pid, sock, runtime_unit = _launch_vmm(
         sandbox_id,
         "api.sock",
