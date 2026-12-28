@@ -5,11 +5,21 @@
 #   - rootfs 内装 juicefs 客户端 + fuse
 #   - sbxinit 改为: 配网 → juicefs mount /persist(连共享 Redis + S3) →
 #     overlay 合并(lower=只读基础根 / upper=/persist/upper) → pivot_root → sshd + 心跳
-#   - guest 通过内核 cmdline 读 JFS_REDIS / JFS_BUCKET / JFS_NAME / AWS 凭据(node-agent 注入)
+#   - guest 通过内核 cmdline 读 JFS_REDIS / JFS_BUCKET / JFS_NAME / AWS 凭据
+#     (node-agent 已不再注入这些,见下方「已停用」)
 #
 # 产出 overlay-rootfs.tar.gz 上传 S3,供节点拉取。
 # 用法: bash scripts/build-overlay-rootfs.sh <s3-bucket>
 set -euo pipefail
+
+# 已停用(Continuum #2 / CWE-653):该 rootfs 的 guest 内 juicefs mount 需要把共享元数据
+# URL/桶/凭据经内核 cmdline 交给 guest;cmdline 会被串口控制台与 vmm.log 回显,且共享
+# 元数据对所有租户可读写。node-agent 不再下发任何 JuiceFS 参数,在有宿主侧按租户挂载的
+# 实现前此脚本不可用。SBX_ALLOW_UNSAFE_OVERLAY=1 仅供隔离的单租户实验环境。
+if [ "${SBX_ALLOW_UNSAFE_OVERLAY:-}" != "1" ]; then
+  echo "build-overlay-rootfs.sh 已停用:见 docs/deploy.md「JuiceFS 安全配置」" >&2
+  exit 1
+fi
 
 S3_BUCKET="${1:?usage: build-overlay-rootfs.sh <s3-bucket>}"
 REGION="${AWS_REGION:-us-east-1}"

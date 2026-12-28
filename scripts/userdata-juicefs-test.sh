@@ -54,19 +54,7 @@ ip link set eth0 up 2>/dev/null || true
 ip route add default via 172.18.1.1 2>/dev/null || true
 echo "nameserver 8.8.8.8" > /etc/resolv.conf
 
-# JuiceFS workspace 挂载（boot_args 注入 JFS_REDIS/JFS_BUCKET）
-if [ -n "${JFS_REDIS:-}" ] && [ -n "${JFS_BUCKET:-}" ]; then
-  JFS_NAME="${JFS_NAME:-sbxfs}"
-  AWS_REGION="${AWS_REGION:-us-east-1}"
-  juicefs format --storage s3 \
-    --bucket "https://${JFS_BUCKET}.s3.${AWS_REGION}.amazonaws.com" \
-    "${JFS_REDIS}" "${JFS_NAME}" 2>/dev/null || true
-  mkdir -p /workspace /var/jfscache
-  juicefs mount "${JFS_REDIS}" /workspace \
-    --writeback --cache-dir /var/jfscache \
-    --cache-size 10240 --buffer-size 1024 -d 2>/dev/null \
-    || echo "[sbxinit] JuiceFS mount failed, no /workspace"
-fi
+# JuiceFS: guest 内不再挂载(共享元数据/口令不能进 guest,见 docs/deploy.md)。
 
 echo "[sbxinit] ready"
 exec /bin/bash

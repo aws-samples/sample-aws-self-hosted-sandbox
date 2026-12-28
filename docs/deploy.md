@@ -576,6 +576,29 @@ curl -s "$BASE/sandboxes/$SID/files?path=/root/t.txt" -H "Authorization: Bearer 
 
 ---
 
+## Step 6.6: JuiceFS workspace（可选，默认关闭；当前不可启用）
+
+guest 内是租户完全可控的 root，租户之间互不信任。旧实现把共享的 JuiceFS 元数据引擎（Redis）URL、S3 桶、文件系统名放进每个 guest 的内核 cmdline，任意租户都能读写、删除所有租户的 workspace 及其元数据（Continuum #2 / CWE-653）。内核 cmdline 还会被串口控制台和宿主 `vmm.log` 回显，所以口令也不能放进去。
+
+**采取的修复（fail-closed 的最小安全方案）**：
+
+- node-agent 不再向 guest 注入任何 JuiceFS 地址、桶、口令或 AWS 凭据；`JUICEFS_REDIS_ADDR` / `JUICEFS_BUCKET` 不再被读取。
+- `JUICEFS_ENABLED=true` 时 node-agent 启动自检失败并退出（`_start_fc` 也会拒绝拉起 guest）。启用 JuiceFS 前必须先有「宿主侧按租户挂载」的实现。
+- `terraform/stage2-control-plane/juicefs.tf`（`enable_juicefs=true`，默认 false）只创建基础设施：Redis 开启 TLS 和 AUTH（`auth_token_update_strategy = "SET"`，存量无口令的组也会立即拒绝匿名访问），没有任何入站来源（`ingress = []`）。不再创建 `juicefs-config` ConfigMap。口令只通过敏感 output `juicefs_redis_auth_token` 提供给宿主侧工具。
+- `scripts/setup-host.sh` 与 `scripts/userdata-juicefs-test.sh` 生成的 guest init 不再挂载 JuiceFS；`scripts/build-overlay-rootfs.sh`（guest 内 overlay + JuiceFS）默认拒绝运行，仅 `SBX_ALLOW_UNSAFE_OVERLAY=1` 时可用于隔离的单租户实验环境。
+
+**限制**：目前 JuiceFS workspace 不可用于多租户。不要放行 sandbox 节点网段或整个 VPC 访问共享 Redis：guest 流量经 NAT 使用节点 IP，安全组区分不了 guest 与宿主。Terraform 显式设置 `ingress = []`，升级时会撤销旧的 VPC 全网段 6379 规则（省略该属性会保留存量规则）。需要宿主侧访问时另建只允许 provisioner 自身安全组的入站规则。
+
+**升级前置条件（此前启用过 JuiceFS 的部署，必须在 node-agent 升级并服务租户前完成）**：旧版本把共享地址和口令放进了 guest 内核 cmdline 和内存，所以：
+
+1. 排空或替换所有旧 VM（包括 pod 替换后会被自恢复重新接管的 VM）。
+2. 删除或隔离所有旧的内存模板与快照（`SBX_BASE` 下的模板目录、各沙盒的 `snap/`、S3 归档），不要再 resume 或从模板克隆。
+3. 轮换共享 Redis 的 AUTH 口令（或重建 Redis），撤销或轮换旧 S3 桶的访问，并清理节点上的 JuiceFS 缓存目录。
+4. 从 node-agent 环境中移除 `JUICEFS_REDIS_ADDR`、`JUICEFS_BUCKET`，并设置 `JUICEFS_LEGACY_CLEANUP_ACK=1`。仍带有这两个变量且没有 ACK 时 node-agent 拒绝启动。
+
+**后续要安全启用，至少需要**：每个租户独立的 Redis 元数据引擎和独立 S3 前缀（Redis ACL 无法按 DB 号隔离）；由控制面在放置沙盒前按已认证租户同步创建卷并记录租户到卷的绑定；卷在宿主上挂载，只把该沙盒的子目录通过 virtio-blk/virtio-fs 交给 guest（口令不进入 guest、cmdline 和日志）；每个沙盒使用独立的 overlay upper/work 目录；有卷的沙盒不进 warm pool 和模板路径，快照需带卷归属元数据并在恢复时校验。
+
+---
 
 ## Step 8: 配置 DNS（可选，POC 跳过）
 

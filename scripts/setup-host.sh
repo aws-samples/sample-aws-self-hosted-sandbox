@@ -92,27 +92,8 @@ ip link set eth0 up
 ip route add default via 172.16.0.1
 echo "nameserver 8.8.8.8" > /etc/resolv.conf
 
-# JuiceFS workspace 挂载（方案 B）
-# JFS_REDIS / JFS_BUCKET / JFS_NAME / AWS_REGION 由 node-agent 通过 boot_args 注入
-if [ -n "${JFS_REDIS:-}" ] && [ -n "${JFS_BUCKET:-}" ]; then
-  JFS_NAME="${JFS_NAME:-sbxfs}"
-  AWS_REGION="${AWS_REGION:-us-east-1}"
-
-  # 首次：格式化文件系统（已格式化时幂等跳过）
-  juicefs format \
-    --storage s3 \
-    --bucket "https://${JFS_BUCKET}.s3.${AWS_REGION}.amazonaws.com" \
-    "${JFS_REDIS}" "${JFS_NAME}" 2>/dev/null || true
-
-  # 挂载 /workspace（writeback + 本地缓存加速小文件写）
-  mkdir -p /workspace /var/jfscache
-  juicefs mount "${JFS_REDIS}" /workspace \
-    --writeback \
-    --cache-dir /var/jfscache \
-    --cache-size 10240 \
-    --buffer-size 1024 \
-    -d 2>/dev/null || echo "[sbxinit] JuiceFS mount failed, continuing without workspace"
-fi
+# JuiceFS: guest 内不再挂载。共享元数据/桶/口令不能下发给 guest(Continuum #2 / CWE-653),
+# 见 docs/deploy.md「JuiceFS 安全配置」。
 
 echo "[sbxinit] ready"
 exec /bin/bash
@@ -128,7 +109,7 @@ RUN apt-get update && apt-get install -y \
 RUN npm install -g @anthropic-ai/claude-code
 # JuiceFS 客户端(供 guest 内挂 /workspace);失败不阻断镜像构建
 RUN curl -sSL https://d.juicefs.com/install | sh - || echo "juicefs install skipped"
-# sbxinit：网络初始化 + 可选 JuiceFS 挂载（JFS_REDIS/JFS_BUCKET 由 boot_args 注入）
+# sbxinit：网络初始化
 COPY sbxinit /sbin/sbxinit
 RUN chmod +x /sbin/sbxinit
 DOCKER

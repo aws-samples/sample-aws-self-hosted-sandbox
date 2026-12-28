@@ -302,10 +302,31 @@ _NODE_RECOVERY_IDENTITY_LOCK = threading.Lock()
 
 # ---------- JuiceFS 配置（方案 B：workspace 在 S3，快照不含磁盘）----------
 JUICEFS_ENABLED    = os.environ.get("JUICEFS_ENABLED", "false").lower() == "true"
-JUICEFS_BUCKET     = os.environ.get("JUICEFS_BUCKET", "")
-JUICEFS_REDIS_ADDR = os.environ.get("JUICEFS_REDIS_ADDR", "")
 JUICEFS_MOUNT_POINT = "/workspace"                # guest 内挂载点（固定）
-JUICEFS_FS_NAME    = "sbxfs"                      # JuiceFS 文件系统名（全局唯一）
+# 隔离(Continuum #2 / CWE-653):guest 内 root 完全可控、租户互不信任。
+# 旧实现把共享的 Redis 元数据 URL / 桶 / 文件系统名放进每个 guest 的内核 cmdline,
+# 任一租户即可读写全部租户的 workspace。cmdline 还会被串口控制台与 vmm.log 回显,
+# 所以任何 JuiceFS 地址/口令都不能再经 cmdline 或 guest 内部传递。
+# 目前没有「宿主侧按租户挂载」的实现,因此 JUICEFS_ENABLED=true 时 node-agent
+# fail-closed:拒绝启动,且 _start_fc 也拒绝拉起 guest。旧的 JUICEFS_REDIS_ADDR /
+# JUICEFS_BUCKET 不再被读取。安全配置与限制见 docs/deploy.md「JuiceFS 安全配置」。
+# 升级前启用过 JuiceFS 的部署(设置过旧的 JUICEFS_REDIS_ADDR/JUICEFS_BUCKET)可能还留有:
+# 带共享地址/口令的运行中 VM、内存快照、模板(cmdline 与内存里有明文)以及已缓存的
+# workspace 数据。node-agent 不读这两个变量,但看到它们就拒绝启动,直到运维确认
+# 清理完成并设置 JUICEFS_LEGACY_CLEANUP_ACK=1(清理清单见 docs/deploy.md Step 6.6)。
+JUICEFS_LEGACY_ENV = tuple(
+    n for n in ("JUICEFS_REDIS_ADDR", "JUICEFS_BUCKET") if os.environ.get(n)
+)
+JUICEFS_LEGACY_ACK = os.environ.get("JUICEFS_LEGACY_CLEANUP_ACK", "") == "1"
+JUICEFS_LEGACY_MSG = (
+    "检测到旧的 JuiceFS 共享配置环境变量(" + ",".join(JUICEFS_LEGACY_ENV) + "):升级前必须先"
+    "排空/替换旧 VM、删除旧模板与快照、轮换旧 Redis 口令并撤销旧 S3 访问,"
+    "完成后设置 JUICEFS_LEGACY_CLEANUP_ACK=1 并移除这些变量"
+)
+JUICEFS_UNSUPPORTED_MSG = (
+    "JUICEFS_ENABLED=true 不受支持:共享 JuiceFS 元数据/桶不能下发给 guest"
+    "(CWE-653);需要宿主侧按租户挂载的实现后才能启用"
+)
 
 # 进程内运行时表:id → {pid, sock, tap, ip, state}
 # 重启后靠控制面重新 reconcile;这里只是操作句柄缓存。
@@ -1202,6 +1223,8 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
     启动 Firecracker，返回 (pid, api_sock, runtime_unit)。
     生产模式由宿主 systemd + jailer 提供独立 cgroup/chroot。
     """
+    if JUICEFS_ENABLED:
+        raise RuntimeError(JUICEFS_UNSUPPORTED_MSG)
     d    = f"{SBX_BASE}/{sandbox_id}"
     os.makedirs(d, exist_ok=True)
     pid, sock, runtime_unit = _launch_vmm(
@@ -1221,29 +1244,17 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
 
     try:
         _prepin_vmm(sandbox_id, pid, cpu)
-        # 配置 VM（JuiceFS 模式：通过 boot_args 把 Redis/S3 地址注入 guest init）
+        # 配置 VM。boot_args 只含网络参数,绝不放任何凭据/共享基础设施地址(见 JUICEFS_UNSUPPORTED_MSG)。
         # 里程碑 B: 注入 guest 网络(SBX_IP/SBX_GW),让 init 配成 node-agent 期望的
         # 172.18.{tap_idx}.2,从而宿主能 SSH 到 guest 做 exec。
         net_args = (
             f"SBX_IP={guest_ip} SBX_GW={host_ip} "
             if guest_ip and host_ip else ""
         )
-        if JUICEFS_ENABLED and JUICEFS_REDIS_ADDR and JUICEFS_BUCKET:
-            jfs_env = (
-                f"JFS_REDIS={JUICEFS_REDIS_ADDR} "
-                f"JFS_BUCKET={JUICEFS_BUCKET} "
-                f"JFS_NAME={JUICEFS_FS_NAME} "
-                f"AWS_REGION={AWS_REGION} "
-            )
-            boot_args = (
-                "console=ttyS0 reboot=k panic=1 pci=off "
-                f"init=/sbin/sbxinit {net_args}{jfs_env}"
-            )
-        else:
-            boot_args = (
-                "console=ttyS0 reboot=k panic=1 pci=off "
-                f"init=/sbin/sbxinit {net_args}"
-            )
+        boot_args = (
+            "console=ttyS0 reboot=k panic=1 pci=off "
+            f"init=/sbin/sbxinit {net_args}"
+        )
 
         _fc(sock, "PUT", "/boot-source", {
             "kernel_image_path": kernel,
@@ -4960,6 +4971,10 @@ def _startup_security_checks() -> None:
             problems.append(f"{name} 不是合法的 CIDR 列表: {value!r}")
     if not ALLOWED_CALLER_CIDR.strip():
         problems.append("ALLOWED_CALLER_CIDR 为空 —— 设为控制面 Pod 所在网段(空值将拒绝全部调用)")
+    if JUICEFS_ENABLED:
+        problems.append(JUICEFS_UNSUPPORTED_MSG)
+    if JUICEFS_LEGACY_ENV and not JUICEFS_LEGACY_ACK:
+        problems.append(JUICEFS_LEGACY_MSG)
     if _listen_host() in ("0.0.0.0", "::", ""):
         problems.append("NODE_AGENT_LISTEN_HOST 不能是通配地址,设为节点管理网卡 IP")
     if problems:
