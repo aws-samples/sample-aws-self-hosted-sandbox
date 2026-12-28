@@ -74,7 +74,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     `MAX_EXEC_OUTPUT_BYTES`（默认 16MiB），总耗时不超过请求的 `timeout`（默认 60s，墙钟）；
     node-agent 分别返回 413 `exec_output_too_large` / 504 `exec_deadline_exceeded`
     （经控制面 API 表现为 500）。控制面读取 node-agent 回包的上限为
-    `MAX_NODE_AGENT_RESPONSE_BYTES`（默认 64MiB），调大前者时须保证后者仍更大（含 JSON 封装余量）。
+    `MAX_NODE_AGENT_RESPONSE_BYTES`（默认 128MiB），调大前者时须保证后者仍为其数倍（SSH 兜底输出中的控制字符经 JSON 编码最多膨胀至 6 倍，另有封装开销）。
     stage2 的 node-agent DaemonSet 内存 limit 为 `2Gi`。
 
 ---

@@ -29,9 +29,9 @@ from sandbox_api.driver import Capabilities, SandboxSpec, UnsupportedOperation
 # node-agent 监听端口(DaemonSet hostNetwork 模式)
 NODE_AGENT_PORT = int(os.environ.get("NODE_AGENT_PORT", "8002"))
 # 读取 node-agent 回包的字节上限(有界读取,防止被撑爆控制面内存)。须大于 node-agent 的
-# MAX_EXEC_OUTPUT_BYTES(默认 16MiB),留出 JSON 封装余量。
+# MAX_EXEC_OUTPUT_BYTES(默认 16MiB)的数倍:SSH 兜底输出里的控制字符经 json.dumps 会膨胀至 6 倍。
 MAX_NODE_AGENT_RESPONSE_BYTES = int(
-    os.environ.get("MAX_NODE_AGENT_RESPONSE_BYTES", str(64 * 1024 * 1024)))
+    os.environ.get("MAX_NODE_AGENT_RESPONSE_BYTES", str(128 * 1024 * 1024)))
 KERNEL_PATH     = os.environ.get("FC_KERNEL_PATH", "/opt/sbx/vmlinux")
 S3_BUCKET       = os.environ.get("SNAPSHOT_S3_BUCKET", "")
 # 快照持久化目标(可选开关)。默认把快照上传 S3 作为权威副本:节点/状态卷丢失后仍可

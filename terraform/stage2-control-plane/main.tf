@@ -1274,7 +1274,7 @@ resource "kubernetes_daemon_set_v1" "node_agent" {
           resources {
             requests = { cpu = "100m", memory = "256Mi" }
             # 内存上限:防止被敌对 guest 的 exec 回包等输入撑爆宿主(finding #6)。
-            # exec 回包已有 MAX_EXEC_OUTPUT_BYTES(16MiB)硬上限,2Gi 留足并发 exec / 快照 / 反代余量。
+            # exec 回包已有 MAX_EXEC_OUTPUT_BYTES(16MiB)硬上限;2Gi 为宽松上限,仅防失控,不是容量规划值。
             limits = { memory = "2Gi" }
           }
           readiness_probe {
