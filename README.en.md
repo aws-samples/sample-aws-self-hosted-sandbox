@@ -303,6 +303,8 @@ curl "$BASE_URL/sandboxes/{id}/wait?state=running&timeout=30"
 
 # Execute command
 curl -s $BASE_URL/sandboxes/{id}/exec -X POST -d '{"cmd":"echo hello"}'
+# Limits: stdout+stderr ≤16MiB by default (node-agent env MAX_EXEC_OUTPUT_BYTES), total run time ≤60s;
+# exceeding either returns an error, and the command is not retried or re-run.
 
 # Suspend (snapshot + free memory)
 curl -s -X POST $BASE_URL/sandboxes/{id}/suspend
@@ -593,8 +595,10 @@ python3 node-agent/observability_test.py
 python3 node-agent/reclaim_test.py
 python3 node-agent/balloon_test.py
 python3 node-agent/pinning_test.py
+python3 node-agent/exec_limits_test.py
+python3 -m sandbox_api.exec_limits_test
 # Expected (Python 3.12): control plane 63/63 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
-#           + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 PASS
+#           + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 11/11 + control-plane exec limits 4/4 PASS
 ```
 
 ---

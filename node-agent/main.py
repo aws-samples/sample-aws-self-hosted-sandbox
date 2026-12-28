@@ -395,6 +395,9 @@ _KERNEL_NAME_RE = re.compile(r"vmlinux[A-Za-z0-9._-]*")              # 用 fullm
 MAX_TAP_IDX = 9_999_999_999
 MAX_VCPU    = int(os.environ.get("NODE_AGENT_MAX_VCPU", "64"))
 MAX_MEM_MIB = int(os.environ.get("NODE_AGENT_MAX_MEM_MIB", str(512 * 1024)))
+# exec 回包(guest vsock agent 的一行 JSON / SSH 兜底的 stdout+stderr)的字节上限。
+# guest 是敌对方,不能让它把 node-agent 内存撑爆;超限即断开并返回 413。
+MAX_EXEC_OUTPUT_BYTES = int(os.environ.get("MAX_EXEC_OUTPUT_BYTES", str(16 * 1024 * 1024)))
 
 
 class RequestValidationError(ValueError):
@@ -404,6 +407,14 @@ class RequestValidationError(ValueError):
         super().__init__(f"invalid {field}")
         self.reason = reason
         self.field = field
+
+
+class ExecOutputTooLarge(RuntimeError):
+    """exec 输出超过 MAX_EXEC_OUTPUT_BYTES → 413。不重试、不回退 SSH。"""
+
+
+class ExecDeadlineExceeded(RuntimeError):
+    """exec 总耗时超过请求的 timeout(墙钟)→ 504。不重试、不回退 SSH。"""
 
 
 def _sandbox_id(value, field: str = "id") -> str:
@@ -2798,6 +2809,8 @@ def op_exec(body: dict) -> dict:
         for attempt in range(10):  # 最多重试 ~10s，覆盖 guest boot + agent 启动
             try:
                 return _vsock_exec(vsock, cmd, timeout)
+            except (ExecOutputTooLarge, ExecDeadlineExceeded):
+                raise  # 命令已执行过:不能重试,也不能回退 SSH 重跑
             except Exception as e:
                 last_err = e
                 time.sleep(1)  # nosemgrep: arbitrary-sleep -- 等 guest vsock agent 就绪的退避
@@ -2807,14 +2820,14 @@ def op_exec(body: dict) -> dict:
     # --- 方式 2: TAP SSH（兜底，需 rootfs 内 sshd + 正确 guest IP）---
     guest_ip = vm.get("ip", "")
     if guest_ip:
-        r = subprocess.run(
+        r = _run_bounded(
             ["ssh",
              "-o", "StrictHostKeyChecking=no",
              "-o", "UserKnownHostsFile=/dev/null",
              "-o", f"ConnectTimeout=5",
              "-o", "BatchMode=yes",
              f"root@{guest_ip}", "--", cmd],
-            capture_output=True, text=True, timeout=timeout,
+            timeout=timeout, max_bytes=MAX_EXEC_OUTPUT_BYTES,
         )
         if r.returncode != 255:  # 255=SSH 连接失败,其他为命令退出码
             return {"rc": r.returncode, "stdout": r.stdout, "stderr": r.stderr}
@@ -2825,8 +2838,55 @@ def op_exec(body: dict) -> dict:
     )
 
 
+def _exec_too_large_msg() -> str:
+    return f"exec output exceeded {MAX_EXEC_OUTPUT_BYTES} bytes (MAX_EXEC_OUTPUT_BYTES)"
+
+
+def _run_bounded(argv: list[str], timeout: int, max_bytes: int):
+    """subprocess.run(capture_output, text) 的有界版本:stdout+stderr 合计 ≤ max_bytes、
+    总耗时 ≤ timeout(墙钟);超限即 kill 子进程并抛 ExecOutputTooLarge / ExecDeadlineExceeded。"""
+    import selectors
+    proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + timeout
+    bufs = {proc.stdout: bytearray(), proc.stderr: bytearray()}
+    total = 0
+    sel = selectors.DefaultSelector()
+    for f in bufs:
+        sel.register(f, selectors.EVENT_READ)
+    try:
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline")
+            for key, _ in sel.select(remaining):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ExecOutputTooLarge(_exec_too_large_msg())
+                bufs[key.fileobj] += chunk
+        proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
+    finally:
+        sel.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()
+    return subprocess.CompletedProcess(
+        argv, proc.returncode,
+        bufs[proc.stdout].decode(errors="replace"),
+        bufs[proc.stderr].decode(errors="replace"))
+
+
 def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222) -> dict:
     """通过 Firecracker vsock UDS 把命令发给 guest 的 vsock-exec-agent。"""
+    deadline = time.monotonic() + timeout
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -2843,14 +2903,30 @@ def _vsock_exec(vsock_uds: str, cmd: str, timeout: int, port: int = 2222) -> dic
             raise RuntimeError(f"vsock handshake failed: {ack!r}")
         # 发请求（一行 JSON）
         s.sendall((json.dumps({"cmd": cmd}) + "\n").encode())
-        # 收响应（一行 JSON）
-        resp = b""
-        while b"\n" not in resp:
-            chunk = s.recv(65536)
+        # 收响应（一行 JSON）。读取有界:总字节 ≤ MAX_EXEC_OUTPUT_BYTES,总耗时 ≤ timeout(墙钟);
+        # 只在新到的 chunk 里找换行,不重复扫描整个缓冲。
+        buf = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline")
+            s.settimeout(remaining)
+            try:
+                chunk = s.recv(65536)
+            except socket.timeout:
+                raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline") from None
             if not chunk:
                 break
-            resp += chunk
-        line = resp.split(b"\n", 1)[0]
+            nl = chunk.find(b"\n")
+            if nl >= 0:
+                buf += chunk[:nl]
+                if len(buf) > MAX_EXEC_OUTPUT_BYTES:
+                    raise ExecOutputTooLarge(_exec_too_large_msg())
+                break
+            buf += chunk
+            if len(buf) > MAX_EXEC_OUTPUT_BYTES:
+                raise ExecOutputTooLarge(_exec_too_large_msg())
+        line = bytes(buf)
         data = json.loads(line.decode(errors="replace"))
         return {"rc": data.get("rc", -1),
                 "stdout": data.get("stdout", ""),
@@ -4923,6 +4999,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(409, {"error": str(e), "reason": "vcpu_capacity_exceeded"})
         except RequestValidationError as e:
             self._deny(400, e.reason, kind="invalid_request", field=e.field)
+        except ExecOutputTooLarge as e:
+            self._send(413, {"error": str(e), "reason": "exec_output_too_large"})
+        except ExecDeadlineExceeded as e:
+            self._send(504, {"error": str(e), "reason": "exec_deadline_exceeded"})
         except KeyError:
             self._send(404, {"error": "not found"})
         except Exception as e:

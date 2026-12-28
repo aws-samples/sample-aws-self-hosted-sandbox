@@ -28,6 +28,10 @@ from sandbox_api.driver import Capabilities, SandboxSpec, UnsupportedOperation
 
 # node-agent 监听端口(DaemonSet hostNetwork 模式)
 NODE_AGENT_PORT = int(os.environ.get("NODE_AGENT_PORT", "8002"))
+# 读取 node-agent 回包的字节上限(有界读取,防止被撑爆控制面内存)。须大于 node-agent 的
+# MAX_EXEC_OUTPUT_BYTES(默认 16MiB),留出 JSON 封装余量。
+MAX_NODE_AGENT_RESPONSE_BYTES = int(
+    os.environ.get("MAX_NODE_AGENT_RESPONSE_BYTES", str(64 * 1024 * 1024)))
 KERNEL_PATH     = os.environ.get("FC_KERNEL_PATH", "/opt/sbx/vmlinux")
 S3_BUCKET       = os.environ.get("SNAPSHOT_S3_BUCKET", "")
 # 快照持久化目标(可选开关)。默认把快照上传 S3 作为权威副本:节点/状态卷丢失后仍可
@@ -615,7 +619,12 @@ class FirecrackerDriver:
             )
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
-                    return json.loads(r.read())
+                    raw = r.read(MAX_NODE_AGENT_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_NODE_AGENT_RESPONSE_BYTES:
+                        raise RuntimeError(
+                            f"node-agent {method} {path} response exceeded "
+                            f"{MAX_NODE_AGENT_RESPONSE_BYTES} bytes")
+                    return json.loads(raw)
             except urllib.error.HTTPError as e:
                 body_txt = e.read().decode(errors="replace")
                 raise RuntimeError(
