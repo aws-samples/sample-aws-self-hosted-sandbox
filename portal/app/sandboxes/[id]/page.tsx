@@ -11,6 +11,7 @@ import { FileTransfer } from "@/components/FileTransfer";
 import { fmtBytes, fmtMib, fmtSecs, fmtTime } from "@/lib/format";
 import { demoWebCommand } from "@/lib/demoWeb";
 import { newTermSecret, termServerCommand, terminalLaunchBlockReason, TERMINAL_PORT } from "@/lib/termServer";
+import { fetchPreview } from "@/lib/preview";
 import type { ApiCallResult, ClusterInfo, Sandbox, SandboxEvent } from "@/lib/types";
 import { apiFetch } from "@/lib/apiFetch";
 import { isSandboxId } from "@/lib/sandboxId";
@@ -31,8 +32,8 @@ export default function SandboxDetailPage() {
   const [sb, setSb] = useState<Sandbox | null>(null);
   const [events, setEvents] = useState<SandboxEvent[]>([]);
   const [proxyBase, setProxyBase] = useState("");
+  const [previewUrlTemplate, setPreviewUrlTemplate] = useState("");
   const [allowAllPorts, setAllowAllPorts] = useState(false);
-  const [exposeToken, setExposeToken] = useState("");
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [lastCall, setLastCall] = useState<ApiCallResult | null>(null);
@@ -46,8 +47,8 @@ export default function SandboxDetailPage() {
         if (j?.ok && j.body) {
           const c = j.body as ClusterInfo;
           setProxyBase(c.proxy_base || "");
+          setPreviewUrlTemplate(c.preview_url_template || "");
           setAllowAllPorts(!!c.allow_all_ports);
-          setExposeToken(c.expose_token || "");
         }
       })
       .catch(() => {});
@@ -80,11 +81,6 @@ export default function SandboxDetailPage() {
     return () => clearInterval(t);
   }, [refresh, validId]);
 
-  const proxyUrl = (port: number) => {
-    const path = `/s/${id}/${port}/`;
-    const base = proxyBase ? `${proxyBase}${path}` : path;
-    return exposeToken ? `${base}?token=${encodeURIComponent(exposeToken)}` : base;
-  };
 
   const act = async (action: "suspend" | "resume" | "destroy" | "exec" | "demoweb" | "terminal") => {
     if (!validId) return;
@@ -117,8 +113,20 @@ export default function SandboxDetailPage() {
         // 在 guest 内起 PTY-over-WebSocket 终端服务,起好后新标签打开(经端口暴露反代 + WS 透传)。
         // 一次性 secret + Origin 白名单:guest 终端服务只接受带该 secret 的、来自预览 origin 的 WS。
         const secret = newTermSecret();
-        const termUrl = new URL(proxyUrl(TERMINAL_PORT), window.location.href);
+        // 唯一权威的预览结果:控制面签发的 {url, isolated}(BFF 已规范化主机名),不用 /api/cluster 状态重建
+        let termUrl: URL;
+        let isolated = false;
+        try {
+          const preview = await fetchPreview(id, TERMINAL_PORT);
+          isolated = preview.isolated;
+          termUrl = new URL(preview.url, window.location.href);
+        } catch (e) {
+          setLastCall({ ok: false, status: 0, elapsed_ms: 0, method: "GET", path: "preview", body: null,
+                        error: e instanceof Error ? e.message : String(e) });
+          return;
+        }
         const blocked = terminalLaunchBlockReason(termUrl.origin, {
+          isolatedOrigin: isolated,
           allowSharedOrigin: process.env.NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN === "1",
           allowPlaintext: process.env.NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT === "1",
         });
@@ -272,9 +280,9 @@ export default function SandboxDetailPage() {
               sid={id}
               services={sb?.services}
               proxyBase={proxyBase}
+              previewUrlTemplate={previewUrlTemplate}
               running={sb?.state === "running"}
               allowAllPorts={allowAllPorts}
-              exposeToken={exposeToken}
             />
           </div>
 

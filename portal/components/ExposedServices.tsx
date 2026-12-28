@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { fetchPreview, openPreview, previewUrl } from "@/lib/preview";
 import type { ServiceSpec } from "@/lib/types";
 
 // 展示沙盒的公开端口,给出可点击的访问 URL。
@@ -13,32 +14,31 @@ export function ExposedServices({
   sid,
   services,
   proxyBase,
+  previewUrlTemplate,
   running,
   allowAllPorts,
-  exposeToken,
 }: {
   sid: string;
   services?: ServiceSpec[];
   proxyBase: string;
+  previewUrlTemplate: string;
   running: boolean;
   allowAllPorts: boolean;
-  exposeToken: string;
 }) {
   const [customPort, setCustomPort] = useState("");
 
-  const urlFor = (port: number | string) => {
-    const path = `/s/${sid}/${port}/`;
-    const base = proxyBase ? `${proxyBase}${path}` : path;
-    // 鉴权开启时附 ?token=,首次访问会种 Cookie,后续子请求免带。
-    return exposeToken ? `${base}?token=${encodeURIComponent(exposeToken)}` : base;
-  };
+  // previewUrlTemplate 非空 → 每沙盒独立 origin;否则 {proxyBase}/s/{sid}/{port}/。
+  // 展示用 URL 仅作提示、不含凭证;点击时向控制面申请预览,按它返回的权威 URL 打开。
+  const urlFor = (port: number | string) => previewUrl(sid, port, proxyBase, previewUrlTemplate);
+  const open = (port: number | string) =>
+    openPreview(fetchPreview(sid, port));
 
   const declared = services ?? [];
 
   const openCustom = () => {
     const p = Number(customPort);
     if (!Number.isFinite(p) || p < 1 || p > 65535) return;
-    window.open(urlFor(p), "_blank", "noreferrer");
+    open(p);
   };
 
   return (
@@ -59,9 +59,16 @@ export function ExposedServices({
                 <td className="dim">{s.protocol || "tcp"}</td>
                 <td>
                   {running ? (
-                    <a href={urlFor(s.port)} target="_blank" rel="noreferrer" className="mono" style={{ color: "var(--accent)" }}>
+                    // 按钮而非 <a href>:中键/复制链接/新标签打开不会用到过期或未签名的 URL,
+                    // 每次点击都向控制面取权威预览结果。
+                    <button
+                      type="button"
+                      className="mono"
+                      onClick={() => open(s.port)}
+                      style={{ color: "var(--accent)", background: "none", border: 0, padding: 0, cursor: "pointer" }}
+                    >
                       {urlFor(s.port)} ↗
-                    </a>
+                    </button>
                   ) : (
                     <span className="faint mono">{urlFor(s.port)}(沙盒非 running)</span>
                   )}
@@ -95,7 +102,7 @@ export function ExposedServices({
             </button>
           </div>
           <div className="faint mono" style={{ fontSize: 12, marginTop: 6 }}>
-            {customPort ? urlFor(customPort) : `${proxyBase || ""}/s/${sid}/<port>/`}
+            {customPort ? urlFor(customPort) : previewUrl(sid, "<port>", proxyBase, previewUrlTemplate)}
           </div>
         </div>
       ) : null}

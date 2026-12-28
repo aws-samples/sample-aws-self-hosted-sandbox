@@ -82,8 +82,10 @@ export interface Stats {
 export interface ClusterInfo {
   nlb_hostname: string;
   proxy_base: string; // 端口暴露 URL 前缀,如 http://<nlb>;为空则用相对路径
+  preview_url_template?: string; // 每沙盒独立预览 origin(PREVIEW_DOMAIN),含 {sid}/{port};为空则用 proxy_base
   allow_all_ports: boolean; // 任意端口模式:true 则可打开任意端口,无需预声明
-  expose_token: string; // 端口暴露鉴权 token;非空则访问 URL 需附 ?token=
+  preview_isolated?: boolean; // 预览页完全隔离(PREVIEW_DOMAIN + 已断言 PSL);否则为 CSP sandbox 的 opaque origin
+  expose_auth?: boolean; // 端口暴露鉴权是否启用;预览能力经 /api/sandboxes/{id}/preview 按沙盒端口申请
 }
 
 // BFF 统一响应封装:把上游 API 的 status/耗时/body 一起回给前端,

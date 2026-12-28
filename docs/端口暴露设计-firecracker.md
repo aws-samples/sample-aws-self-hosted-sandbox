@@ -189,15 +189,37 @@ tap 网段），再由它转进 guest。
   默认值、超限行为与环境变量见 [`deploy.md`](deploy.md)。
 
 ### 端口暴露鉴权(`EXPOSE_TOKEN`,默认关)
-- 留空 = 公开可达(demo)。设置后访问 `/s/` 必须带 token:
-  `?token=` > Cookie `sbx_token` > Header `X-Sbx-Token`。首次用 `?token=` 通过会种 Cookie,
-  之后浏览器内子请求(JS/CSS/XHR)自动带,免重复。
-- 启用 `EXPOSE_TOKEN` 时,网关校验后会从转发请求中剥离 `?token=`、Cookie `sbx_token`、Header `X-Sbx-Token`
-  以及 Referer 里的 `token` 参数。保证的范围仅是**网关→guest 的上游请求过滤**:转发给 guest 的请求里不再带这些
-  网关凭证;未启用时这些字段原样透传给应用。它**不**保证浏览器侧保密 —— 用户用带 `?token=` 的链接打开页面时,
-  地址栏里仍有该 token,页面内脚本也能读到。
-- `/s/` 不按租户隔离:`EXPOSE_TOKEN` 是所有租户共享的凭证,多租户部署必须开启。
-- `/admin/cluster` 返回 `expose_token` 供 Portal 拼可点击链接。
+- 留空 = 公开可达(demo)。设置后访问 `/s/` 必须带凭证:`?token=` > Cookie `sbx_token` > Header `X-Sbx-Token`。
+- URL 和 Cookie 里只接受**预览能力**:控制面按 `(sid, port)` 签发的短期 HMAC `v1.<exp>.<mac>`
+  (key 由 `EXPOSE_TOKEN` 派生,有效期 `PREVIEW_CAP_TTL_S`),由 `GET /sandboxes/{id}/preview?port=N` 经租户鉴权获取;
+  首次用 `?token=` 通过会种 Cookie(值同样是能力,Path 限定本沙盒端口),之后子请求自动带。集群共享的
+  `EXPOSE_TOKEN` 只接受放在 `X-Sbx-Token` 头里(非浏览器客户端),不能出现在 URL 中。
+- 网关校验后会从转发请求中剥离 `?token=`、Cookie `sbx_token`、Header `X-Sbx-Token` 以及 Referer 里的 `token`
+  参数。页面内脚本仍能从地址栏读到能力,但它只对这一个沙盒端口有效且会过期。
+- `/admin/cluster` 不再返回 `expose_token`,只返回 `expose_auth`(是否启用)。
+
+### 预览来源隔离(`PREVIEW_DOMAIN` / `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX` / `PREVIEW_CSP`)
+> **受支持部署 = 完全隔离的预览域名**;共享 origin 仅作 demo(公开预览)。`EXPOSE_TOKEN` 非空而预览未完全隔离时,
+> 网关对 `/s/` 返回 403 `preview_auth_requires_isolated_origin`,`GET /sandboxes/{id}/preview` 返回 409:opaque origin
+> 页面带不上 Lax Cookie,子资源会 401。Portal 以控制面签名端点返回的 `{url, isolated}` 为唯一权威预览结果。
+> 本节由 `sandbox-api/smoke_test.py` 的 `TestPreviewIsolation` 覆盖(HTTP 层),不在上述真机验证范围内;
+> 浏览器侧行为需真实浏览器验收,清单见 [`deploy.md`](deploy.md) Step 6.5。
+- guest 响应头按白名单过滤,`Set-Cookie` 去掉 `Domain`、`Path` 收窄/映射到本沙盒前缀(guest 不能设置 `sbx_token`),
+  并附加 COOP / `X-Frame-Options: DENY` / `nosniff`。WebSocket 握手响应同样过滤,1xx 临时响应丢弃,
+  非 101 的最终响应不透传 guest 内容。
+- 非完全隔离(默认共享 origin,或独立域名但未断言 PSL):隔离 CSP `sandbox`(不含 `allow-same-origin`)让页面成为
+  opaque origin;同源 fetch/XHR、Cookie、localStorage、ES module 脚本、service worker 因此不可用。这两种情况下 guest
+  Cookie 名都加 `sbx.{sid}.{port}.` 命名空间,请求方向只转发本沙盒命名空间内的 Cookie;浏览器 WebSocket 握手
+  (带 `Origin`)不接受 Cookie 里的能力、不转发 Cookie / `Authorization`。带 `Service-Worker: script` 的请求回 404 +
+  `Clear-Site-Data`,注销升级前装下的 worker。
+- 设 `PREVIEW_DOMAIN`:每沙盒独立 origin `{sid}-{port}.{PREVIEW_DOMAIN}`(协议 `PREVIEW_SCHEME`,默认 `https`),
+  `/s/` 308 跳转过去(附 `Clear-Site-Data`),预览子域名上不服务控制面 API。需要通配 DNS/证书与对应的 Ingress Host 规则。
+  运维方确认 `PREVIEW_DOMAIN` 是公共后缀边界(PSL)后设 `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1`,才算完全隔离:去掉 CSP
+  sandbox、放行 guest CORS,浏览器 WebSocket 的 `Origin` 须与本沙盒规范 origin(scheme、主机名、有效端口)完全一致,
+  否则在查找/唤醒沙盒之前返回 403。
+- `PREVIEW_CSP` 只追加一条额外 CSP,隔离 CSP 始终单独下发。
+- `/admin/cluster` 返回 `preview_url_template`、`preview_isolated` 供 Portal 拼链接、决定能否启动终端。
+  部署参数与迁移见 [`deploy.md`](deploy.md) Step 6.5。
 
 ### 交互式 Web Terminal
 - **不改 node-agent、不重建 rootfs**:Portal 一键 exec 一段自包含的 PTY-over-WebSocket
@@ -207,7 +229,7 @@ tap 网段），再由它转进 guest。
 - **鉴权**(`/s/` 不按租户隔离,不能当访问控制):每次点击由 Portal 生成一次性 256-bit secret,经已鉴权的 exec 通道
   以环境变量传入 guest;WS 握手必须带 Origin 且等于预览 origin,握手后首帧必须是该 secret(常量时间比较,10s 超时)才会 fork
   PTY。secret 只放在新标签页 URL 的 `#fragment`(不发给反代/日志),页面 JS 读取后即清除。缺 secret/origin 时服务拒绝启动;
-  secret 单次有效(认证成功即作废)、120s 未用即退出、会话结束服务退出;再次点击会结束旧进程并换新 secret。启动命令会等待真正监听,绑定失败即报错。终端端口 7682;旧版无鉴权终端用的 7681 由网关始终拒绝,覆盖已部署/已恢复 guest 里残留的旧进程。非回环预览入口必须 HTTPS(`NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1` 可显式自担风险放行明文)。终端页与租户预览同源的问题属 #7(预览域隔离):在此之前终端默认禁用,需在 Portal 设 `NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 显式开启;开启后仍有单次 secret + frame-ancestors/no-store/no-referrer 缩小窗口。HTTPS 入口经控制面 `PROXY_BASE_URL`(启动校验)下发。7681 在网关始终被拒绝(`PROXY_DENY_PORTS` 只能追加)。脚本原子安装,就绪行须带本次 launchId。服务默认绑 127.0.0.1,Portal 因经 `/s/` 反代(宿主机经 guest IP 连入)显式传 0.0.0.0。
+  secret 单次有效(认证成功即作废)、120s 未用即退出、会话结束服务退出;再次点击会结束旧进程并换新 secret。启动命令会等待真正监听,绑定失败即报错。终端端口 7682;旧版无鉴权终端用的 7681 由网关始终拒绝,覆盖已部署/已恢复 guest 里残留的旧进程。非回环预览入口必须 HTTPS(`NEXT_PUBLIC_TERMINAL_ALLOW_PLAINTEXT=1` 可显式自担风险放行明文)。终端需要完全隔离的预览 origin(见上文"预览来源隔离",#7):`preview_isolated=false` 时预览页是 opaque origin,终端 Origin 校验无法通过,Portal 直接提示原因、不启动(`NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 也无法绕过)。HTTPS 入口经控制面 `PROXY_BASE_URL`(启动校验)下发。7681 在网关始终被拒绝(`PROXY_DENY_PORTS` 只能追加)。脚本原子安装,就绪行须带本次 launchId。服务默认绑 127.0.0.1,Portal 因经 `/s/` 反代(宿主机经 guest IP 连入)显式传 0.0.0.0。
 - 真机验证:浏览器内 `uname` → `Linux`,PTY 双向交互经两层代理正常。
 
 > Portal 本地运行(无 NLB)时,`/api/cluster` 的 BFF 把空 `proxy_base` 回退为控制面地址

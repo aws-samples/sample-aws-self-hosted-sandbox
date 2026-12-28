@@ -40,7 +40,7 @@ function boot(){
   term.open(document.getElementById('t'));
   var proto=location.protocol==='https:'?'wss':'ws';
   var base=location.pathname.replace(/[/]$/,'');
-  var ws=new WebSocket(proto+'://'+location.host+base+'/ws');
+  var ws=new WebSocket(proto+'://'+location.host+base+'/ws'+location.search);
   ws.binaryType='arraybuffer';
   ws.onmessage=function(e){term.write(new Uint8Array(e.data))};
   term.onData(function(d){ws.send(d)});
@@ -304,9 +304,18 @@ export const TERMINAL_PORT = 7682;
  */
 export function terminalLaunchBlockReason(
   origin: string,
-  opts: { allowSharedOrigin?: boolean; allowPlaintext?: boolean } = {},
+  opts: { isolatedOrigin?: boolean; allowSharedOrigin?: boolean; allowPlaintext?: boolean } = {},
 ): string | null {
-  if (!opts.allowSharedOrigin) {
+  // isolatedOrigin(Continuum #7):控制面 /admin/cluster 的 preview_isolated。
+  // false = 预览页被网关 CSP sandbox 成 opaque origin,浏览器 WS 握手 Origin 为 "null",
+  // 终端的 Origin 校验必然失败 → 直接给出原因(allowSharedOrigin 也救不了)。
+  if (opts.isolatedOrigin === false) {
+    return (
+      "终端需要独立预览 origin:当前预览页被网关 CSP sandbox(opaque origin),终端的 Origin 校验无法通过。" +
+      "请在控制面设 PREVIEW_DOMAIN 与 PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1(见 docs/deploy.md)。"
+    );
+  }
+  if (!opts.isolatedOrigin && !opts.allowSharedOrigin) {
     return (
       "终端默认禁用:终端页与租户预览共用同一 origin(/s/),同源预览页面(如 service worker)可窃取终端凭证。" +
       "提供独立终端 origin 前,运维方确认风险后可在 Portal 环境设 NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1 开启。"
