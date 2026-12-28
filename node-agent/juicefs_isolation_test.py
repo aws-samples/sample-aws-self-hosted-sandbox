@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -90,21 +92,61 @@ class TestJuiceFsIsolation(unittest.TestCase):
         self.assertNotIn("sharedpw", err.getvalue())
         self.assertNotIn(_BUCKET, err.getvalue())
 
-    def test_repo_guest_inits_do_not_receive_shared_creds(self) -> None:
+    def test_legacy_env_blocks_startup_until_cleanup_ack(self) -> None:
+        def run(legacy, ack):
+            with patch.object(agent, "JUICEFS_LEGACY_ENV", legacy), \
+                 patch.object(agent, "JUICEFS_LEGACY_ACK", ack), \
+                 patch.object(agent, "JUICEFS_ENABLED", False), \
+                 patch.object(agent, "_AUTH", type("A", (), {"configured": True})()), \
+                 patch.object(agent, "ALLOWED_CALLER_CIDR", "10.0.0.0/8"), \
+                 patch.object(agent, "_listen_host", return_value="10.0.0.5"), \
+                 patch.object(agent, "GUEST_FIREWALL", False), \
+                 redirect_stderr(io.StringIO()) as err:
+                try:
+                    agent._startup_security_checks()
+                    return None, err.getvalue()
+                except SystemExit as exc:
+                    return exc.code, err.getvalue()
+        code, err = run(("JUICEFS_REDIS_ADDR",), False)
+        self.assertEqual(code, 2)
+        self.assertIn("JUICEFS_LEGACY_CLEANUP_ACK", err)
+        self.assertEqual(run(("JUICEFS_REDIS_ADDR",), True)[0], None)
+        self.assertEqual(run((), False)[0], None)
+
+    def test_legacy_env_detected_at_import(self) -> None:
+        # 模块导入时环境里带旧变量 → 被识别(值本身不进入消息)
+        self.assertIn("JUICEFS_REDIS_ADDR", agent.JUICEFS_LEGACY_ENV)
+        self.assertNotIn("sharedpw", agent.JUICEFS_LEGACY_MSG)
+
+    def test_guest_inits_do_not_receive_shared_creds(self) -> None:
         root = _HERE.parent
         for rel in ("scripts/setup-host.sh", "scripts/userdata-juicefs-test.sh"):
             text = (root / rel).read_text()
             for needle in ("JFS_REDIS", "JFS_BUCKET", "JFS_META", "AWS_AK", 'juicefs mount "'):
                 self.assertNotIn(needle, text, f"{rel}: {needle}")
-        overlay = (root / "scripts/build-overlay-rootfs.sh").read_text()
-        self.assertIn("SBX_ALLOW_UNSAFE_OVERLAY", overlay)
 
-    def test_terraform_hardening(self) -> None:
+    def test_overlay_builder_refuses_to_run(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "SBX_ALLOW_UNSAFE_OVERLAY"}
+        res = subprocess.run(
+            ["bash", str(_HERE.parent / "scripts/build-overlay-rootfs.sh"), "some-bucket"],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("已停用", res.stderr)
+        # 拒绝发生在任何构建动作之前
+        self.assertNotIn("build dir", res.stdout)
+
+    def test_terraform_redis_sg_revokes_legacy_ingress(self) -> None:
         tf = (_HERE.parent / "terraform/stage2-control-plane/juicefs.tf").read_text()
+        m = re.search(r'resource "aws_security_group" "juicefs_redis" \{(.*?)\n\}\n', tf, re.S)
+        self.assertIsNotNone(m)
+        body = re.sub(r"#.*", "", m.group(1))
+        # 显式空集合才会让 provider 撤销存量(旧的 VPC 全网段 6379)规则
+        self.assertRegex(body, r"(?m)^\s*ingress\s*=\s*\[\]\s*$")
+        self.assertNotRegex(body, r"(?m)^\s*(dynamic\s+\")?ingress\"?\s*\{")
+        self.assertNotIn("cidr_block", body.split("egress")[0])
         self.assertIn('auth_token_update_strategy = "SET"', tf)
-        self.assertIn("auth_token", tf)
         self.assertNotIn("data.aws_vpc.cluster.cidr_block", tf)
-        self.assertNotIn("JUICEFS_REDIS_ADDR", tf.replace("JUICEFS_REDIS_ADDR/", ""))
         self.assertNotIn('kubernetes_config_map" "juicefs', tf)
 
 

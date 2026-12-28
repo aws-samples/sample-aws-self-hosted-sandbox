@@ -26,16 +26,6 @@ variable "juicefs_redis_node_type" {
   description = "JuiceFS 元数据 Redis(ElastiCache)节点类型。留空使用 cache.t4g.micro。"
 }
 
-variable "juicefs_redis_allowed_cidrs" {
-  type        = list(string)
-  default     = []
-  description = "允许访问共享 JuiceFS Redis 的网段(仅宿主侧 provisioner)。不得包含 sandbox 节点网段或整个 VPC，否则 guest 经 NAT 可达。"
-  validation {
-    condition     = !contains(var.juicefs_redis_allowed_cidrs, "0.0.0.0/0")
-    error_message = "juicefs_redis_allowed_cidrs 不能包含 0.0.0.0/0。"
-  }
-}
-
 locals {
   # 元数据服务与 sandbox 数据节点架构无关，默认使用最小 Graviton 规格。
   juicefs_redis_node_type = var.juicefs_redis_node_type != "" ? var.juicefs_redis_node_type : "cache.t4g.micro"
@@ -74,17 +64,12 @@ resource "aws_security_group" "juicefs_redis" {
   description = "JuiceFS Redis metadata engine"
   vpc_id      = data.aws_vpc.cluster.id
 
-  # 默认无入站：guest 流量 MASQUERADE 成节点 IP，SG 无法区分 guest 与宿主，
-  # 因此不能放行 VPC 或 sandbox 节点网段。仅在宿主侧 provisioner 所在的独立网段显式放行。
-  dynamic "ingress" {
-    for_each = length(var.juicefs_redis_allowed_cidrs) > 0 ? [1] : []
-    content {
-      from_port   = 6379
-      to_port     = 6379
-      protocol    = "tcp"
-      cidr_blocks = var.juicefs_redis_allowed_cidrs
-    }
-  }
+  # 无任何入站。必须显式写 ingress = []：省略该属性时 provider 会保留存量规则，
+  # 升级时旧的 VPC 全网段 6379 规则不会被撤销。guest 流量 MASQUERADE 成节点 IP，
+  # SG 无法区分 guest 与宿主，所以不能放行 VPC 或 sandbox 节点网段；
+  # 宿主侧 provisioner 需要访问时，另建独立的 aws_vpc_security_group_ingress_rule，
+  # 来源只限 provisioner 自己的 SG。
+  ingress = []
 
   egress {
     from_port   = 0

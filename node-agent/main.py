@@ -310,6 +310,19 @@ JUICEFS_MOUNT_POINT = "/workspace"                # guest 内挂载点（固定�
 # 目前没有「宿主侧按租户挂载」的实现,因此 JUICEFS_ENABLED=true 时 node-agent
 # fail-closed:拒绝启动,且 _start_fc 也拒绝拉起 guest。旧的 JUICEFS_REDIS_ADDR /
 # JUICEFS_BUCKET 不再被读取。安全配置与限制见 docs/deploy.md「JuiceFS 安全配置」。
+# 升级前启用过 JuiceFS 的部署(设置过旧的 JUICEFS_REDIS_ADDR/JUICEFS_BUCKET)可能还留有:
+# 带共享地址/口令的运行中 VM、内存快照、模板(cmdline 与内存里有明文)以及已缓存的
+# workspace 数据。node-agent 不读这两个变量,但看到它们就拒绝启动,直到运维确认
+# 清理完成并设置 JUICEFS_LEGACY_CLEANUP_ACK=1(清理清单见 docs/deploy.md Step 6.6)。
+JUICEFS_LEGACY_ENV = tuple(
+    n for n in ("JUICEFS_REDIS_ADDR", "JUICEFS_BUCKET") if os.environ.get(n)
+)
+JUICEFS_LEGACY_ACK = os.environ.get("JUICEFS_LEGACY_CLEANUP_ACK", "") == "1"
+JUICEFS_LEGACY_MSG = (
+    "检测到旧的 JuiceFS 共享配置环境变量(" + ",".join(JUICEFS_LEGACY_ENV) + "):升级前必须先"
+    "排空/替换旧 VM、删除旧模板与快照、轮换旧 Redis 口令并撤销旧 S3 访问,"
+    "完成后设置 JUICEFS_LEGACY_CLEANUP_ACK=1 并移除这些变量"
+)
 JUICEFS_UNSUPPORTED_MSG = (
     "JUICEFS_ENABLED=true 不受支持:共享 JuiceFS 元数据/桶不能下发给 guest"
     "(CWE-653);需要宿主侧按租户挂载的实现后才能启用"
@@ -4960,6 +4973,8 @@ def _startup_security_checks() -> None:
         problems.append("ALLOWED_CALLER_CIDR 为空 —— 设为控制面 Pod 所在网段(空值将拒绝全部调用)")
     if JUICEFS_ENABLED:
         problems.append(JUICEFS_UNSUPPORTED_MSG)
+    if JUICEFS_LEGACY_ENV and not JUICEFS_LEGACY_ACK:
+        problems.append(JUICEFS_LEGACY_MSG)
     if _listen_host() in ("0.0.0.0", "::", ""):
         problems.append("NODE_AGENT_LISTEN_HOST 不能是通配地址,设为节点管理网卡 IP")
     if problems:
