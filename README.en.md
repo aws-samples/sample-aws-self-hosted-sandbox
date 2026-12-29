@@ -198,7 +198,7 @@ Follow these steps exactly, debugging any errors before proceeding.
 
 [Prerequisites]
 - AWS CLI configured (IAM permissions: EKS, EC2, IAM, DynamoDB, ECR, S3)
-- kubectl, terraform(>=1.5.7), helm, git installed
+- kubectl, terraform(>=1.5), helm, git installed
 - EC2 vCPU quota for the selected sandbox host (`c6g.metal`=64, `i7i.8xlarge`=32)
 
 [Step 0: Clone the repository]

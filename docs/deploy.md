@@ -34,7 +34,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
 ## 前提条件
 
 - AWS CLI 已配置（需要权限：EKS / EC2 / IAM / DynamoDB / ECR / S3；启用托管可观测性时还需要 APS/AMP、Amazon Managed Grafana、CloudWatch Logs、X-Ray 和 VPC Endpoint 权限）
-- 已安装：kubectl, terraform (≥1.5.7), helm, git, docker
+- 已安装：kubectl, terraform (≥1.5), helm, git, docker
 - EC2 vCPU 服务配额：Graviton `c6g.metal` 需要 64 vCPU；x86 默认 `i7i.8xlarge` 需要 32 vCPU
 - x86 部署区域必须提供 i7i 且支持 nested virtualization；部署前按 Step 0.5 查询
 - 生产部署必须设置 `API_KEYS`（见 Step 6 注意事项）
@@ -286,7 +286,7 @@ EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery st
 > 确需迁移时先 suspend/快照并疏散沙盒，或直接新建私有集群。
 >
 > 组合校验写在 `data.aws_partition.deploy_guard` 的 precondition 里，`module.eks` 与跳板都引用它，
-> 因此 `terraform apply -target=module.eks` 也会执行（兼容 Terraform ≥1.5.7）：两个 endpoint 不能同时关闭；
+> 因此 `terraform apply -target=module.eks` 也会执行（不使用跨变量 validation，不提高 Terraform 版本要求）：两个 endpoint 不能同时关闭；
 > 公网 endpoint 开启时 `endpoint_public_access_cidrs` 必须非空、为合法 CIDR 且前缀不短于 /8；私有节点必须开 NAT；
 > 私有节点与跳板必须开私网 endpoint（否则 API 流量经 NAT EIP 走公网 endpoint，被 CIDR 白名单拦截）；跳板需要私有节点。
 >

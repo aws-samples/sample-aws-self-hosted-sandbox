@@ -446,7 +446,7 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 
 开始前先确认：
 - AWS CLI 已配置（需要 EKS / EC2 / IAM / DynamoDB / ECR / S3 权限）
-- 已安装 kubectl, terraform (≥1.5.7), helm, git
+- 已安装 kubectl, terraform (≥1.5), helm, git
 - 对应实例的 EC2 vCPU 配额已申请（c6g.metal=64，i7i.8xlarge=32）
 
 确认就绪后，请读取并执行 docs/deploy.md 中的所有步骤。
