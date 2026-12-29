@@ -40,11 +40,13 @@ import base64
 import http.client
 import hashlib
 import hmac
+import ipaddress
 import io
 import json
 import os
 import re
 import signal
+import shlex
 import shutil
 import socket
 import ssl
@@ -89,6 +91,7 @@ from observability import (
 import balloon as balloon_ctl
 
 import agent_auth
+import guest_relay
 
 # ---------- 配置 ----------
 LISTEN_PORT  = int(os.environ.get("NODE_AGENT_PORT", "8002"))
@@ -644,6 +647,28 @@ def _vm_operation_lock(sandbox_id: str):
                     _VM_OP_LOCKS.pop(sandbox_id, None)
 
 
+@contextmanager
+def _try_vm_operation_lock(sandbox_id: str):
+    """非阻塞版 _vm_operation_lock:拿到 yield True,被占用 yield False(不等待)。"""
+    with _LOCK:
+        lock = _VM_OP_LOCKS.setdefault(sandbox_id, threading.RLock())
+        _VM_OP_LOCK_USERS[sandbox_id] = _VM_OP_LOCK_USERS.get(sandbox_id, 0) + 1
+    acquired = lock.acquire(blocking=False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+        with _LOCK:
+            remaining = _VM_OP_LOCK_USERS.get(sandbox_id, 1) - 1
+            if remaining > 0:
+                _VM_OP_LOCK_USERS[sandbox_id] = remaining
+            else:
+                _VM_OP_LOCK_USERS.pop(sandbox_id, None)
+                if _VM_OP_LOCKS.get(sandbox_id) is lock:
+                    _VM_OP_LOCKS.pop(sandbox_id, None)
+
+
 # 每 VM 一把"气球锁":生命周期操作(create/destroy/suspend/resume/checkpoint…)阻塞持有,
 # 后台气球控制器非阻塞尝试。exec 只走 vsock、不碰 Firecracker API,不持有它——
 # 否则 guest 跑长命令(恰恰最需要内存时)控制器会一直被挡住(真机测试发现)。
@@ -694,6 +719,8 @@ def _try_balloon_lock(sandbox_id: str):
 # 172.18.{tap_idx}.x 映射会生成非法地址(ip addr add 静默失败 → guest 无 IPv4)。
 # 1..255 保持旧映射(已有快照里 guest 的 IP 固化在内存态,恢复时必须一致);
 # 更大的 idx 映射进 172.19.0.0/16 的 /30 块(16384 个,取模复用)。
+# 取模回绕意味着映射不是单射:不同 tap_idx 可能得到同一 /30。唯一性由 _reserve_tap 在建 tap 前
+# 强制检查(冲突 → 409 tap_address_conflict,控制面换新 idx 重试),反代/SSH 再绑定到沙盒自己的 tap。
 _TAP_LEGACY_MAX_IDX = 255
 _TAP_EXT_BLOCKS = 16384
 
@@ -709,8 +736,367 @@ def _tap_addresses(tap_idx: int) -> tuple[str, str]:
     return f"172.19.{third}.{fourth + 1}", f"172.19.{third}.{fourth + 2}"
 
 
-def _setup_tap(tap_idx: int) -> tuple[str, str, str]:
-    """建 tap + /30 子网。返回 (tap_name, host_ip, guest_ip)。"""
+class TapAddressConflict(RuntimeError):
+    """tap_idx 映射出的 tap 设备名或 /30 已被本节点另一个沙盒预留 → 409 tap_address_conflict。
+    控制面 create 收到后换一个新 tap_idx 重试;resume 的 guest IP 固化在快照里,无法换址,
+    只能保持 suspended 等冲突解除。消息对外固定,不含其它沙盒 id(细节只进本地日志)。"""
+
+    PUBLIC_MESSAGE = "guest network address is already reserved on this node"
+
+    def __init__(self, detail: str = ""):
+        super().__init__(self.PUBLIC_MESSAGE)
+        self.detail = detail
+
+
+class TapQuarantined(TapAddressConflict):
+    """沙盒自己的 tap/子网因"VMM 停止未确认"被隔离 → 409 tap_quarantined。
+    和普通地址冲突不同:这不证明"什么都没起",控制面不得据此放开 resume 钉子。"""
+
+    PUBLIC_MESSAGE = "guest network address is quarantined pending runtime cleanup"
+
+
+class TapInventoryError(RuntimeError):
+    """读不到内核 tap 地址清单 → 不知道地址是否空闲,拒绝建 tap(fail closed)→ 503,可重试。"""
+
+
+class VmmStopUnconfirmed(RuntimeError):
+    """无法确认 VMM 已停(systemd 状态不明 / deactivating / cgroup 非空 / 仍有遗留进程)→ 409 vmm_stop_unconfirmed。
+    destroy 因此什么都不删、预留保持,调用方稍后重试。"""
+
+    PUBLIC_MESSAGE = "sandbox runtime is not confirmed stopped"
+
+
+class SandboxBusy(RuntimeError):
+    """暖池 claim 的快照来源正被另一个操作占用(如它自己在 resume / destroy)→ 409 sandbox_busy,可重试。"""
+
+    PUBLIC_MESSAGE = "snapshot source is busy with another operation"
+
+
+# ---- tap 名 / guest /30 预留表 ----
+# sid → (tap 名, /30)。在 _TAP_ADDR_LOCK 内"查重 + 登记"一步完成,建 tap 之前就已发布所有权;
+# 从 create/resume/template 开始一直持有到 destroy(suspend 期间也保留:guest IP 固化在快照里)。
+# 操作失败时由 _reserve_tap 返回的回滚函数撤销(含暖池来源的所有权恢复)。
+# 节点重启后由 _recover_tap_reservations 从各沙盒目录的 runtime.json 重建。
+# 锁顺序:_TAP_ADDR_LOCK → _LOCK,别处不得反向持有。
+_TAP_ADDR_LOCK = threading.Lock()
+_TAP_RESERVATIONS: dict[str, tuple[str, "ipaddress.IPv4Network"]] = {}
+# 隔离:操作失败后无法确认 VMM 已停的沙盒。预留一直保留(连同一 sid 的重试也拒绝),
+# 并持久化到 {SBX_BASE}/{sid}/tap-quarantine.json;只有 destroy 确认 VMM 已停后才解除。
+_TAP_QUARANTINE: set[str] = set()
+# 隔离沙盒可能仍在使用的其它目录(暖池 claim 失败时的 warm 来源目录):destroy 别的 id 时不得删除。
+_TAP_QUARANTINE_DIRS: dict[str, list[str]] = {}
+# 最近一次由本进程启动的 VMM pid(启动即记,destroy 确认停止后才清):任何"确认已停"都带上它,
+# 即使调用方手里没有 vm 字典(失败 / 回滚路径)。
+_LAUNCHED_PIDS: dict[str, int] = {}
+_TAP_QUARANTINE_FILE = "tap-quarantine.json"
+
+
+def _tap_block(tap_idx: int) -> "ipaddress.IPv4Network":
+    host_ip, _ = _tap_addresses(tap_idx)
+    return ipaddress.ip_network(f"{host_ip}/30", strict=False)
+
+
+def _kernel_tap_addrs() -> list[tuple[str, "ipaddress.IPv4Interface"]]:
+    """内核当前 fctap* 设备上的 IPv4 地址 → [(dev, addr/prefix)]。读取失败抛 TapInventoryError。"""
+    try:
+        out = subprocess.run(["ip", "-o", "-4", "addr", "show"], capture_output=True,
+                             text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TapInventoryError(f"cannot list tap addresses: {type(exc).__name__}") from exc
+    found: list[tuple[str, ipaddress.IPv4Interface]] = []
+    for line in out.splitlines():
+        parts = line.split()
+        # 形如: "12: fctap7    inet 172.18.7.1/30 brd ... scope global fctap7 ..."
+        if len(parts) < 4 or "inet" not in parts:
+            continue
+        dev = parts[1].rstrip(":")
+        if not dev.startswith("fctap"):
+            continue
+        try:
+            found.append((dev, ipaddress.ip_interface(parts[parts.index("inet") + 1])))
+        except ValueError:
+            continue
+    return found
+
+
+def _tap_owner(tap: str) -> str | None:
+    """预留表里持有该 tap 名的沙盒(调用方持 _TAP_ADDR_LOCK)。"""
+    for owner, (owned_tap, _) in _TAP_RESERVATIONS.items():
+        if owned_tap == tap:
+            return owner
+    return None
+
+
+def _tap_conflict(sid: str, detail: str) -> TapAddressConflict:
+    log_event("warning", "tap_address_conflict", sandbox_id=sid, detail=detail)
+    return TapAddressConflict(detail)
+
+
+def _reserve_tap(sid: str, tap_idx: int, source_sid: str | None = None):
+    """为 sid 预留 fctap{tap_idx} 及其 /30,返回回滚函数(操作失败时调用)。冲突抛 TapAddressConflict。
+
+    tap_idx 来自控制面全局只增计数器,>255 后的地址映射按 16384 个 /30 取模回绕(见 _tap_addresses),
+    不同 tap_idx 可能映射到同一 /30;内核允许两块网卡配同一网段,host→guest 的流量会走先装的那条
+    路由,即送进另一个租户的 VM。所以:
+      · 预留表里别的沙盒持有同名 tap 或重叠 /30 → 冲突;
+      · 内核里有重叠地址的 fctap* 设备,且它不是本沙盒(或被接管来源)持有、也不是本次要重建的
+        无主同名残留 → 冲突(不删别人的设备);
+      · 读不到内核清单 → TapInventoryError(fail closed)。
+    source_sid:暖池 claim 时的快照来源。只有它当前不在运行(suspended / 已不在 _VMS)才允许接管,
+    检查与所有权转移在同一把锁内完成;回滚时把预留还给来源。"""
+    tap = f"fctap{tap_idx}"
+    block = _tap_block(tap_idx)
+    with _TAP_ADDR_LOCK:
+        if source_sid:
+            with _LOCK:
+                source = _VMS.get(source_sid)
+                if source and source.get("state") != "suspended":
+                    raise RuntimeError(
+                        f"snapshot source {source_sid} is still "
+                        f"{source.get('state', 'unknown')}"
+                    )
+        exempt = {sid} | ({source_sid} if source_sid else set())
+        quarantined = exempt & _TAP_QUARANTINE
+        if quarantined:
+            log_event("warning", "tap_quarantined_reserve_refused", sandbox_id=sid,
+                      detail=sorted(quarantined))
+            raise TapQuarantined(f"quarantined pending cleanup: {sorted(quarantined)}")
+        for owner, (owned_tap, owned_block) in _TAP_RESERVATIONS.items():
+            if owner in exempt:
+                continue
+            if owned_tap == tap or owned_block.overlaps(block):
+                raise _tap_conflict(sid, f"{tap} {block} reserved by {owner}")
+        for dev, iface in _kernel_tap_addrs():
+            if not iface.network.overlaps(block):
+                continue
+            owner = _tap_owner(dev)
+            if owner in exempt:
+                continue
+            # 无主设备(含同名)一律视为占用:不知道它属于谁、背后有没有活着的 VMM,
+            # 不删也不复用。控制面 create 会换新 tap_idx 重试。
+            raise _tap_conflict(sid, f"{block} configured on {dev} (owner {owner})")
+        previous = {k: _TAP_RESERVATIONS[k] for k in exempt if k in _TAP_RESERVATIONS}
+        if source_sid:
+            _TAP_RESERVATIONS.pop(source_sid, None)
+        mine = (tap, block)
+        _TAP_RESERVATIONS[sid] = mine
+
+    def rollback() -> None:
+        with _TAP_ADDR_LOCK:
+            if _TAP_RESERVATIONS.get(sid) == mine:
+                _TAP_RESERVATIONS.pop(sid, None)
+                for key, value in previous.items():
+                    _TAP_RESERVATIONS.setdefault(key, value)
+    return rollback
+
+
+def _teardown_owned_tap(sid: str, tap: str, pids: tuple[int, ...] = ()) -> bool:
+    """只删 sid 自己预留(或无人预留)的 tap,绝不删别的沙盒的设备。
+    "查所有者 + 删除"在同一把锁内完成,期间别的请求不能接管这个 tap 名。
+
+    删除前必须先通过唯一的严格停止检查(_confirm_vmm_stopped,含已知 pid):
+    VMM 可能还在用这个 tap,删了它 guest 网络断、地址又空出来被别人拿走。
+    未确认 → 不删,把预留隔离起来(保留预留 + 持久化),返回 False。"""
+    if not tap:
+        return True
+    if not _confirm_vmm_stopped(sid, pids=pids):
+        log_event("error", "tap_teardown_deferred_vmm_unconfirmed", sandbox_id=sid)
+        _quarantine_tap(sid)
+        return False
+    with _TAP_ADDR_LOCK:
+        owner = _tap_owner(tap)
+        if owner not in (None, sid):
+            log_event("warning", "tap_teardown_skipped", sandbox_id=sid, owner=owner)
+            return True
+        _teardown_tap(tap)
+    _clear_quarantine(sid)   # 之前因"未确认"被隔离的,现在确认停了:放开(预留仍在,可 resume)
+    return True
+
+
+def _proc_scannable() -> bool:
+    """能否枚举 /proc 找遗留(systemd 之前)的 Firecracker 子进程。非 Linux 仅开发环境,视为可。"""
+    return not sys.platform.startswith("linux") or os.access("/proc", os.R_OK)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, TypeError):
+        return True  # 存在但不能探 / 值异常:保守当存活
+    # 已退出但还没被回收的僵尸进程不再占用 tap / 内存:State 为 Z 视为已停。
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as stream:
+            raw = stream.read()
+        if raw.rsplit(b")", 1)[1].split()[0] == b"Z":
+            return False
+        # pid 被别的进程复用:命令行里没有 firecracker / jailer 就不是我们的 VMM。
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as stream:
+            cmdline = stream.read()
+        if cmdline and b"firecracker" not in cmdline and b"jailer" not in cmdline:
+            return False
+        return True
+    except (OSError, IndexError, ValueError):
+        return True
+
+
+def _confirm_vmm_stopped(sid: str, timeout: float = 5.0,
+                         pids: tuple[int, ...] = ()) -> bool:
+    """确认 sid 没有存活的 VMM,必须是"明确已停",任何不明状态都当未确认:
+      · host-systemd:unit 必须明确 stopped(inactive/failed、MainPID=0、cgroup 为空,
+        由 sbx-vmm-runtime status 判定;deactivating / 状态读不到 / 缺 stopped 字段都算未确认);
+      · 两种模式都还要确认没有遗留的 legacy 子进程:按 api socket 扫 /proc(扫不了 = 未确认),
+        并检查已知 pid(pids)。
+    """
+    d = f"{SBX_BASE}/{sid}"
+    deadline = time.monotonic() + timeout
+    pids = tuple(dict.fromkeys([*pids, _LAUNCHED_PIDS.get(sid, 0)]))
+    while True:
+        try:
+            stopped = True
+            if VMM_LAUNCH_MODE == "host-systemd":
+                stopped = _runtime_status(sid, strict=True).get("stopped") is True
+            if stopped:
+                if not _proc_scannable():
+                    stopped = False
+                else:
+                    # strict:枚举失败(异常)→ 落到下面的 except → 未确认,而不是"没有遗留进程"
+                    stopped = not any(
+                        _legacy_vmm_pid(f"{d}/{name}", strict=True)
+                        for name in ("api.sock", "api-resume.sock")
+                    ) and not any(_pid_alive(p) for p in pids if p)
+            if stopped:
+                return True
+        except Exception:
+            pass
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.2)  # nosemgrep: arbitrary-sleep -- 等 VMM 退出
+
+
+def _clear_quarantine(sid: str) -> None:
+    """VMM 已确认停止:解除隔离(内存 + 磁盘标记),预留本身保留给后续 resume。"""
+    with _TAP_ADDR_LOCK:
+        was = sid in _TAP_QUARANTINE
+        _TAP_QUARANTINE.discard(sid)
+        _TAP_QUARANTINE_DIRS.pop(sid, None)
+    if was:
+        try:
+            os.remove(f"{SBX_BASE}/{_validated_vmm_id(sid)}/{_TAP_QUARANTINE_FILE}")
+        except OSError:
+            pass
+
+
+def _quarantine_tap(sid: str, extra_dirs: tuple[str, ...] = ()) -> None:
+    """保留 sid 的预留并持久化隔离标记(VMM 可能仍在用这个 tap / guest IP 及 extra_dirs)。"""
+    dirs = sorted({d for d in (_managed_sandbox_dir(p) for p in extra_dirs) if d})
+    with _TAP_ADDR_LOCK:
+        _TAP_QUARANTINE.add(sid)
+        _TAP_QUARANTINE_DIRS[sid] = dirs
+        reserved = _TAP_RESERVATIONS.get(sid)
+    log_event("error", "tap_quarantined", sandbox_id=sid)
+    if not reserved:
+        return
+    try:
+        path = f"{SBX_BASE}/{_validated_vmm_id(sid)}/{_TAP_QUARANTINE_FILE}"
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp-{os.getpid()}-{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as stream:  # 原子写:不会留下半截标记
+            json.dump({"tap": reserved[0], "block": str(reserved[1]), "dirs": dirs}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except Exception as exc:
+        log_event("error", "tap_quarantine_persist_failed", sandbox_id=sid,
+                  error_type=type(exc).__name__)
+
+
+def _release_or_quarantine(sid: str, rollback, extra_dirs: tuple[str, ...] = ()) -> bool:
+    """操作失败后的收尾:VMM 确认已停 → 回滚预留,返回 True(调用方可删本次产物);
+    否则隔离(预留保留、持久化,连同 extra_dirs 一起保护),返回 False(调用方不得删任何文件)。"""
+    if _confirm_vmm_stopped(sid):
+        rollback()
+        _clear_quarantine(sid)
+        _LAUNCHED_PIDS.pop(sid, None)   # 已确认停止:旧 pid 作废(防 pid 复用)
+        return True
+    _quarantine_tap(sid, extra_dirs)
+    return False
+
+
+def _recover_tap_reservations() -> int:
+    """节点重启:从 SBX_BASE/*/runtime.json 重建预留表(含 suspended 沙盒,它们的 IP 固化在快照里)。
+    已被其它沙盒 owned_dirs 收编的目录(暖池 claim 的来源)不单独预留。返回重建条数。"""
+    if not os.path.isdir(SBX_BASE):
+        return 0
+    records: dict[str, dict] = {}
+    for sid in os.listdir(SBX_BASE):
+        if not _VMM_ID_RE.fullmatch(sid) or not os.path.isdir(f"{SBX_BASE}/{sid}"):
+            continue
+        metadata = _load_runtime_metadata(sid)
+        qpath = f"{SBX_BASE}/{sid}/{_TAP_QUARANTINE_FILE}"
+        if os.path.exists(qpath):
+            try:
+                with open(qpath, encoding="utf-8") as stream:
+                    q = json.load(stream)
+                net = ipaddress.ip_network(str(q["block"]))
+                metadata = {**metadata, "tap": str(q["tap"]),
+                            "ip": str(net.network_address + 2), "state": "running"}
+                with _TAP_ADDR_LOCK:
+                    _TAP_QUARANTINE_DIRS[sid] = [str(d) for d in q.get("dirs") or []]
+            except (OSError, ValueError, KeyError, TypeError):
+                log_event("error", "tap_quarantine_unreadable", sandbox_id=sid)
+            with _TAP_ADDR_LOCK:
+                _TAP_QUARANTINE.add(sid)
+        if metadata:
+            records[sid] = metadata
+        elif os.path.exists(_runtime_metadata_path(sid)):
+            # 读不出来就无法预留它的地址(之后可能被新沙盒占用,resume 时 409):至少要可观测。
+            log_event("error", "tap_reservation_metadata_unreadable", sandbox_id=sid)
+    adopted = {
+        os.path.basename(str(path))
+        for sid in records
+        # 只认节点可信的归属账本(Continuum #3),不再信 runtime.json 里可能是旧版写进去的额外目录
+        for path in _node_owned_dirs(sid)
+        if os.path.basename(str(path)) != sid
+    }
+    # running 优先:同一 /30 若出现两份记录(不应发生),保留正在运行的那份。
+    ordered = sorted(records.items(), key=lambda kv: kv[1].get("state") != "running")
+    recovered = 0
+    with _TAP_ADDR_LOCK:
+        for sid, meta in ordered:
+            if sid in adopted or sid in _TAP_RESERVATIONS:
+                continue
+            tap_idx = int(meta.get("tap_idx", 0) or 0)
+            tap = str(meta.get("tap", "") or (f"fctap{tap_idx}" if tap_idx > 0 else ""))
+            try:
+                ip = ipaddress.ip_address(str(meta.get("ip", "")))
+            except ValueError:
+                continue
+            if not tap:
+                continue
+            block = ipaddress.ip_network(f"{ip}/30", strict=False)
+            clash = [o for o, (t, b) in _TAP_RESERVATIONS.items() if t == tap or b.overlaps(block)]
+            if clash:
+                log_event("error", "tap_reservation_recover_conflict", sandbox_id=sid,
+                          owner=clash[0])
+                continue
+            _TAP_RESERVATIONS[sid] = (tap, block)
+            recovered += 1
+    return recovered
+
+
+def _setup_tap(tap_idx: int, sid: str) -> tuple[str, str, str]:
+    """建 tap + /30 子网。返回 (tap_name, host_ip, guest_ip)。
+    调用方必须已用 _reserve_tap 为 sid 预留了这个 tap_idx,否则拒绝(不删/不建任何设备)。"""
+    tap = f"fctap{tap_idx}"
+    with _TAP_ADDR_LOCK:
+        if _TAP_RESERVATIONS.get(sid, ("",))[0] != tap:
+            raise RuntimeError(f"tap {tap} is not reserved for sandbox {sid}")
+        return _setup_tap_locked(tap_idx)
+
+
+def _setup_tap_locked(tap_idx: int) -> tuple[str, str, str]:
     tap      = f"fctap{tap_idx}"
     host_ip, guest_ip = _tap_addresses(tap_idx)
     host_if  = _host_iface()
@@ -1223,6 +1609,8 @@ def _launch_vmm(
         pid = int(result.get("pid", 0) or 0)
         sock = str(result.get("socket", ""))
         unit = str(result.get("unit", "")) or _runtime_unit_name(sid)
+        if pid > 0:
+            _LAUNCHED_PIDS[sandbox_id] = pid
         if pid <= 0 or not sock:
             raise RuntimeError("host runtime did not return pid/socket")
         _link_runtime_socket(sid, socket_name, sock)
@@ -1250,6 +1638,7 @@ def _launch_vmm(
             stdout=log_file,
             stderr=log_file,
         )
+    _LAUNCHED_PIDS[sandbox_id] = process.pid
     return process.pid, sock, ""
 
 
@@ -1279,7 +1668,7 @@ def _legacy_vmm_pid(api_socket, *, strict: bool = False) -> int | None:
     try:
         proc_entries = os.scandir("/proc")
     except OSError:
-        if strict:
+        if strict and sys.platform.startswith("linux"):
             raise
         return None
     with proc_entries:
@@ -1299,10 +1688,10 @@ def _legacy_vmm_pid(api_socket, *, strict: bool = False) -> int | None:
                     if value == "--api-sock" and argv[index + 1] in expected:
                         return int(entry.name)
             except (FileNotFoundError, ProcessLookupError):
-                continue  # 进程已退出,不再是候选
+                continue  # 进程在枚举期间退出
             except (OSError, ValueError):
                 if strict:
-                    raise  # 读不到该 PID 的 cmdline:存活状态未知,不能当作没有 VMM
+                    raise  # 读不了(权限等):无法排除它就是 VMM
                 continue
     return None
 
@@ -1311,6 +1700,16 @@ def _read_proc_cmdline(path: str) -> bytes:
     """Small indirection kept patchable in unit tests."""
     with open(path, "rb") as stream:
         return stream.read()
+
+
+def _stop_vmm_best_effort(sandbox_id: str, vm: dict) -> None:
+    """发出停止指令,但不让宿主侧的 stop 失败(helper 非零退出 / 超时)变成通用 500。
+    是否真的停了由唯一的严格检查 _confirm_vmm_stopped 判定:未确认 → 隔离 / 不删 TAP / 类型化 409。"""
+    try:
+        _stop_vmm(sandbox_id, vm)
+    except Exception as exc:
+        log_event("error", "vmm_stop_failed", sandbox_id=sandbox_id,
+                  error_type=type(exc).__name__)
 
 
 def _stop_vmm(sandbox_id: str, vm: dict) -> None:
@@ -1330,7 +1729,7 @@ def _stop_vmm(sandbox_id: str, vm: dict) -> None:
             pass
         return
     runtime = _runtime_status(sandbox_id)
-    if runtime.get("active"):
+    if runtime.get("active") or runtime.get("stopped") is False:  # 含 deactivating / cgroup 未空
         _host_control(
             HOST_VMM_CTL,
             ["stop", "--id", _validated_vmm_id(sandbox_id)],
@@ -1355,29 +1754,13 @@ def _clear_stale_vsock_socket(sandbox_id: str) -> None:
             tracked = sid in _VMS
         if tracked:
             raise RuntimeError(f"sandbox {sid} is tracked; refusing to clear vsock socket")
-        if VMM_LAUNCH_MODE == "host-systemd":
-            # 只认 helper 的显式 stopped 证明;active=false 也可能是 deactivating
-            # (MainPID 仍存在)或 systemd 查询失败,不能当作已停止。
-            status = _runtime_status(sid, strict=True)
-            if status.get("stopped") is not True:
-                raise RuntimeError(
-                    f"sandbox {sid} runtime is not confirmed stopped; "
-                    "refusing to clear vsock socket"
-                )
-        else:
-            try:
-                running = _legacy_vmm_pid(
-                    [f"{SBX_BASE}/{sid}/api.sock",
-                     f"{SBX_BASE}/{sid}/api-resume.sock"],
-                    strict=True,
-                )
-            except OSError as exc:
-                raise RuntimeError(
-                    f"sandbox {sid} process table unreadable; "
-                    "refusing to clear vsock socket"
-                ) from exc
-            if running:
-                raise RuntimeError(f"sandbox {sid} VMM is still running")
+        # 与 destroy / 回滚路径共用唯一的严格停止检查:systemd 明确 stopped(含空 cgroup)、
+        # 没有遗留 legacy 进程、进程表可读、已知 pid 已退出;任何不明状态都拒绝而不是猜测。
+        if not _confirm_vmm_stopped(sid, timeout=0):
+            raise RuntimeError(
+                f"sandbox {sid} runtime is not confirmed stopped; "
+                "refusing to clear vsock socket"
+            )
         path = f"{SBX_BASE}/{sid}/v.sock"
         if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
             os.remove(path)
@@ -1406,7 +1789,7 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
     )
 
     if not _wait_sock(sock, timeout=30.0):
-        _stop_vmm(
+        _stop_vmm_best_effort(
             sandbox_id,
             {"pid": pid, "runtime_unit": runtime_unit},
         )
@@ -1468,7 +1851,7 @@ def _start_fc(sandbox_id: str, rootfs: str, tap: str, cpu: int,
         _fc(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
         _pin_vcpu_threads(sandbox_id, pid)
     except Exception:
-        _stop_vmm(
+        _stop_vmm_best_effort(
             sandbox_id,
             {"pid": pid, "runtime_unit": runtime_unit},
         )
@@ -1844,6 +2227,20 @@ def op_create(body: dict) -> dict:
 
 def _create_reserved(sid: str, body: dict, tap_idx: int, cpu: int,
                      mem_mib: int, kernel: str, env: dict) -> dict:
+    # 先预留 tap 名 + /30(冲突尽早 409,不写任何文件);失败路径一律回滚预留。
+    rollback_tap = _reserve_tap(sid, tap_idx)
+    try:
+        return _create_with_tap(sid, body, tap_idx, cpu, mem_mib, kernel, env)
+    except BaseException:
+        with _LOCK:
+            registered = (_VMS.get(sid) or {}).get("state") == "running"
+        if not registered:
+            _release_or_quarantine(sid, rollback_tap)
+        raise
+
+
+def _create_with_tap(sid: str, body: dict, tap_idx: int, cpu: int,
+                     mem_mib: int, kernel: str, env: dict) -> dict:
     d = f"{SBX_BASE}/{sid}"
     _no_symlink(d, "id")
     os.makedirs(d, exist_ok=True)
@@ -1857,7 +2254,7 @@ def _create_reserved(sid: str, body: dict, tap_idx: int, cpu: int,
     subprocess.run(["cp", "--reflink=auto", src_rootfs, dest_rootfs], check=True)
     os.chmod(dest_rootfs, 0o644)
 
-    tap, host_ip, guest_ip = _setup_tap(tap_idx)
+    tap, host_ip, guest_ip = _setup_tap(tap_idx, sid)
 
     try:
         pid, sock, runtime_unit = _start_fc(
@@ -1875,7 +2272,7 @@ def _create_reserved(sid: str, body: dict, tap_idx: int, cpu: int,
             ),
         )
     except Exception:
-        _teardown_tap(tap)
+        _teardown_owned_tap(sid, tap)
         raise
 
     vm = {
@@ -1899,8 +2296,8 @@ def _create_reserved(sid: str, body: dict, tap_idx: int, cpu: int,
         with _LOCK:
             if _VMS.get(sid) is vm:
                 _VMS.pop(sid, None)
-        _stop_vmm(sid, vm)
-        _teardown_tap(tap)
+        _stop_vmm_best_effort(sid, vm)
+        _teardown_owned_tap(sid, tap, (pid,))
         raise
     return {"state": "running", "ip": guest_ip}
 
@@ -1943,6 +2340,10 @@ def _persist_runtime_metadata(sid: str, vm: dict) -> None:
         "owned_dirs": sorted(set(owned_dirs)),
         "vcpus": int(vm.get("vcpus", 0) or 0),
     }
+    if vm.get("suspend_pending_stop"):
+        # 快照已定稿、等停止确认:node-agent 重启后必须还能认出来(否则重试会再打一次 Diff 覆盖快照)
+        payload["suspend_pending_stop"] = str(vm["suspend_pending_stop"])
+        payload["suspend_pending_meta"] = list(vm.get("suspend_pending_meta") or ("diff", 0.0))
     target = _runtime_metadata_path(sid)
     temporary = (
         f"{target}.tmp-{os.getpid()}-{threading.get_ident()}"
@@ -2170,20 +2571,6 @@ def _snapshot_source(sid: str, snap_dir: str) -> tuple[str | None, str | None]:
     return os.path.basename(source_dir), source_dir
 
 
-def _ensure_resume_source_available(sid: str, snap_dir: str) -> None:
-    """A warm snapshot may only be claimed from an inactive source VM."""
-    source_sid, _ = _snapshot_source(sid, snap_dir)
-    if not source_sid:
-        return
-    with _LOCK:
-        source = _VMS.get(source_sid)
-        if source and source.get("state") != "suspended":
-            raise RuntimeError(
-                f"snapshot source {source_sid} is still "
-                f"{source.get('state', 'unknown')}"
-            )
-
-
 def _register_resumed_vm(sid: str, vm: dict, snap_dir: str) -> None:
     """Atomically transfer a warm snapshot's local ownership to real sid."""
     sandbox_dir = _managed_sandbox_dir(f"{SBX_BASE}/{sid}")
@@ -2247,8 +2634,12 @@ def _op_destroy_locked(sid: str) -> dict:
         vm = _VMS.get(sid)
     sandbox_dir = _managed_sandbox_dir(f"{SBX_BASE}/{sid}")
     if not vm and VMM_LAUNCH_MODE == "host-systemd":
-        runtime = _runtime_status(sid, strict=True)
-        if runtime.get("active"):
+        try:
+            runtime = _runtime_status(sid, strict=True)
+        except Exception as exc:
+            raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE) from exc
+        # 只有"明确已停"才可以跳过 stop:deactivating / 状态不明 / cgroup 非空都要再发一次 stop。
+        if runtime.get("stopped") is not True:
             metadata = _load_runtime_metadata(sid)
             vm = {
                 "state": "running",
@@ -2265,12 +2656,22 @@ def _op_destroy_locked(sid: str) -> dict:
                 "owned_dirs": _node_owned_dirs(sid),
             }
     if not vm and sandbox_dir and _live_runtime_socket(sandbox_dir):
-        raise RuntimeError(
-            f"sandbox {sid} has a live Firecracker socket but is not tracked"
-        )
+        log_event("error", "destroy_untracked_live_socket", sandbox_id=sid)
+        raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
     if vm:
-        _stop_vmm(sid, vm)
-        _teardown_tap(vm.get("tap", ""))
+        try:
+            _stop_vmm_best_effort(sid, vm)
+        except Exception as exc:
+            log_event("error", "vmm_stop_failed", sandbox_id=sid,
+                      error_type=type(exc).__name__)
+    # 只有确认 VMM 已停,才删 tap、删目录、释放预留;否则保持原样(调用方重试 destroy)。
+    known_pids = (int(vm.get("pid") or 0),) if vm else ()
+    if not _confirm_vmm_stopped(sid, pids=known_pids):
+        log_event("error", "vmm_stop_unconfirmed", sandbox_id=sid)
+        raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
+    if vm:
+        if not _teardown_owned_tap(sid, vm.get("tap", ""), known_pids):
+            raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
         with _LOCK:
             if _VMS.get(sid) is vm:
                 _VMS.pop(sid, None)
@@ -2285,10 +2686,32 @@ def _op_destroy_locked(sid: str) -> dict:
             if sandbox_dir else []
         ),
     }
+    # 暖池 claim 后,warm 来源目录归真实沙盒所有(它的 VMM 正映射着里面的快照/rootfs)。
+    # 销毁 warm id 时绝不能删别的沙盒仍拥有的目录。
+    with _LOCK:
+        others = {
+            managed
+            for other, entry in _VMS.items() if other != sid
+            for path in [entry.get("dir", ""), *(entry.get("owned_dirs") or [])]
+            if path and (managed := _managed_sandbox_dir(str(path)))
+        }
+    with _TAP_ADDR_LOCK:
+        others.update(
+            d for other, dirs in _TAP_QUARANTINE_DIRS.items() if other != sid for d in dirs
+        )
     for owned_dir in _owned_runtime_dirs(sid, cleanup_vm):
+        if owned_dir in others:
+            log_event("warning", "destroy_skipped_adopted_dir", sandbox_id=sid)
+            continue
         shutil.rmtree(owned_dir, ignore_errors=True)
         _clear_base_hash_cache(owned_dir)
+    # VM 已停、目录(含 runtime.json / 隔离标记)已删,才释放 tap/子网预留并解除隔离。
+    _LAUNCHED_PIDS.pop(sid, None)
     _remove_ownership(sid)
+    with _TAP_ADDR_LOCK:
+        _TAP_RESERVATIONS.pop(sid, None)
+        _TAP_QUARANTINE.discard(sid)
+        _TAP_QUARANTINE_DIRS.pop(sid, None)
     return {"deleted": True}
 
 
@@ -2485,6 +2908,39 @@ def op_create_from_template(body: dict) -> dict:
 
 def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
                                    meta: dict, source_id: str) -> dict:
+    # 先预留 tap/子网,再写任何文件;失败时回滚预留并删掉本请求创建的产物
+    # (否则残留的 vm.mem.base 硬链接会让同 id 换新 tap_idx 的重试在 os.link 上失败)。
+    d = f"{SBX_BASE}/{sid}"
+    _no_symlink(d, "id")
+    # 目标产物已存在(如重启后同 id 的 suspended 沙盒)→ 直接拒绝,绝不进入清理逻辑,
+    # 否则回滚会把别人的快照当成本次产物删掉。
+    targets = [f"{d}/snap/vm.mem.base", f"{d}/snap/vm.snapshot.base",
+               f"{d}/snap/vm.snapshot.tpl", f"{d}/rootfs.ext4", f"{d}/{_TEMPLATE_SOURCE_FILE}"]
+    if any(os.path.lexists(path) for path in targets):
+        raise RuntimeError(f"sandbox {sid} already has local state")
+    rollback_tap = _reserve_tap(sid, tap_idx)
+    created: list[str] = []
+    dir_preexisted = os.path.isdir(d)
+    try:
+        return _create_from_template_with_tap(sid, tdir, tap_idx, meta, source_id, created)
+    except BaseException:
+        with _LOCK:
+            registered = sid in _VMS
+        # VMM 未确认停止 → 隔离:预留保留、产物原样保留(VMM 可能仍映射着 vm.mem.base 等文件)。
+        if not registered and _release_or_quarantine(sid, rollback_tap):
+            if dir_preexisted:
+                for path in reversed(created):
+                    try:
+                        os.remove(path)
+                    except FileNotFoundError:
+                        pass
+            else:
+                shutil.rmtree(d, ignore_errors=True)
+        raise
+
+
+def _create_from_template_with_tap(sid: str, tdir: str, tap_idx: int, meta: dict,
+                                   source_id: str, created: list[str]) -> dict:
     st = os.stat(f"{tdir}/vm.mem")
     with _BASE_HASH_CACHE_LOCK:
         if (st.st_dev, st.st_ino) not in _TEMPLATE_DIGESTS:
@@ -2494,15 +2950,29 @@ def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
     d = f"{SBX_BASE}/{sid}"
     snap_dir = f"{d}/snap"
     os.makedirs(snap_dir, exist_ok=True)
+    # 每个产物落盘成功后才记入 created(回滚只删本请求确实写出的文件)。
+    # 中途失败的 cp/copyfile 可能留下半截文件:目标在调用方已确认原本不存在,一并记入。
     os.link(f"{tdir}/vm.mem", f"{snap_dir}/vm.mem.base")
-    shutil.copyfile(f"{tdir}/vm.snapshot", f"{snap_dir}/vm.snapshot.base")
-    shutil.copyfile(f"{tdir}/vm.snapshot", f"{snap_dir}/vm.snapshot.tpl")
-    subprocess.run(["cp", "--reflink=auto", f"{tdir}/rootfs.ext4", f"{d}/rootfs.ext4"],
-                   check=True, capture_output=True)
+    created.append(f"{snap_dir}/vm.mem.base")
+    for dst, write in (
+        (f"{snap_dir}/vm.snapshot.base",
+         lambda p: shutil.copyfile(f"{tdir}/vm.snapshot", p)),
+        (f"{snap_dir}/vm.snapshot.tpl",
+         lambda p: shutil.copyfile(f"{tdir}/vm.snapshot", p)),
+        (f"{d}/rootfs.ext4",
+         lambda p: subprocess.run(["cp", "--reflink=auto", f"{tdir}/rootfs.ext4", p],
+                                  check=True, capture_output=True)),
+    ):
+        try:
+            write(dst)
+        finally:
+            if os.path.lexists(dst):
+                created.append(dst)
     os.chmod(f"{d}/rootfs.ext4", 0o644)
-    with open(f"{d}/{_TEMPLATE_SOURCE_FILE}", "w") as stream:
+    with open(f"{d}/{_TEMPLATE_SOURCE_FILE}", "x") as stream:
+        created.append(f"{d}/{_TEMPLATE_SOURCE_FILE}")
         stream.write(source_id)
-    tap, host_ip, guest_ip = _setup_tap(tap_idx)
+    tap, host_ip, guest_ip = _setup_tap(tap_idx, sid)
     mem_mib = max(1, st.st_size // (1024 * 1024))
     pid, runtime_unit = 0, ""
     try:
@@ -2510,7 +2980,7 @@ def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
             sid, "api-resume.sock", mem_mib, bind_dirs=[d], log_name="vm-resume.log",
             bind_aliases=[(d, source_id)])
         if not _wait_sock(sock):
-            _stop_vmm(sid, {"pid": pid, "runtime_unit": runtime_unit})
+            _stop_vmm_best_effort(sid, {"pid": pid, "runtime_unit": runtime_unit})
             raise RuntimeError("firecracker resume socket 未就绪")
         _prepin_vmm(sid, pid, int(meta.get("vcpus") or 1))
         t_load = time.monotonic()
@@ -2526,15 +2996,20 @@ def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
         pinned = _pin_vcpu_threads(sid, pid)
     except Exception:
         if pid:
-            _stop_vmm(sid, {"pid": pid, "runtime_unit": runtime_unit})
-        _teardown_tap(tap)
+            _stop_vmm_best_effort(sid, {"pid": pid, "runtime_unit": runtime_unit})
+        _teardown_owned_tap(sid, tap, (pid,))
         raise
     vm = {"state": "running", "pid": pid, "sock": sock, "tap": tap, "tap_idx": tap_idx,
           "ip": guest_ip, "dir": d, "runtime_unit": runtime_unit, "template": meta.get("source_id"),
           "vcpus": len(pinned) or int(meta.get("vcpus") or 1)}
+    try:
+        _persist_runtime_metadata(sid, vm)
+    except Exception:
+        _stop_vmm_best_effort(sid, vm)
+        _teardown_owned_tap(sid, tap, (pid,))
+        raise
     with _LOCK:
         _VMS[sid] = vm
-    _persist_runtime_metadata(sid, vm)
     # guest 内的 IP/网关仍是模板源的,经 vsock 改成本沙盒 tap 的 /30
     net_ok = False
     for _ in range(10):
@@ -2569,127 +3044,144 @@ def op_suspend(body: dict) -> dict:
     # 方案 B：JuiceFS 模式下，暂停前先 flush 脏页到 S3
     # writeback 缓存里的脏页只有 flush 后才安全。
     # 通过 SSH/exec 在 guest 内执行 sync；失败不阻断（尽力而为）
-    if JUICEFS_ENABLED and vm.get("ip"):
+    # TCP 经 guest_relay 绑定到本沙盒自己的 tap(见 _guest_ssh_argv);确定不了 tap 就不 SSH。
+    ssh_argv = (
+        _guest_ssh_argv(vm, "sync; juicefs sync --help >/dev/null 2>&1 && sync || sync", 3)
+        if JUICEFS_ENABLED else None
+    )
+    if ssh_argv:
         try:
-            subprocess.run(
-                ["ssh", "-o", "StrictHostKeyChecking=no",
-                 "-o", "ConnectTimeout=3", "-o", "BatchMode=yes",
-                 f"root@{vm['ip']}", "sync; juicefs sync --help >/dev/null 2>&1 && sync || sync"],
-                timeout=10, capture_output=True,
-            )
+            subprocess.run(ssh_argv, timeout=10, capture_output=True)
         except Exception:
             pass  # flush 失败不阻断 suspend，但可能丢最近几秒写入
 
-    # 暂停
-    _fc(sock, "PATCH", "/vm", {"state": "Paused"})
+    def _take_snapshot() -> tuple[str, float]:
+        # 暂停
+        _fc(sock, "PATCH", "/vm", {"state": "Paused"})
 
-    # 快照策略(方案C + Diff):
-    #   已有 base(op_snapshot_base 预热打过) → Diff 快照(只写脏页,~百MB,秒级)
-    #   无 base(未预热/预热失败) → Full 快照(写全量内存)并留一份作 base,后续可 Diff
-    # 快照落 snap_dir(位于持久状态 EBS),spot 终止后卷幸存,无需传 S3。
-    # 注:同事曾因"resume 后脏页位图重置 → 再 suspend 时 diff 退化成 full"放弃 Diff 改纯 Full;
-    #    本方案 P0(op_resume 里 load 设 track_dirty_pages + merged 转正 base)已解决该问题,
-    #    多代接力已实测 PASS,故保留 Diff。
-    base_snap  = f"{snap_dir}/vm.snapshot.base"
-    base_mem   = f"{snap_dir}/vm.mem.base"
-    diff_snap  = f"{snap_dir}/vm.snapshot"
-    diff_mem   = f"{snap_dir}/vm.mem"
-    has_base   = os.path.exists(base_mem)
+        # 快照策略(方案C + Diff):
+        #   已有 base(op_snapshot_base 预热打过) → Diff 快照(只写脏页,~百MB,秒级)
+        #   无 base(未预热/预热失败) → Full 快照(写全量内存)并留一份作 base,后续可 Diff
+        # 快照落 snap_dir(位于持久状态 EBS),spot 终止后卷幸存,无需传 S3。
+        # 注:同事曾因"resume 后脏页位图重置 → 再 suspend 时 diff 退化成 full"放弃 Diff 改纯 Full;
+        #    本方案 P0(op_resume 里 load 设 track_dirty_pages + merged 转正 base)已解决该问题,
+        #    多代接力已实测 PASS,故保留 Diff。
+        base_snap  = f"{snap_dir}/vm.snapshot.base"
+        base_mem   = f"{snap_dir}/vm.mem.base"
+        diff_snap  = f"{snap_dir}/vm.snapshot"
+        diff_mem   = f"{snap_dir}/vm.mem"
+        has_base   = os.path.exists(base_mem)
 
-    # 正常 suspend 留足 600s；Spot 疏散会传入剩余 deadline，确保阻塞中的
-    # Firecracker API 调用不会越过 120s 终止窗口。
-    snapshot_budget_s = max(
-        0.1, min(600.0, float(body.get("snapshot_timeout_s", 600)))
-    )
-    snapshot_started = time.monotonic()
-
-    def remaining_snapshot_timeout() -> float:
-        remaining = snapshot_budget_s - (
-            time.monotonic() - snapshot_started
+        # 正常 suspend 留足 600s；Spot 疏散会传入剩余 deadline，确保阻塞中的
+        # Firecracker API 调用不会越过 120s 终止窗口。
+        snapshot_budget_s = max(
+            0.1, min(600.0, float(body.get("snapshot_timeout_s", 600)))
         )
-        if remaining <= 0:
-            raise TimeoutError("snapshot deadline exhausted")
-        return max(0.1, remaining)
+        snapshot_started = time.monotonic()
 
-    t0 = time.monotonic()
-    snap_type = "diff"
-    try:
-        if not has_base:
-            # 无 base:Full 快照,同时保留一份作 base(供本 sandbox 后续 Diff)。
-            # 状态盘使用 reflink-enabled XFS，避免物理复制整份内存文件再次消耗
-            # EBS 吞吐和 120s 预算。
-            snap_type = "full"
-            _fc(sock, "PUT", "/snapshot/create", {
-                "snapshot_type": "Full",
-                "snapshot_path": diff_snap,
-                "mem_file_path": diff_mem,
-            }, timeout=remaining_snapshot_timeout())
-            subprocess.run(
-                ["cp", "--reflink=auto", diff_snap, base_snap],
-                check=True,
+        def remaining_snapshot_timeout() -> float:
+            remaining = snapshot_budget_s - (
+                time.monotonic() - snapshot_started
             )
-            subprocess.run(
-                ["cp", "--reflink=auto", diff_mem, base_mem],
-                check=True,
-            )
-        else:
-            # 有 base:Diff 快照(只写自 base 以来的脏页)
-            marker = f"{snap_dir}/{_INPLACE_MARKER}"
-            inplace = False
-            if _diff_mode(snap_dir) == "inplace":
-                staged = f"{diff_mem}.clone"
-                clone = subprocess.run(
-                    ["cp", "--reflink=always", base_mem, staged],
-                    capture_output=True, text=True,
-                )
-                if clone.returncode == 0:
-                    if VMM_LAUNCH_MODE == "host-systemd" and VMM_USE_JAILER:
-                        uid = _runtime_uid(sid)
-                        os.chown(staged, uid, uid)
-                    os.replace(staged, diff_mem)
-                    with open(marker, "w") as stream:
-                        stream.write("full\n")
-                    inplace = True
-                    snap_type = "diff-inplace"
-                else:
-                    try:
-                        os.remove(staged)
-                    except FileNotFoundError:
-                        pass
-            if not inplace:
-                try:
-                    os.remove(marker)
-                except FileNotFoundError:
-                    pass
-            try:
-                _fc(sock, "PUT", "/snapshot/create", {
-                    "snapshot_type": "Diff",
-                    "snapshot_path": diff_snap,
-                    "mem_file_path": diff_mem,
-                }, timeout=remaining_snapshot_timeout())
-            except Exception:
-                # Diff 失败(如未开 track_dirty_pages)→ 降级 Full，但必须
-                # 继续复用原始硬截止时间，不能重新获得一整份 timeout。
-                snap_type = "full-fallback"
+            if remaining <= 0:
+                raise TimeoutError("snapshot deadline exhausted")
+            return max(0.1, remaining)
+
+        t0 = time.monotonic()
+        snap_type = "diff"
+        try:
+            if not has_base:
+                # 无 base:Full 快照,同时保留一份作 base(供本 sandbox 后续 Diff)。
+                # 状态盘使用 reflink-enabled XFS，避免物理复制整份内存文件再次消耗
+                # EBS 吞吐和 120s 预算。
+                snap_type = "full"
                 _fc(sock, "PUT", "/snapshot/create", {
                     "snapshot_type": "Full",
                     "snapshot_path": diff_snap,
                     "mem_file_path": diff_mem,
                 }, timeout=remaining_snapshot_timeout())
+                subprocess.run(
+                    ["cp", "--reflink=auto", diff_snap, base_snap],
+                    check=True,
+                )
+                subprocess.run(
+                    ["cp", "--reflink=auto", diff_mem, base_mem],
+                    check=True,
+                )
+            else:
+                # 有 base:Diff 快照(只写自 base 以来的脏页)
+                marker = f"{snap_dir}/{_INPLACE_MARKER}"
+                inplace = False
+                if _diff_mode(snap_dir) == "inplace":
+                    staged = f"{diff_mem}.clone"
+                    clone = subprocess.run(
+                        ["cp", "--reflink=always", base_mem, staged],
+                        capture_output=True, text=True,
+                    )
+                    if clone.returncode == 0:
+                        if VMM_LAUNCH_MODE == "host-systemd" and VMM_USE_JAILER:
+                            uid = _runtime_uid(sid)
+                            os.chown(staged, uid, uid)
+                        os.replace(staged, diff_mem)
+                        with open(marker, "w") as stream:
+                            stream.write("full\n")
+                        inplace = True
+                        snap_type = "diff-inplace"
+                    else:
+                        try:
+                            os.remove(staged)
+                        except FileNotFoundError:
+                            pass
+                if not inplace:
+                    try:
+                        os.remove(marker)
+                    except FileNotFoundError:
+                        pass
+                try:
+                    _fc(sock, "PUT", "/snapshot/create", {
+                        "snapshot_type": "Diff",
+                        "snapshot_path": diff_snap,
+                        "mem_file_path": diff_mem,
+                    }, timeout=remaining_snapshot_timeout())
+                except Exception:
+                    # Diff 失败(如未开 track_dirty_pages)→ 降级 Full，但必须
+                    # 继续复用原始硬截止时间，不能重新获得一整份 timeout。
+                    snap_type = "full-fallback"
+                    _fc(sock, "PUT", "/snapshot/create", {
+                        "snapshot_type": "Full",
+                        "snapshot_path": diff_snap,
+                        "mem_file_path": diff_mem,
+                    }, timeout=remaining_snapshot_timeout())
 
-        # suspend 只有在完整性清单落盘并立即回读通过后才算成功。
-        _write_snapshot_manifest(snap_dir)
-        _record_snapshot_verification(snap_dir)
-    except Exception:
-        try:
-            _fc(sock, "PATCH", "/vm", {"state": "Resumed"})
+            # suspend 只有在完整性清单落盘并立即回读通过后才算成功。
+            _write_snapshot_manifest(snap_dir)
+            _record_snapshot_verification(snap_dir)
         except Exception:
-            pass
+            try:
+                _fc(sock, "PATCH", "/vm", {"state": "Resumed"})
+            except Exception:
+                pass
+            with _LOCK:
+                vm["state"] = "running"
+            _try_persist_runtime_metadata(sid, vm)
+            raise
+        dt = time.monotonic() - t0
+        return snap_type, dt
+
+    # 快照已完整落盘、只差"停 VMM 并确认"(上一次 suspend 在确认处失败):重试只做停止 / 确认 /
+    # 删 tap,不再 pause / 重新打快照(VMM 此时可能已经退出,socket 已死)。
+    if vm.get("suspend_pending_stop") == snap_dir:
+        snap_type, dt = vm.get("suspend_pending_meta", ("diff", 0.0))
+    else:
+        snap_type, dt = _take_snapshot()
+        vm["suspend_pending_stop"] = snap_dir
+        vm["suspend_pending_meta"] = (snap_type, dt)
+        # 快照已定稿、guest 已暂停:在确认停掉之前沙盒处于 "suspending" —— checkpoint /
+        # snapshot_base / 模板发布 / exec 都要求 running,一律拒绝,不会有人恢复 guest 后改动
+        # base / rootfs(否则重试里"只停不重打快照"会让旧快照与新数据错配)。
         with _LOCK:
-            vm["state"] = "running"
-        _try_persist_runtime_metadata(sid, vm)
-        raise
-    dt = time.monotonic() - t0
+            vm["state"] = "suspending"
+        _persist_runtime_metadata(sid, vm)   # 先落盘再停 VMM:重启后仍知道快照已完整
 
     # 方案C:快照写在持久状态 EBS 上(snap_dir),spot 终止后卷幸存,
     # 故【不传 S3】——删掉最慢的 S3 传输,是 120s 窗口内跑满 50 个的关键。
@@ -2697,7 +3189,7 @@ def op_suspend(body: dict) -> dict:
     # Stop the host-owned service (or legacy child process) after the durable
     # snapshot is complete, releasing guest RAM without tying lifecycle to the
     # node-agent Pod.
-    _stop_vmm(sid, vm)
+    _stop_vmm_best_effort(sid, vm)
     time.sleep(0.2)  # nosemgrep: arbitrary-sleep -- 等 VMM 退出释放 vm.mem 文件句柄后再读大小
 
     # diff.mem 是稀疏文件:apparent 是全量大小,真实占盘用 st_blocks*512
@@ -2708,8 +3200,17 @@ def op_suspend(body: dict) -> dict:
     # kill VMM 后释放 tap 设备,防止泄漏堆积(否则 tap 会一直残留在节点上,
     # tap_idx 复用时与残留设备冲突)。resume 侧 _setup_tap 也会幂等重建,双保险。
     tap_name = vm.get("tap") or f"fctap{vm.get('tap_idx', '')}"
+    # 不管有没有 tap 名,都必须先通过严格停止确认才能把沙盒标成 suspended
+    if not _confirm_vmm_stopped(sid, pids=(int(vm.get("pid") or 0),)):
+        _quarantine_tap(sid)
+        raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
     if tap_name and tap_name != "fctap":
-        _teardown_tap(tap_name)
+        if not _teardown_owned_tap(sid, tap_name, (int(vm.get("pid") or 0),)):
+            # VMM 没确认停掉:不删 tap、不把沙盒标成 suspended(它可能还在跑),交给调用方重试 suspend
+            raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
+    _LAUNCHED_PIDS.pop(sid, None)   # 已确认停止:旧 pid 不再有意义(防 pid 复用)
+    vm.pop("suspend_pending_stop", None)
+    vm.pop("suspend_pending_meta", None)
 
     with _LOCK:
         vm["state"] = "suspended"
@@ -2865,7 +3366,29 @@ def _op_resume_impl(body: dict) -> dict:
 
     if existing_result := _existing_resume_result(sid, snap_dir):
         return existing_result
-    _ensure_resume_source_available(sid, snap_dir)
+    # 预留 tap/子网(冲突尽早 409,合并内存/起 VMM 之前)。暖池 claim 时同一把锁内确认来源
+    # 未在运行并把来源的预留转给 sid;resume 失败则回滚(预留还给来源)。
+    source_sid, _ = _snapshot_source(sid, snap_dir)
+    # 暖池 claim 期间整段持有来源的操作锁(非阻塞):来源若正在 resume / destroy / suspend,
+    # 立即 409 sandbox_busy,而不是与它并发地接管同一个快照和 tap。
+    with (_try_vm_operation_lock(source_sid) if source_sid else nullcontext(True)) as fenced:
+        if not fenced:
+            raise SandboxBusy(f"snapshot source {source_sid} busy")
+        rollback_tap = _reserve_tap(sid, tap_idx, source_sid)
+        try:
+            return _resume_with_tap(sid, body, snap_dir, rootfs, tap_idx, s3_prefix)
+        except BaseException:
+            with _LOCK:
+                running = (_VMS.get(sid) or {}).get("state") == "running"
+            if not running:
+                _release_or_quarantine(
+                    sid, rollback_tap,
+                    (f"{SBX_BASE}/{source_sid}",) if source_sid else ())
+            raise
+
+
+def _resume_with_tap(sid: str, body: dict, snap_dir: str, rootfs: str,
+                     tap_idx: int, s3_prefix: str) -> dict:
 
     # 兜底:若本地无快照文件且传了 s3_prefix,从 S3 拉回。
     # 注:方案C 从不往 S3 上传快照(见 op_suspend 的 upload_s3 分支),控制面传下来的
@@ -2951,7 +3474,7 @@ def _op_resume_impl(body: dict) -> dict:
     )
 
     if not _wait_sock(sock):
-        _stop_vmm(
+        _stop_vmm_best_effort(
             sid,
             {"pid": pid, "runtime_unit": runtime_unit},
         )
@@ -2972,7 +3495,7 @@ def _op_resume_impl(body: dict) -> dict:
     # "Open tap device failed: Resource busy" → load 失败。因此必须先 setup_tap。
     tap = ""
     try:
-        tap, _, guest_ip = _setup_tap(tap_idx)
+        tap, _, guest_ip = _setup_tap(tap_idx, sid)
 
         # load 用 mem_backend_path:有 base(Diff 快照)时 = 上面合并出的 merged;
         # 无 base(Full 快照,如暖池首份)时 = vm.mem 本身。
@@ -2992,12 +3515,12 @@ def _op_resume_impl(body: dict) -> dict:
         dt = time.monotonic() - t0
         pinned = _pin_vcpu_threads(sid, pid)
     except Exception:
-        _stop_vmm(
+        _stop_vmm_best_effort(
             sid,
             {"pid": pid, "runtime_unit": runtime_unit},
         )
         if tap:
-            _teardown_tap(tap)
+            _teardown_owned_tap(sid, tap, (pid,))
         raise
 
     # ---- P0: merged 转正为新 base(多代接力 + 存储减半)----
@@ -3044,8 +3567,8 @@ def _op_resume_impl(body: dict) -> dict:
         with _LOCK:
             if _VMS.get(sid) is resumed_vm:
                 _VMS.pop(sid, None)
-        _stop_vmm(sid, resumed_vm)
-        _teardown_tap(tap)
+        _stop_vmm_best_effort(sid, resumed_vm)
+        _teardown_owned_tap(sid, tap, (pid,))
         raise
 
     # ---- P1: resume 后经 vsock 加速 guest 网络收敛 ----
@@ -3078,6 +3601,48 @@ def _op_resume_impl(body: dict) -> dict:
             "restore_mode": restore_mode,
             "net_fix_ok": net_fix_ok,
             "juicefs_mode": JUICEFS_ENABLED}
+
+
+def _vm_tap(vm: dict) -> str:
+    """VM 自己的 tap 设备名。recover 回来的旧元数据可能没记 tap 名:
+    仅当 fctap{tap_idx} 的地址与记录的 IP 一致时才采用;无法确定返回 ""(调用方 fail closed)。"""
+    tap = str(vm.get("tap") or "")
+    if tap:
+        return tap
+    tap_idx = int(vm.get("tap_idx", 0) or 0)
+    if tap_idx > 0 and _tap_addresses(tap_idx)[1] == str(vm.get("ip") or ""):
+        return f"fctap{tap_idx}"
+    return ""
+
+
+_GUEST_RELAY_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guest_relay.py")
+
+
+def _guest_ssh_argv(vm: dict, remote_cmd: str, connect_timeout: int) -> list[str] | None:
+    """root SSH 到 guest 的命令行;TCP 连接经 ProxyCommand=guest_relay.py 绑定到该 VM 自己的 tap
+    (SO_BINDTODEVICE),不依赖 IP 路由 —— 即使出现重复 /30 也到不了别的租户的 VM。
+    IP / tap 无法确定时返回 None(调用方不走 SSH)。"""
+    tap = _vm_tap(vm)
+    try:
+        guest_ip = str(ipaddress.IPv4Address(str(vm.get("ip") or "")))
+    except ValueError:
+        return None
+    if not tap or not guest_relay.TAP_NAME_RE.fullmatch(tap):
+        return None
+    proxy = " ".join(
+        shlex.quote(part) for part in (
+            sys.executable, _GUEST_RELAY_SCRIPT, guest_ip, "22", tap, str(connect_timeout),
+        )
+    ).replace("%", "%%")  # ssh 对 ProxyCommand 做 % 展开
+    return [
+        "ssh",
+        "-o", f"ProxyCommand={proxy}",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=/dev/null",
+        "-o", f"ConnectTimeout={connect_timeout}",
+        "-o", "BatchMode=yes",
+        f"root@{guest_ip}", "--", remote_cmd,
+    ]
 
 
 def op_exec(body: dict) -> dict:
@@ -3130,20 +3695,13 @@ def op_exec(body: dict) -> dict:
         _ = last_err
 
     # --- 方式 2: TAP SSH（兜底，需 rootfs 内 sshd + 正确 guest IP）---
-    guest_ip = vm.get("ip", "")
-    if guest_ip:
+    # TCP 经 guest_relay 绑定到本沙盒自己的 tap(见 _guest_ssh_argv),不按 IP 路由。
+    ssh_argv = _guest_ssh_argv(vm, cmd, 5)
+    if ssh_argv:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ExecDeadlineExceeded(f"exec exceeded {timeout}s deadline")
-        r = _run_bounded(
-            ["ssh",
-             "-o", "StrictHostKeyChecking=no",
-             "-o", "UserKnownHostsFile=/dev/null",
-             "-o", f"ConnectTimeout=5",
-             "-o", "BatchMode=yes",
-             f"root@{guest_ip}", "--", cmd],
-            timeout=remaining, max_bytes=MAX_EXEC_OUTPUT_BYTES,
-        )
+        r = _run_bounded(ssh_argv, timeout=remaining, max_bytes=MAX_EXEC_OUTPUT_BYTES)
         if r.returncode != 255:  # 255=SSH 连接失败,其他为命令退出码
             return _finalize_exec_result(
                 {"rc": r.returncode, "stdout": r.stdout, "stderr": r.stderr})
@@ -4087,8 +4645,36 @@ def _recover_vms() -> int:
                     # removes all locally-owned state after restart.
                     "owned_dirs": recovered_owned_dirs,
                 }
+            pending = metadata.get("suspend_pending_stop")
+            if pending:
+                with _LOCK:
+                    entry = _VMS.get(sid)
+                    if entry is not None:
+                        entry["state"] = "suspending"
+                        entry["suspend_pending_stop"] = str(pending)
+                        meta = metadata.get("suspend_pending_meta") or ["diff", 0.0]
+                        entry["suspend_pending_meta"] = (str(meta[0]), float(meta[1]))
             recovered += 1
             break
+        else:
+            # 没有存活的 API socket,但上次 suspend 已把快照定稿、只差"停止确认":VMM 多半已经退出。
+            # 仍要重建条目,让重试 suspend 走"只停止 / 确认 / 删 tap"收尾,而不是 KeyError。
+            pending = metadata.get("suspend_pending_stop")
+            if pending:
+                meta = metadata.get("suspend_pending_meta") or ["diff", 0.0]
+                with _LOCK:
+                    _VMS[sid] = {
+                        "state": "suspending", "pid": 0, "sock": str(runtime.get("socket", "")),
+                        "tap": str(metadata.get("tap", "")),
+                        "tap_idx": int(metadata.get("tap_idx", 0) or 0),
+                        "ip": str(metadata.get("ip", "")),
+                        "vcpus": int(metadata.get("vcpus", 0) or 0), "dir": d,
+                        "runtime_unit": str(metadata.get("runtime_unit", "")),
+                        "owned_dirs": _node_owned_dirs(sid),
+                        "suspend_pending_stop": str(pending),
+                        "suspend_pending_meta": (str(meta[0]), float(meta[1])),
+                    }
+                recovered += 1
     return recovered
 
 # ---------- Spot 回收信号监听 → 疏散(Block 1) ----------
@@ -4369,13 +4955,6 @@ def op_recovery_mount(body: dict) -> dict:
     volume_id = _normalize_volume_id(str(body.get("volume_id", "")))
     if not volume_id:
         raise ValueError("volume_id is required")
-    with _LOCK:
-        resident = sorted(_VMS)
-    if resident:
-        raise RuntimeError(
-            "standby has resident sandboxes and cannot take over volume: "
-            f"{resident}"
-        )
 
     timeout_s = max(1, min(180, int(body.get("timeout_s", 90))))
     deadline = time.monotonic() + timeout_s
@@ -4395,6 +4974,7 @@ def op_recovery_mount(body: dict) -> dict:
         ).stdout.strip()
     except Exception:
         mounted_source = ""
+    # 同一卷重入(上一轮迁回已 mount、部分沙盒已在本机 resume)是幂等的:驻留的正是这块卷上的沙盒。
     if mounted_source and os.path.realpath(mounted_source) == os.path.realpath(device):
         _STATE_VOLUME_CACHE = volume_id
         return {
@@ -4403,8 +4983,17 @@ def op_recovery_mount(body: dict) -> dict:
             "volume_id": volume_id,
             "device": device,
             "sandbox_dirs": sorted(os.listdir(SBX_BASE)),
+            "tap_reservations_recovered": _recover_tap_reservations(),
         }
 
+    # 挂一块新卷:本机不得有驻留沙盒(否则两块卷的沙盒混在同一 SBX_BASE 下)。
+    with _LOCK:
+        resident = sorted(_VMS)
+    if resident:
+        raise RuntimeError(
+            "standby has resident sandboxes and cannot take over volume: "
+            f"{resident}"
+        )
     os.makedirs(SBX_BASE, exist_ok=True)
     subprocess.run(["sync"], check=False)
     # Production asks host systemd to own the mount, so it survives Pod and
@@ -4429,6 +5018,8 @@ def op_recovery_mount(body: dict) -> dict:
         "volume_id": volume_id,
         "device": device,
         "sandbox_dirs": sorted(os.listdir(SBX_BASE)),
+        # 接管来的 suspended 沙盒 guest IP 固化在快照里:mount 后立即预留,防止被新分配抢走。
+        "tap_reservations_recovered": _recover_tap_reservations(),
     }
 
 
@@ -4485,6 +5076,12 @@ def op_recovery_unmount(body: dict) -> dict:
         # Suspended entries have no VMM process and their durable state is now
         # moving with the EBS. They will be reconstructed on the target.
         _VMS.clear()
+    # 它们的 tap/子网预留随卷离开本节点(目标节点 mount 后从 runtime.json 重建)。
+    with _TAP_ADDR_LOCK:
+        _TAP_RESERVATIONS.clear()
+        # 隔离标记(tap-quarantine.json)随卷走,目标节点 mount 后重建;本机内存态一并清掉。
+        _TAP_QUARANTINE.clear()
+        _TAP_QUARANTINE_DIRS.clear()
     _STATE_VOLUME_CACHE = ""
     return {
         **result,
@@ -4552,8 +5149,9 @@ def _check_reclaim_signal() -> dict | None:
 
 
 def _local_running_vms() -> list[str]:
+    # suspending:快照已定稿、guest 已暂停但停止未确认;疏散时它同样要被收尾(重试只做"停止 + 确认")。
     with _LOCK:
-        return [sid for sid, vm in _VMS.items() if vm.get("state") == "running"]
+        return [sid for sid, vm in _VMS.items() if vm.get("state") in ("running", "suspending")]
 
 
 def _has_local_sandbox_state() -> bool:
@@ -5067,13 +5665,37 @@ def start_reclaim_watch_loop() -> None:
 # 用应用层反代而非 iptables DNAT:无需管理宿主端口分配 → 天然支持"多沙盒同一内部端口"
 # (两个 guest 各自 172.18.A.2:80 / 172.18.B.2:80,靠 sid 区分,不抢宿主端口)。
 
-def _guest_ip_for(sid: str) -> str | None:
-    """查本节点 running 沙盒的 guest IP;不存在/非 running 返回 None。"""
+def _guest_target_for(sid: str) -> tuple[str, str] | None:
+    """查本节点 running 沙盒的 (guest IP, tap 设备名);不存在/非 running/无法确定 tap 返回 None。
+
+    反代必须绑定到该沙盒自己的 tap 设备(见 _connect_guest),不能只靠 IP 路由:
+    即便将来出现重复 /30,流量也不会被内核路由进别的租户的 tap。
+    recover 回来的旧元数据可能没记 tap 名:仅当 fctap{tap_idx} 的地址与记录的 IP 一致时才采用。"""
     with _LOCK:
         vm = _VMS.get(sid)
-        if vm and vm.get("state") == "running":
-            return vm.get("ip")
-    return None
+        if not vm or vm.get("state") != "running" or not vm.get("ip"):
+            return None
+        vm = dict(vm)
+    tap = _vm_tap(vm)
+    return (str(vm["ip"]), tap) if tap else None
+
+
+def _connect_guest(guest_ip: str, port: int, tap: str, timeout: float) -> socket.socket:
+    """向 guest 建 TCP 连接,并用 SO_BINDTODEVICE 强制只从该沙盒的 tap 出去(见 guest_relay)。
+    tap 为空 → 拒绝(fail closed),绝不退化成纯 IP 路由。"""
+    return guest_relay.connect(guest_ip, port, tap, timeout)
+
+
+class _GuestHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection,连接时绑定到沙盒自己的 tap 设备。"""
+
+    def __init__(self, host: str, port: int, tap: str, timeout: float):
+        super().__init__(host, port, timeout=timeout)
+        self._tap = tap
+
+    def connect(self) -> None:
+        self.sock = _connect_guest(self.host, self.port, self._tap, self.timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 def _raw_tunnel(a: socket.socket, b: socket.socket) -> None:
@@ -5451,14 +6073,15 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send(400, {"error": "bad port"}); return True
 
-        guest_ip = _guest_ip_for(sid)
-        if not guest_ip:
+        target = _guest_target_for(sid)
+        if not target:
             self._send(404, {"error": "sandbox not running on this node", "id": sid}); return True
+        guest_ip, guest_tap = target
 
         # WebSocket / Upgrade:开原始 socket 到 guest,原样重放请求行+头,之后双向透传字节。
         if "upgrade" in self.headers.get("Connection", "").lower() and \
            self.headers.get("Upgrade", "").lower() == "websocket":
-            return self._tunnel_ws(guest_ip, port, upstream_path)
+            return self._tunnel_ws(guest_ip, guest_tap, port, upstream_path)
 
         req_body = req_body or None
 
@@ -5473,7 +6096,8 @@ class Handler(BaseHTTPRequestHandler):
         conn = guard = resp = None
         try:
             try:
-                conn = http.client.HTTPConnection(guest_ip, port, timeout=min(30, PROXY_RESPONSE_DEADLINE_S))
+                conn = _GuestHTTPConnection(guest_ip, port, guest_tap,
+                                            timeout=min(30, PROXY_RESPONSE_DEADLINE_S))
                 conn.connect()
                 sock = conn.sock  # getresponse() 遇 close 语义会清掉 conn.sock,先留引用用于逐块限时
                 guard = _DeadlineGuard(sock, deadline - time.monotonic())
@@ -5547,7 +6171,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
         return True
 
-    def _tunnel_ws(self, guest_ip: str, port: int, upstream_path: str) -> bool:
+    def _tunnel_ws(self, guest_ip: str, guest_tap: str, port: int, upstream_path: str) -> bool:
         """WebSocket 反代:向 guest 建原始 TCP,重放本请求(含 Upgrade 头),
         校验 guest 的 101 握手后在 client<->guest 间双向透传字节。"""
         key = self.headers.get("Sec-WebSocket-Key", "")
@@ -5556,7 +6180,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         deadline = time.monotonic() + min(30.0, PROXY_RESPONSE_DEADLINE_S)
         try:
-            up = socket.create_connection((guest_ip, port), timeout=10)
+            up = _connect_guest(guest_ip, port, guest_tap, 10)
         except OSError as e:
             self._send(502, {"error": "ws upstream unreachable", "hint": f"{guest_ip}:{port} — {e}"})
             return True
@@ -5733,6 +6357,21 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": "not found"})
         except VcpuCapacityError as e:
             self._send(409, {"error": str(e), "reason": "vcpu_capacity_exceeded"})
+        except TapQuarantined:
+            self._send(409, {"error": TapQuarantined.PUBLIC_MESSAGE,
+                             "reason": "tap_quarantined"})
+        except TapAddressConflict:
+            # 固定文案:不回显占用方沙盒 id 等细节(已记在本地日志 tap_address_conflict)。
+            self._send(409, {"error": TapAddressConflict.PUBLIC_MESSAGE,
+                             "reason": "tap_address_conflict"})
+        except TapInventoryError:
+            self._send(503, {"error": "tap address inventory unavailable",
+                             "reason": "tap_inventory_unavailable"})
+        except SandboxBusy:
+            self._send(409, {"error": SandboxBusy.PUBLIC_MESSAGE, "reason": "sandbox_busy"})
+        except VmmStopUnconfirmed:
+            self._send(409, {"error": VmmStopUnconfirmed.PUBLIC_MESSAGE,
+                             "reason": "vmm_stop_unconfirmed"})
         except RequestValidationError as e:
             self._deny(400, e.reason, kind="invalid_request", field=e.field)
         except ExecOutputTooLarge as e:
@@ -5820,6 +6459,12 @@ if __name__ == "__main__":
     # may recreate every pod sandbox. Do not register this node or accept
     # Firecracker workloads until the host bootstrap is fully complete.
     _wait_for_node_bootstrap()
+
+    # 先重建 tap/子网预留(含 suspended 沙盒,其 guest IP 固化在快照里),再开始接请求。
+    # 失败不吞:预留表缺失会让新分配占掉待恢复沙盒的地址,宁可启动失败。
+    n_res = _recover_tap_reservations()
+    if n_res:
+        print(f"node-agent 重建 {n_res} 个 tap/子网预留")
 
     # 启动自恢复:重建残留 VM 的操作句柄,避免重启后状态漂移(P0-1)
     try:

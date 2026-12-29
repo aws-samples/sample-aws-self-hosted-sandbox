@@ -13,6 +13,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from sandbox_api import db
+from sandbox_api.driver import ResumeTargetPinned, RetryableNodeError
 from sandbox_api.observability import log_event
 
 
@@ -55,6 +56,19 @@ def _required_cluster_name() -> str:
         )
     return cluster_name
 
+
+
+def _mark_address_conflict(sid: str, target_ip: str, phase: str,
+                           exc: RetryableNodeError) -> None:
+    """快照已在 target 节点的 state EBS 上且完好,只是该节点上 guest 地址被占:
+    置为 suspended(可通过 API 再次 resume),不转 recovery_failed。"""
+    db.force_update(sid, {
+        "state": "suspended",
+        "node": target_ip,
+        "recovery_target_node": target_ip,
+        "recovery_phase": phase,
+        "recovery_error": str(exc),
+    })
 
 class _SandboxLeaseSet:
     """Fence every sandbox while its shared state EBS moves between hosts."""
@@ -889,6 +903,8 @@ class SpotRecoveryManager:
     ) -> None:
         sid = record["id"]
         fresh = db.get(sid) or record
+        # 可重试的节点错误(RetryableNodeError)在此照常抛出:迁回会话把记录标 repatriation_failed、
+        # 保持 repatriating 并在下一轮只重试未完成的记录(已迁回的不再列入,mount 同卷重入幂等)。
         fields = self.driver.resume(sid, {
             **fresh,
             "node": target_ip,
@@ -1169,12 +1185,33 @@ class SpotRecoveryManager:
             "recovery_target_instance_id": target_instance,
             "recovery_error": "",
         })
-        fresh = db.get(sid) or {
-            **record,
+        # 选定的恢复目标显式覆盖到记录上:不依赖刚写入后的(最终一致)读来带上它,
+        # 否则读到旧行会让 driver 看不到 recovery_target_node。
+        fresh = {
+            **(db.get(sid, consistent=True) or record),
             "recovery_target_node": target_ip,
+            "recovery_target_instance_id": target_instance,
         }
         try:
-            fields = self.driver.resume(sid, fresh)
+            try:
+                try:
+                    fields = self.driver.resume(sid, fresh)
+                except ResumeTargetPinned:
+                    # 钉住的节点只有在 EC2 明确说那台实例已 terminated / stopped 时(VM 随主机消失)
+                    # 才放开;连不上、心跳过期都不算。
+                    pinned = str((db.get(sid, consistent=True) or {}).get("resume_target_node") or "")
+                    if not (pinned and self._host_confirmed_gone(pinned)):
+                        raise
+                    db.clear_resume_target(sid, pinned)
+                    fields = self.driver.resume(sid, fresh)
+            except ResumeTargetPinned as exc:
+                # 钉住的节点上可能正有 VM:不改 node / state(仍是 recovering,下一轮继续试),只记原因。
+                db.force_update(sid, {"recovery_phase": exc.reason,
+                                      "recovery_error": str(exc)})
+                raise
+            except RetryableNodeError as exc:
+                _mark_address_conflict(sid, target_ip, exc.reason, exc)
+                raise
             db.force_update(sid, {
                 **fields,
                 "state": "running",
@@ -1195,6 +1232,8 @@ class SpotRecoveryManager:
                     ),
                 },
             )
+        except RetryableNodeError:
+            raise
         except Exception as exc:
             db.force_update(sid, {
                 "state": "recovery_failed",
@@ -1202,6 +1241,22 @@ class SpotRecoveryManager:
                 "recovery_error": str(exc)[:2048],
             })
             raise
+
+    def _host_confirmed_gone(self, ip: str) -> bool:
+        """EC2 权威确认:持有该私网 IP 的实例已 stopped / terminated(VM 随主机消失)。
+        查不到 = 否(保持围栏)。注意:已 terminated 的实例 EC2 不一定还返回私网 IP,此时按 IP 查不到,
+        钉子不会放开 —— 记录钉子时一并记 instance id、按 id 查询是后续项(见 PR follow-ups)。"""
+        try:
+            response = self.ec2.describe_instances(
+                Filters=[{"Name": "private-ip-address", "Values": [ip.split(":")[0]]}]
+            )
+            states = [
+                str(i.get("State", {}).get("Name", ""))
+                for r in response.get("Reservations", []) for i in r.get("Instances", [])
+            ]
+        except Exception:
+            return False
+        return bool(states) and all(state in ("terminated", "stopped") for state in states)
 
     def _volume(self, volume_id: str) -> dict:
         response = self.ec2.describe_volumes(VolumeIds=[volume_id])

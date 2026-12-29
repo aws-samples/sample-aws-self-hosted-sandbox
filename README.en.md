@@ -27,7 +27,7 @@ A reference implementation of an AI Agent sandbox platform on AWS, replicating F
 - **True microVM isolation**: Each sandbox runs in an independent Firecracker guest kernel — identical behavior to bare metal
 - **Host-managed Firecracker backend**: node-agent orchestrates TAP, snapshots, and API calls, while host systemd + jailer run every VMM in an independent cgroup/chroot. Snapshots land on persistent state EBS and are uploaded to S3 by default (configurable).
 - **Separated control and data planes**: the control plane stays on On-Demand Graviton system nodes; Firecracker runs only on tainted sandbox nodes, using either bare-metal hosts or nested-virtualization-capable Intel x86 instances (`i7i.8xlarge` is the current default); see the [heterogeneous node-pool E2E report](docs/控制面数据面分离-i7i真机测试报告-2026-08-11.md)
-- **Snapshot-driven cost control**: Idle sandboxes snapshot to persistent EBS; same-node resume is sub-second to ~1.2s on c6g.metal (0.13s warm-pool claim), 3.5–10s on i7i in the strict E2E that includes vsock recovery
+- **Snapshot-driven cost control**: Idle sandboxes snapshot to persistent EBS; same-node resume is sub-second to ~1.2s on c6g.metal (0.13s warm-pool claim; `WARM_CLAIM_REQUEUE_MAX`, default 3, caps how many times a warm entry is returned to the pool after a retryable claim error), 3.5–10s on i7i in the strict E2E that includes vsock recovery
 - **Fly Machines-style API**: create/wait/suspend/resume/exec/locate with idempotency, optimistic locking, capability model
 - **Port exposure & dev tooling**: reach any in-VM port via `/s/{id}/{port}` (path routing, WebSocket-capable), interactive web terminal, file upload/download — all through the Portal (see API section below)
 - **Custom images**: `image` field selects a prebuilt named rootfs template (e.g. `web` = demo site auto-served on :80); see [docs/自定义rootfs设计.md](docs/自定义rootfs设计.md)
@@ -636,8 +636,12 @@ python3 node-agent/balloon_test.py
 python3 node-agent/pinning_test.py
 python3 node-agent/exec_limits_test.py
 python3 -m sandbox_api.exec_limits_test
-# Expected (Python 3.12): control plane 100/100 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
-#           + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + control-plane exec limits 20/20 PASS
+python3 node-agent/tap_isolation_test.py
+python3 node-agent/vmm_stop_test.py
+python3 node-agent/proxy_response_test.py
+# Expected (Python 3.12): control plane 139/139 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
+#           + observability 44/44 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + control-plane exec limits 20/20
+#           + tap isolation 54 (4 skipped unless Linux root) + VMM stop confirmation 47/47 + node-agent proxy response 26/26 PASS
 ```
 
 ---

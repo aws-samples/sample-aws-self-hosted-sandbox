@@ -157,7 +157,12 @@ class _Base(unittest.TestCase):
         self._patches = [
             patch.object(agent.Handler, "_authorize", lambda self: True),
             patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True),
-            patch.object(agent, "_guest_ip_for", lambda sid: "127.0.0.1"),
+            # 本机测试没有 fctap 设备:目标解析到回环,并把"绑定 tap 连接"替换成普通连接
+            # (设备绑定本身见 tap_isolation_test.py)。
+            patch.object(agent, "_guest_target_for", lambda sid: ("127.0.0.1", "fctap0")),
+            patch.object(agent, "_connect_guest",
+                         lambda ip, port, tap, timeout: socket.create_connection(
+                             (ip, port), timeout=timeout)),
         ]
         for p in self._patches:
             p.start()

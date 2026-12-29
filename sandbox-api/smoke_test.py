@@ -591,6 +591,763 @@ class TestFirecrackerDriver(unittest.TestCase):
         self.assertEqual(result["node"], "roomy")
         self.assertEqual(picked, [set(), {"full"}])
 
+    def test_create_retries_with_fresh_tap_idx_on_tap_address_conflict(self):
+        from sandbox_api.drivers.firecracker import FirecrackerDriver, NodeAgentError
+        from sandbox_api.driver import SandboxSpec
+
+        drv = FirecrackerDriver()
+        used: list[int] = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            if path == "/vm/create":
+                used.append(body["tap_idx"])
+                if body["tap_idx"] == 16640:
+                    raise NodeAgentError(
+                        "node-agent POST /vm/create → 409", 409, "tap_address_conflict")
+            return {"state": "running", "ip": "172.19.0.2"}
+
+        with (
+            patch("sandbox_api.drivers.firecracker.db.get", return_value=None),
+            patch("sandbox_api.drivers.firecracker.db.alloc_tap_idx",
+                  side_effect=[16640, 16641]),
+            patch.object(drv, "_pick_node", return_value="n1"),
+            patch.object(drv, "_agent", side_effect=agent),
+        ):
+            result = drv.create("sbx-tap", SandboxSpec(image="min", cpu=1, mem_mib=256))
+        self.assertEqual(used, [16640, 16641])
+        self.assertEqual(result["tap_idx"], 16641)
+        self.assertEqual(result["node"], "n1")
+
+    def test_create_gives_up_after_tap_conflict_retries(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.drivers.firecracker import FirecrackerDriver
+        from sandbox_api.driver import SandboxSpec
+
+        drv = FirecrackerDriver()
+        calls: list[int] = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            calls.append(1)
+            raise fc.NodeAgentError("node-agent POST /vm/create → 409", 409,
+                                    "tap_address_conflict")
+
+        with (
+            patch("sandbox_api.drivers.firecracker.db.get", return_value=None),
+            patch("sandbox_api.drivers.firecracker.db.alloc_tap_idx", return_value=9),
+            patch.object(drv, "_pick_node", return_value="n1"),
+            patch.object(drv, "_agent", side_effect=agent),
+        ):
+            from sandbox_api.driver import GuestAddressConflict
+            with self.assertRaises(GuestAddressConflict) as ctx:  # 类型化、可重试
+                drv.create("sbx-tap2", SandboxSpec(image="min", cpu=1, mem_mib=256))
+        self.assertEqual(ctx.exception.reason, "tap_address_conflict")
+        self.assertEqual(len(calls), fc.TAP_CONFLICT_RETRIES + 1)
+
+    def test_create_moves_off_node_with_unavailable_inventory(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import SandboxSpec
+
+        drv = fc.FirecrackerDriver()
+        picked: list[set] = []
+
+        def pick(**kwargs):
+            picked.append(set(kwargs["exclude"]))
+            return "bad" if "bad" not in kwargs["exclude"] else "good"
+
+        def agent(node, method, path, body=None, timeout=120):
+            if path == "/vm/create" and node == "bad":
+                raise fc.NodeAgentError("503", 503, "tap_inventory_unavailable")
+            return {"state": "running", "ip": "172.18.0.2"}
+
+        with (
+            patch("sandbox_api.drivers.firecracker.db.get", return_value=None),
+            patch("sandbox_api.drivers.firecracker.db.alloc_tap_idx", return_value=5),
+            patch.object(drv, "_pick_node", side_effect=pick),
+            patch.object(drv, "_agent", side_effect=agent),
+        ):
+            result = drv.create("sbx-inv", SandboxSpec(image="min", cpu=1, mem_mib=256))
+        self.assertEqual(result["node"], "good")
+
+    @mock_aws
+    def test_resume_journals_target_before_request_and_reuses_it(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-pin", "tenant_id": "t", "state": "resuming",
+                "driver": "firecracker", "node": "orig", "tap_idx": 9,
+                "updated_at": db._utcnow()})
+        order = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            if path == "/vm/resume":
+                order.append((node, db.get("sbx-pin").get("resume_target_node")))
+                raise TimeoutError("ack lost")   # 非类型化:目标必须保持钉住
+            return {"state": "running", "ip": "172.18.9.2"}
+
+        picks = iter(["picked-1", "picked-2"])
+        with (
+            patch.object(drv, "_resume_node", side_effect=lambda p: next(picks)),
+            patch.object(drv, "_agent", side_effect=agent),
+        ):
+            with self.assertRaises(TimeoutError):
+                drv.resume("sbx-pin", {"tap_idx": 9, "node": "orig"})
+            # journal 先于请求落库,且重试不会换节点(没有再调用 _resume_node)
+            with self.assertRaises(TimeoutError):
+                drv.resume("sbx-pin", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(order, [("picked-1", "picked-1"), ("picked-1", "picked-1")])
+        self.assertEqual(db.get("sbx-pin")["resume_target_node"], "picked-1")
+
+        # 成功:返回的字段清掉钉子(调用方落库后围栏解除)
+        with (
+            patch.object(drv, "_agent", side_effect=lambda n, m, p, b=None, timeout=120: (
+                {"restore_time_s": 0.1} if p == "/vm/resume" else {"ip": "172.18.9.2"})),
+        ):
+            fields = drv.resume("sbx-pin", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual((fields["node"], fields["resume_target_node"]), ("picked-1", ""))
+
+    @mock_aws
+    def test_typed_resume_failure_releases_the_pin(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import GuestAddressConflict
+
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-pin2", "tenant_id": "t", "state": "resuming",
+                "driver": "firecracker", "node": "orig", "tap_idx": 9,
+                "updated_at": db._utcnow()})
+        with (
+            patch.object(drv, "_resume_node", return_value="n1"),
+            patch.object(drv, "_agent", side_effect=fc.NodeAgentError(
+                "409", 409, "tap_address_conflict")),
+        ):
+            with self.assertRaises(GuestAddressConflict):
+                drv.resume("sbx-pin2", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(db.get("sbx-pin2").get("resume_target_node", ""), "")
+
+    @mock_aws
+    def test_resume_does_not_create_a_ghost_record(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        with (
+            patch.object(drv, "_resume_node", return_value="n1"),
+            patch.object(drv, "_agent", return_value={"ip": "1.2.3.4"}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "record is missing"):
+                drv.resume("sbx-ghost", {"tap_idx": 9, "node": "orig"})
+        self.assertIsNone(db.get("sbx-ghost"))        # 既没起 VM,也没凭空建行
+
+    def test_destroy_unconfirmed_stop_is_never_swallowed(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import VmmStopUnconfirmed
+
+        drv = fc.FirecrackerDriver()
+        unconfirmed = fc.NodeAgentError("409", 409, "vmm_stop_unconfirmed")
+        for call in (drv.destroy, drv.destroy_confirmed):   # legacy(best-effort)也不例外
+            with patch.object(drv, "_agent", side_effect=unconfirmed), \
+                    patch.object(fc.FirecrackerDriver, "_current_row", return_value={}):
+                with self.assertRaises(VmmStopUnconfirmed):
+                    call("sbx-x", {"node": "n1", "tap_idx": 5})
+        # 其余失败:legacy 仍是 best-effort(节点挂了 / 沙盒不存在),confirmed 仍抛
+        with patch.object(drv, "_agent", side_effect=OSError("node down")), \
+                patch.object(fc.FirecrackerDriver, "_current_row", return_value={}), \
+                patch("sandbox_api.drivers.firecracker.db.release_tap_idx"):
+            drv.destroy("sbx-x", {"node": "n1", "tap_idx": 5})
+            with self.assertRaises(OSError):
+                drv.destroy_confirmed("sbx-x", {"node": "n1", "tap_idx": 5})
+
+    @mock_aws
+    def test_destroy_also_cleans_the_pinned_resume_target(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-t", "tenant_id": "t", "state": "creating",
+                "driver": "firecracker", "node": "warm-node", "tap_idx": 9,
+                "resume_target_node": "pinned-node", "updated_at": db._utcnow()})
+        calls = []
+        with patch.object(drv, "_agent", side_effect=lambda n, m, p, b=None, timeout=120:
+                          calls.append((n, p)) or {"deleted": True}), \
+                patch("sandbox_api.drivers.firecracker.db.release_tap_idx"):
+            drv.destroy_confirmed("sbx-t", db.get("sbx-t"))
+        self.assertEqual(calls, [("warm-node", "/vm/destroy"), ("pinned-node", "/vm/destroy")])
+
+    @mock_aws
+    def test_pin_is_a_conditional_write_on_an_existing_row(self):
+        _create_tables()
+        from sandbox_api import db
+        self.assertEqual(db.pin_resume_target("nope", "n1"), "missing")
+        self.assertIsNone(db.get("nope", consistent=True))        # 没凭空建行
+        db.put({"id": "pin1", "tenant_id": "t", "state": "resuming", "updated_at": db._utcnow()})
+        self.assertEqual(db.pin_resume_target("pin1", "n1"), "pinned")
+        self.assertEqual(db.pin_resume_target("pin1", "n1"), "pinned")      # 同节点幂等
+        self.assertEqual(db.pin_resume_target("pin1", "n2"), "conflict")    # 不覆盖未决钉子
+        self.assertEqual(db.get("pin1", consistent=True)["resume_target_node"], "n1")
+        self.assertFalse(db.clear_resume_target("pin1", "n2"))              # 只清自己钉的
+        self.assertEqual(db.get("pin1", consistent=True)["resume_target_node"], "n1")
+        self.assertTrue(db.clear_resume_target("pin1", "n1"))
+        self.assertEqual(db.pin_resume_target("pin1", "n2"), "pinned")      # 清掉后才能重新钉
+
+    @mock_aws
+    def test_get_consistent_sends_consistent_read(self):
+        _create_tables()
+        from sandbox_api import db
+        calls = []
+
+        class Table:
+            def get_item(self, **kw):
+                calls.append(kw)
+                return {}
+
+        with patch.object(db, "_sb", return_value=Table()):
+            db.get("x")
+            db.get("x", consistent=True)
+        self.assertNotIn("ConsistentRead", calls[0])
+        self.assertIs(calls[1]["ConsistentRead"], True)
+
+    @mock_aws
+    def test_recovery_target_never_replaces_an_unresolved_pin(self):
+        """一个 resume 应答丢了(钉在 n1);另一路要按 recovery_target_node=n2 resume:
+        不能因为想去的目标不同就换节点 —— 只会发出一次 /vm/resume(到 n1)。"""
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import ResumeTargetPinned
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-r1", "tenant_id": "t", "state": "resuming", "driver": "firecracker",
+                "node": "orig", "tap_idx": 9, "updated_at": db._utcnow()})
+        sent = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            if path == "/vm/resume":
+                sent.append(node)
+                raise TimeoutError("ack lost")
+            return {"ip": "172.18.9.2"}
+
+        with patch.object(drv, "_agent", side_effect=agent), \
+                patch.object(drv, "_resume_node", return_value="n1"):
+            with self.assertRaises(TimeoutError):
+                drv.resume("sbx-r1", {"tap_idx": 9, "node": "orig"})
+            with self.assertRaises(ResumeTargetPinned):
+                drv.resume("sbx-r1", {"tap_idx": 9, "node": "orig", "recovery_target_node": "n2"})
+            # 同一目标的重试照常回到 n1
+            with self.assertRaises(TimeoutError):
+                drv.resume("sbx-r1", {"tap_idx": 9, "node": "orig", "recovery_target_node": "n1"})
+        self.assertEqual(sent, ["n1", "n1"])
+        self.assertEqual(db.get("sbx-r1", consistent=True)["resume_target_node"], "n1")
+
+    @mock_aws
+    def test_concurrent_resumers_cannot_pin_two_targets(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import ResumeTargetPinned
+        db.put({"id": "sbx-r2", "tenant_id": "t", "state": "resuming", "driver": "firecracker",
+                "node": "orig", "tap_idx": 9, "updated_at": db._utcnow()})
+        a, b = fc.FirecrackerDriver(), fc.FirecrackerDriver()
+        stale_read = {"resume_target_node": ""}      # B 的读是陈旧的:看不到 A 已经钉了 n1
+        sent = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            if path == "/vm/resume":
+                sent.append(node)
+                raise TimeoutError("lost")
+            return {}
+
+        with patch.object(a, "_agent", side_effect=agent), patch.object(b, "_agent", side_effect=agent), \
+                patch.object(a, "_resume_node", return_value="n1"), \
+                patch.object(b, "_resume_node", return_value="n2"):
+            with self.assertRaises(TimeoutError):
+                a.resume("sbx-r2", {"tap_idx": 9, "node": "orig"})
+            with patch.object(fc.FirecrackerDriver, "_journaled_resume_target",
+                              return_value=stale_read["resume_target_node"]):
+                with self.assertRaises(ResumeTargetPinned):     # 条件写拒绝覆盖
+                    b.resume("sbx-r2", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(sent, ["n1"])
+        self.assertEqual(db.get("sbx-r2", consistent=True)["resume_target_node"], "n1")
+
+    @mock_aws
+    def test_typed_rollback_does_not_erase_a_newer_pin(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import GuestAddressConflict
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-r3", "tenant_id": "t", "state": "resuming", "driver": "firecracker",
+                "node": "orig", "tap_idx": 9, "updated_at": db._utcnow()})
+
+        def agent(node, method, path, body=None, timeout=120):
+            db.force_update("sbx-r3", {"resume_target_node": "n9"})   # 别处已经钉了别的目标
+            raise fc.NodeAgentError("409", 409, "tap_address_conflict")
+
+        with patch.object(drv, "_agent", side_effect=agent), \
+                patch.object(drv, "_resume_node", return_value="n1"):
+            with self.assertRaises(GuestAddressConflict):
+                drv.resume("sbx-r3", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(db.get("sbx-r3", consistent=True)["resume_target_node"], "n9")
+
+    def test_retry_cleanup_and_delete_use_strongly_consistent_reads(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import SandboxSpec, ClaimUnconfirmed
+        reads = []
+        stale = {"id": "real-s", "warm_source_id": "warm-s"}                  # 陈旧:没有钉子
+        fresh = {**stale, "resume_target_node": "pinned-node"}                # 强一致:有钉子
+        warm = {"id": "warm-s", "pool": "protected", "node": "warm-node", "tap_idx": 9}
+
+        def get(sid, consistent=False):
+            reads.append((sid, consistent))
+            if sid == "warm-s":
+                return warm
+            return fresh if consistent else stale
+
+        destroyed = []
+
+        class Driver:
+            def resume(self, *a, **k):
+                raise TimeoutError("lost ack")
+
+            def get_runtime_state(self, *a, **k):
+                return "unknown"
+
+            def destroy_confirmed(self, sid, record):
+                destroyed.append((sid, record["node"]))
+                raise OSError("unreachable")
+
+        with patch("sandbox_api.warm_pool.db.get", side_effect=get), \
+                patch("sandbox_api.warm_pool.db.force_update"), \
+                patch("sandbox_api.warm_pool.db.claim_warm_item", return_value="warm-s"):
+            pool = WarmPool("firecracker", Driver())
+            with self.assertRaises(ClaimUnconfirmed):
+                pool.claim("real-s", SandboxSpec(image="min", cpu=1, mem_mib=256), pool="protected")
+        # 清理选的是强一致读到的钉住节点,而不是陈旧读里缺失后退回的 warm 原节点
+        self.assertEqual(destroyed, [("real-s", "pinned-node")])
+        self.assertTrue(all(c for sid, c in reads if sid == "real-s"), reads)
+
+        # driver 侧:重试 / DELETE 读钉子也必须是强一致
+        seen = []
+        with patch("sandbox_api.drivers.firecracker.db.get",
+                   side_effect=lambda sid, consistent=False: seen.append(consistent) or {}):
+            fc.FirecrackerDriver._journaled_resume_target("x")
+        self.assertEqual(seen, [True])
+
+    @mock_aws
+    def test_legacy_suspend_unconfirmed_stop_is_typed_and_keeps_running(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.drivers import firecracker as fc
+        app._driver = fc.FirecrackerDriver()
+        app._CRD_CONTROL_ENABLED = False
+        db.put({"id": "sus1", "tenant_id": "t1", "state": "running", "driver": "firecracker",
+                "node": "n1", "tap_idx": 5, "updated_at": db._utcnow()})
+        with patch.object(app._driver, "_agent", side_effect=fc.NodeAgentError(
+                "409", 409, "vmm_stop_unconfirmed")):
+            code, body = app.suspend_sandbox("sus1")
+        self.assertEqual((code, body["reason"], body["state"]), (409, "vmm_stop_unconfirmed", "running"))
+        self.assertEqual(db.get("sus1")["state"], "running")
+
+    def test_destroy_reads_pin_consistently_even_if_the_record_is_stale(self):
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        calls = []
+        with patch.object(drv, "_agent", side_effect=lambda n, m, p, b=None, timeout=120:
+                          calls.append(n) or {"deleted": True}), \
+                patch.object(fc.FirecrackerDriver, "_current_row",
+                             return_value={"node": "recorded-node", "resume_target_node": "pinned-node"}), \
+                patch("sandbox_api.drivers.firecracker.db.release_tap_idx"):
+            drv.destroy_confirmed("sbx-z", {"node": "recorded-node", "tap_idx": 5})  # 陈旧记录:无钉子
+        self.assertEqual(calls, ["recorded-node", "pinned-node"])
+
+    def test_pinned_conflict_during_warm_claim_fences_instead_of_requeueing(self):
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import ClaimUnconfirmed, ResumeTargetPinned, SandboxSpec
+        warm = {"id": "warm-p", "pool": "protected", "node": "wn", "tap_idx": 9}
+
+        class Driver:
+            destroyed = []
+
+            def resume(self, *a, **k):
+                raise ResumeTargetPinned()
+
+            def destroy_confirmed(self, sid, record):
+                self.destroyed.append(sid)
+
+        updates = []
+        driver = Driver()
+        with patch("sandbox_api.warm_pool.db.get",
+                   side_effect=lambda sid, consistent=False: warm if sid == "warm-p" else
+                   {"id": "real-p", "warm_source_id": "warm-p", "resume_target_node": "n1"}), \
+                patch("sandbox_api.warm_pool.db.force_update", side_effect=lambda *a, **k: updates.append(a)):
+            pool = WarmPool("firecracker", driver)
+            with self.assertRaises(ClaimUnconfirmed):
+                pool.claim("real-p", SandboxSpec(image="min", cpu=1, mem_mib=256), pool="protected")
+        self.assertEqual(driver.destroyed, [])           # 没清理、没放回、没丢弃
+        self.assertFalse([u for u in updates if u[0] == "warm-p"])
+
+    def _pinned_row_driver(self, pre_pinned: bool):
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-cf", "tenant_id": "t", "state": "resuming", "driver": "firecracker",
+                "node": "orig", "tap_idx": 9, "updated_at": db._utcnow()})
+        if pre_pinned:
+            db.pin_resume_target("sbx-cf", "n1")
+        return drv, db, fc
+
+    @mock_aws
+    def test_typed_conflict_keeps_a_pin_it_did_not_write(self):
+        """上次丢了应答留下的钉子:这次的地址冲突不证明"什么都没起",钉子必须保留。"""
+        _create_tables()
+        from sandbox_api.driver import GuestAddressConflict
+        drv, db, fc = self._pinned_row_driver(pre_pinned=True)
+        with patch.object(drv, "_agent", side_effect=fc.NodeAgentError("409", 409, "tap_address_conflict")):
+            with self.assertRaises(GuestAddressConflict):
+                drv.resume("sbx-cf", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(db.get("sbx-cf", consistent=True)["resume_target_node"], "n1")
+
+    @mock_aws
+    def test_typed_conflict_releases_only_the_pin_this_call_wrote(self):
+        _create_tables()
+        from sandbox_api.driver import GuestAddressConflict
+        drv, db, fc = self._pinned_row_driver(pre_pinned=False)
+        with patch.object(drv, "_agent", side_effect=fc.NodeAgentError("409", 409, "tap_address_conflict")), \
+                patch.object(drv, "_resume_node", return_value="n1"):
+            with self.assertRaises(GuestAddressConflict):
+                drv.resume("sbx-cf", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(db.get("sbx-cf", consistent=True).get("resume_target_node", ""), "")
+
+    @mock_aws
+    def test_own_quarantine_conflict_never_releases_the_pin(self):
+        _create_tables()
+        from sandbox_api.driver import GuestAddressQuarantined
+        drv, db, fc = self._pinned_row_driver(pre_pinned=False)
+        with patch.object(drv, "_agent", side_effect=fc.NodeAgentError("409", 409, "tap_quarantined")), \
+                patch.object(drv, "_resume_node", return_value="n1"):
+            with self.assertRaises(GuestAddressQuarantined):
+                drv.resume("sbx-cf", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(db.get("sbx-cf", consistent=True)["resume_target_node"], "n1")
+
+    @mock_aws
+    def test_warm_claim_with_surviving_pin_confirms_destroy_instead_of_cold_create(self):
+        _create_tables()
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import ClaimUnconfirmed, GuestAddressQuarantined, SandboxSpec
+        from sandbox_api import db
+        db.put({"id": "real-q", "tenant_id": "t", "state": "creating", "driver": "firecracker",
+                "pool": "protected", "updated_at": db._utcnow()})
+        db.put({"id": "warm-q", "tenant_id": "__pool__", "state": "warm", "driver": "firecracker",
+                "pool_state": "warm", "pool": "protected", "node": "10.0.0.10", "tap_idx": 9,
+                "updated_at": db._utcnow()})
+        db.pin_resume_target("real-q", "n1")
+
+        class Driver:
+            destroyed = []
+
+            def resume(self, *a, **k):
+                raise GuestAddressQuarantined()
+
+            def destroy_confirmed(self, sid, record):
+                self.destroyed.append((sid, record["node"]))
+                raise OSError("unreachable")
+
+        driver = Driver()
+        with self.assertRaises(ClaimUnconfirmed):
+            WarmPool("firecracker", driver).claim(
+                "real-q", SandboxSpec(image="min", cpu=1, mem_mib=256), pool="protected")
+        self.assertEqual(driver.destroyed, [("real-q", "n1")])      # 没跳过确认销毁
+        self.assertEqual(db.get("real-q", consistent=True)["resume_target_node"], "n1")
+        self.assertEqual(db.get("real-q")["warm_source_id"], "warm-q")
+
+    @mock_aws
+    def test_destroy_derives_targets_and_ack_policy_from_the_current_row(self):
+        """传进来的 record 是陈旧的(没有钉子);当前整行有钉子 → 必须逐节点确认,
+        不可达的钉住目标不能被 legacy best-effort 吞掉,journal 也不能被删。"""
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-ack", "tenant_id": "t", "state": "creating", "driver": "firecracker",
+                "node": "warm-node", "tap_idx": 9, "warm_source_id": "warm-ack",
+                "resume_target_node": "pinned", "updated_at": db._utcnow()})
+        stale = {"id": "sbx-ack", "node": "warm-node", "tap_idx": 9, "state": "creating"}
+        seen = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            seen.append(node)
+            if node == "pinned":
+                raise OSError("unreachable")
+            return {"deleted": True}
+
+        with patch.object(drv, "_agent", side_effect=agent):
+            with self.assertRaises(OSError):                       # legacy destroy 也要报错
+                drv.destroy("sbx-ack", stale)
+        self.assertEqual(seen, ["warm-node", "pinned"])
+        row = db.get("sbx-ack", consistent=True)
+        self.assertEqual((row["warm_source_id"], row["resume_target_node"]), ("warm-ack", "pinned"))
+
+    @mock_aws
+    def test_legacy_delete_rereads_the_row_under_the_lease_and_keeps_the_journal(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.drivers import firecracker as fc
+        app._driver = fc.FirecrackerDriver()
+        app._CRD_CONTROL_ENABLED = False
+        db.put({"id": "del-j", "tenant_id": "t1", "state": "creating", "driver": "firecracker",
+                "node": "warm-node", "tap_idx": 9, "warm_source_id": "warm-j",
+                "resume_target_node": "pinned", "updated_at": db._utcnow()})
+        real_get = db.get
+        calls = []
+
+        def get(sid, consistent=False):
+            row = real_get(sid, consistent=consistent)
+            calls.append(consistent)
+            if row and not consistent:                       # 第一次(无租约、最终一致)读到陈旧行
+                row = {k: v for k, v in row.items() if k not in ("resume_target_node", "warm_source_id")}
+            return row
+
+        with patch("sandbox_api.app.db.get", side_effect=get), \
+                patch.object(app._driver, "_agent", side_effect=OSError("pinned node unreachable")):
+            code, body = app.destroy_sandbox("del-j")
+        self.assertEqual(code, 503)
+        self.assertIn(True, calls)
+        row = db.get("del-j", consistent=True)
+        self.assertIsNotNone(row)                                       # 记录没删
+        self.assertEqual((row["warm_source_id"], row["resume_target_node"]), ("warm-j", "pinned"))
+
+    @mock_aws
+    def test_pin_is_never_released_by_a_dead_host_guess(self):
+        """连不上 / 心跳缺失都不是"VM 已消失"的证据:钉子保持,resume 仍然回到同一节点。"""
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "sbx-d", "tenant_id": "t", "state": "resuming", "driver": "firecracker",
+                "node": "orig", "tap_idx": 9, "resume_target_node": "10.0.0.99",
+                "updated_at": db._utcnow()})
+        seen = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            if path == "/vm/resume":
+                seen.append(node)
+                raise OSError("unreachable")
+            return {"ip": "172.18.9.2"}
+
+        with (patch.object(drv, "_agent", side_effect=agent),
+              patch.object(drv, "_active_nodes_from_registry",
+                           return_value=[("10.0.0.5", 1, "protected", "")]),  # 它不在注册表
+              patch.object(drv, "_resume_node", return_value="10.0.0.5") as pick):
+            with self.assertRaises(OSError):
+                drv.resume("sbx-d", {"tap_idx": 9, "node": "orig"})
+        self.assertEqual(seen, ["10.0.0.99"])
+        pick.assert_not_called()
+
+    @mock_aws
+    def test_legacy_delete_of_journaled_sandbox_requires_ack_and_cleans_warm_source(self):
+        _create_tables()
+        from sandbox_api import db
+        from sandbox_api.drivers import firecracker as fc
+        drv = fc.FirecrackerDriver()
+        db.put({"id": "real-j", "tenant_id": "t", "state": "creating", "driver": "firecracker",
+                "node": "warm-node", "tap_idx": 9, "warm_source_id": "warm-j",
+                "resume_target_node": "pinned", "updated_at": db._utcnow()})
+        db.put({"id": "warm-j", "tenant_id": "__pool__", "state": "warm",
+                "pool_state": "claimed", "driver": "firecracker", "updated_at": db._utcnow()})
+        # 目标节点连不上:legacy best-effort 在这里不适用,必须报错、保留一切
+        with patch.object(drv, "_agent", side_effect=OSError("unreachable")):
+            with self.assertRaises(OSError):
+                drv.destroy("real-j", db.get("real-j"))
+        self.assertEqual(db.get("warm-j")["pool_state"], "claimed")
+        with patch.object(drv, "_agent", return_value={"deleted": True}), \
+                patch("sandbox_api.drivers.firecracker.db.release_tap_idx"):
+            drv.destroy("real-j", db.get("real-j"))
+        self.assertEqual(db.get("warm-j")["pool_state"], "discard_pending")
+
+    @mock_aws
+    def test_legacy_delete_keeps_record_when_stop_unconfirmed(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.drivers import firecracker as fc
+        app._driver = fc.FirecrackerDriver()
+        app._CRD_CONTROL_ENABLED = False
+        db.put({"id": "del1", "tenant_id": "t1", "state": "running",
+                "driver": "firecracker", "node": "n1", "tap_idx": 5,
+                "updated_at": db._utcnow()})
+        with patch.object(app._driver, "_agent", side_effect=fc.NodeAgentError(
+                "409", 409, "vmm_stop_unconfirmed")):
+            code, body = app.destroy_sandbox("del1")
+        self.assertEqual((code, body["reason"]), (409, "vmm_stop_unconfirmed"))
+        rec = db.get("del1")
+        self.assertIsNotNone(rec)                       # 没删记录
+        self.assertEqual(rec["state"], "running")       # 状态还原,可重试 DELETE
+        # 之后确认已停 → 正常删除
+        with patch.object(app._driver, "_agent", return_value={"deleted": True}), \
+                patch("sandbox_api.drivers.firecracker.db.release_tap_idx"):
+            code, _ = app.destroy_sandbox("del1")
+        self.assertEqual(code, 200)
+        self.assertIsNone(db.get("del1"))
+
+    def test_single_node_inventory_failure_stays_typed(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import NodeInventoryUnavailable, SandboxSpec
+
+        drv = fc.FirecrackerDriver()
+
+        def pick(**kwargs):
+            if kwargs["exclude"]:
+                raise RuntimeError("no schedulable node: vcpu_capacity_exceeded")
+            return "only"
+
+        with (
+            patch("sandbox_api.drivers.firecracker.db.get", return_value=None),
+            patch("sandbox_api.drivers.firecracker.db.alloc_tap_idx", return_value=5),
+            patch.object(drv, "_pick_node", side_effect=pick),
+            patch.object(drv, "_agent", side_effect=fc.NodeAgentError(
+                "503", 503, "tap_inventory_unavailable")),
+        ):
+            with self.assertRaises(NodeInventoryUnavailable):
+                drv.create("sbx-one", SandboxSpec(image="min", cpu=1, mem_mib=256))
+
+    def test_resume_inventory_and_busy_are_typed_retryable(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import (
+            NodeInventoryUnavailable, NodeSandboxBusy, RetryableNodeError)
+
+        drv = fc.FirecrackerDriver()
+        for status, reason, cls in ((503, "tap_inventory_unavailable", NodeInventoryUnavailable),
+                                    (409, "sandbox_busy", NodeSandboxBusy)):
+            with (
+                patch.object(drv, "_resume_node", return_value="n1"),
+                patch.object(drv, "_agent", side_effect=fc.NodeAgentError("x", status, reason)),
+                patch.object(fc.FirecrackerDriver, "_journaled_resume_target", return_value=""),
+                patch.object(fc.FirecrackerDriver, "_journal_resume_target"),
+                patch("sandbox_api.drivers.firecracker.db.clear_resume_target"),
+            ):
+                with self.assertRaises(cls) as ctx:
+                    drv.resume("sbx-r", {"tap_idx": 3, "node": "n1"})
+            self.assertIsInstance(ctx.exception, RetryableNodeError)
+            self.assertEqual(ctx.exception.http_status, status)
+
+    def test_tap_conflict_match_is_exact(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.drivers.firecracker import FirecrackerDriver
+        from sandbox_api.driver import SandboxSpec
+
+        drv = FirecrackerDriver()
+        calls: list[int] = []
+
+        def agent(node, method, path, body=None, timeout=120):
+            calls.append(1)
+            # 文案里带同名字符串但 status/reason 不匹配:不得当成地址冲突重试
+            raise fc.NodeAgentError("500: tap_address_conflict", 500, "")
+
+        with (
+            patch("sandbox_api.drivers.firecracker.db.get", return_value=None),
+            patch("sandbox_api.drivers.firecracker.db.alloc_tap_idx", return_value=9),
+            patch.object(drv, "_pick_node", return_value="n1"),
+            patch.object(drv, "_agent", side_effect=agent),
+        ):
+            with self.assertRaises(fc.NodeAgentError):
+                drv.create("sbx-tap3", SandboxSpec(image="min", cpu=1, mem_mib=256))
+        self.assertEqual(len(calls), 1)
+
+    def test_agent_http_error_is_typed(self):
+        import io
+        import urllib.error
+        from sandbox_api.drivers import firecracker as fc
+
+        err = urllib.error.HTTPError(
+            "http://n1:8002/vm/resume", 409, "Conflict", {},
+            io.BytesIO(b'{"error": "x", "reason": "tap_address_conflict"}'))
+        drv = fc.FirecrackerDriver()
+        with (
+            patch("sandbox_api.drivers.firecracker.node_agent_auth.signed_headers",
+                  return_value={}),
+            patch("sandbox_api.drivers.firecracker.urllib.request.urlopen",
+                  side_effect=err),
+        ):
+            with self.assertRaises(fc.NodeAgentError) as ctx:
+                drv._agent("n1", "POST", "/vm/resume", {})
+        self.assertEqual((ctx.exception.status, ctx.exception.reason),
+                         (409, "tap_address_conflict"))
+
+    def test_resume_tap_conflict_becomes_guest_address_conflict(self):
+        from sandbox_api.drivers import firecracker as fc
+        from sandbox_api.driver import GuestAddressConflict
+
+        drv = fc.FirecrackerDriver()
+
+        def agent(node, method, path, body=None, timeout=120):
+            raise fc.NodeAgentError(
+                'node-agent POST /vm/resume → 409: {"detail": "victim-sid"}', 409,
+                "tap_address_conflict")
+
+        with (
+            patch.object(drv, "_resume_node", return_value="n1"),
+            patch.object(drv, "_agent", side_effect=agent),
+            patch.object(fc.FirecrackerDriver, "_journaled_resume_target", return_value=""),
+            patch.object(fc.FirecrackerDriver, "_journal_resume_target"),
+                patch("sandbox_api.drivers.firecracker.db.clear_resume_target"),
+        ):
+            with self.assertRaises(GuestAddressConflict) as ctx:
+                drv.resume("sbx-r", {"tap_idx": 300, "node": "n1"})
+        self.assertNotIn("victim-sid", str(ctx.exception))
+
+    @mock_aws
+    def test_api_create_retryable_error_is_typed_and_not_failed(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.driver import GuestAddressConflict
+        from sandbox_api.drivers.firecracker import FirecrackerDriver
+        app._driver = FirecrackerDriver()
+        orig_claim = app._warm_pool.claim
+        app._warm_pool.claim = lambda *a, **k: False
+        try:
+            with patch.object(app._driver, "create", side_effect=GuestAddressConflict()):
+                code, body = app.create_sandbox({"image": "t"}, caller_tenant="t1")
+        finally:
+            app._warm_pool.claim = orig_claim
+        self.assertEqual((code, body["reason"]), (409, "tap_address_conflict"))
+        self.assertEqual(db.list_by_states(["failed"]), [])
+
+    @mock_aws
+    def test_api_resume_inventory_unavailable_is_503_and_resumable(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.driver import NodeInventoryUnavailable
+        from sandbox_api.drivers.firecracker import FirecrackerDriver
+        app._driver = FirecrackerDriver()
+        cf = app._driver.create("ri1", __import__("sandbox_api.driver", fromlist=["SandboxSpec"]).SandboxSpec(image="t", cpu=1, mem_mib=256))
+        db.put({"id": "ri1", "tenant_id": "t1", "state": "suspended",
+                "driver": "firecracker", **cf, "updated_at": db._utcnow()})
+        with patch.object(app._driver, "resume", side_effect=NodeInventoryUnavailable()):
+            code, body = app.resume_sandbox("ri1")
+        self.assertEqual((code, body["reason"]), (503, "tap_inventory_unavailable"))
+        self.assertEqual(db.get("ri1")["state"], "suspended")
+
+    @mock_aws
+    def test_api_resume_conflict_keeps_state_and_returns_409(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.driver import GuestAddressConflict
+        from sandbox_api.drivers.firecracker import FirecrackerDriver
+        app._driver = FirecrackerDriver()
+        cf = app._driver.create("rc1", __import__("sandbox_api.driver", fromlist=["SandboxSpec"]).SandboxSpec(image="t", cpu=1, mem_mib=256))
+        db.put({"id": "rc1", "tenant_id": "t1", "state": "slept",
+                "driver": "firecracker", **cf,
+                "updated_at": db._utcnow()})
+        with patch.object(app._driver, "resume", side_effect=GuestAddressConflict()):
+            code, body = app.resume_sandbox("rc1")
+        self.assertEqual(code, 409)
+        self.assertEqual(body["reason"], "tap_address_conflict")
+        self.assertEqual(db.get("rc1")["state"], "slept")
+        code, body = app.resume_sandbox("rc1")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(db.get("rc1")["state"], "running")
+
     @mock_aws
     def test_suspend_and_resume(self):
         _create_tables()
@@ -601,6 +1358,9 @@ class TestFirecrackerDriver(unittest.TestCase):
 
         cf = drv.create("sbx-test2", spec)
         record = {**cf, "id": "sbx-test2", "state": "running"}
+        from sandbox_api import db as _db
+        _db.put({"id": "sbx-test2", "tenant_id": "t", "state": "running",
+                 "driver": "firecracker", "updated_at": _db._utcnow()})  # 真实调用方总有记录
 
         snap = drv.suspend("sbx-test2", record)
         # 方案C:快照落节点持久状态 EBS,不传 S3;返回 snapshot_type 而非 snapshot_s3。
@@ -1759,6 +2519,167 @@ class TestWarmPool(unittest.TestCase):
         self.assertIsNone(db.get("warm-retry"))
 
 
+    def _seed_warm(self, db, real_id, warm_id):
+        db.put({"id": real_id, "tenant_id": "t", "state": "creating",
+                "driver": "firecracker", "pool": "protected",
+                "updated_at": db._utcnow()})
+        db.put({"id": warm_id, "tenant_id": "__pool__", "state": "warm",
+                "driver": "firecracker", "pool_state": "warm", "pool": "protected",
+                "node": "10.0.0.10", "tap_idx": 9, "updated_at": db._utcnow()})
+
+    class _FailingResume:
+        def __init__(self, exc, destroy_exc=None, destroy_fail_ids=None):
+            self.exc, self.destroy_exc = exc, destroy_exc
+            self.destroy_fail_ids = destroy_fail_ids  # None = 所有 id
+            self.destroyed = []
+            self.destroy_nodes = []
+
+        def resume(self, sid, record, snapshot_id=None):
+            raise self.exc
+
+        def get_runtime_state(self, sid, record):
+            return "unknown"
+
+        def destroy_confirmed(self, sid, record):
+            self.destroyed.append(sid)
+            self.destroy_nodes.append((sid, record.get("node")))
+            if self.destroy_exc and (
+                self.destroy_fail_ids is None or sid in self.destroy_fail_ids
+            ):
+                raise self.destroy_exc
+
+    @mock_aws
+    def test_claim_retryable_failure_requeues_warm_source(self):
+        _create_tables()
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import GuestAddressConflict, SandboxSpec
+        from sandbox_api import db
+        self._seed_warm(db, "real-c", "warm-c")
+        driver = self._FailingResume(GuestAddressConflict())
+        pool = WarmPool("firecracker", driver)
+        self.assertFalse(pool.claim("real-c", SandboxSpec(image="min", cpu=1, mem_mib=256),
+                                    pool="protected"))
+        self.assertEqual(db.get("warm-c")["pool_state"], "warm")  # 放回池子
+        self.assertEqual(driver.destroyed, [])
+        self.assertEqual(db.get("real-c")["warm_source_id"], "")
+        # 持续冲突的条目有次数上限,之后确认销毁再丢弃
+        spec = SandboxSpec(image="min", cpu=1, mem_mib=256)
+        from sandbox_api import warm_pool as wp
+        for i in range(wp.CLAIM_REQUEUE_MAX):
+            db.force_update("real-c", {"warm_source_id": ""})
+            pool.claim("real-c", spec, pool="protected")
+        self.assertIsNone(db.get("warm-c"))
+        self.assertIn("warm-c", driver.destroyed)
+
+    @mock_aws
+    def test_claim_failure_destroys_before_discarding_record(self):
+        _create_tables()
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import SandboxSpec
+        from sandbox_api import db
+        spec = SandboxSpec(image="min", cpu=1, mem_mib=256)
+
+        self._seed_warm(db, "real-d", "warm-d")
+        driver = self._FailingResume(RuntimeError("snapshot corrupt"))
+        self.assertFalse(WarmPool("firecracker", driver).claim("real-d", spec, pool="protected"))
+        self.assertEqual(driver.destroyed, ["real-d", "warm-d"])  # 先清 real 半成品再删 warm
+        self.assertIsNone(db.get("warm-d"))
+
+        # node-agent 没确认销毁 → 记录保留为 discard_pending,不被领取,replenish 时重试
+        self._seed_warm(db, "real-e", "warm-e")
+        driver = self._FailingResume(RuntimeError("snapshot corrupt"),
+                                     destroy_exc=RuntimeError("stop not confirmed"),
+                                     destroy_fail_ids={"warm-e"})
+        pool = WarmPool("firecracker", driver)
+        self.assertFalse(pool.claim("real-e", spec, pool="protected"))
+        self.assertEqual(db.get("warm-e")["pool_state"], "discard_pending")
+        self.assertEqual(db.count_warm("firecracker", "protected"), 0)
+        driver.destroy_exc = None
+        pool._retry_discards()
+        self.assertIsNone(db.get("warm-e"))
+
+    @mock_aws
+    def test_lost_resume_ack_with_failed_cleanup_fences_cold_create(self):
+        """应答丢了 + real_id 清理没确认:不得返回 False 让调用方冷建;journal(目标节点 /
+        warm 来源 / tap_idx)原样保留;之后确认清理才放开。"""
+        _create_tables()
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import ClaimUnconfirmed, SandboxSpec
+        from sandbox_api import db
+        spec = SandboxSpec(image="min", cpu=1, mem_mib=256)
+        self._seed_warm(db, "real-f", "warm-f")
+        # driver 已把真实目标钉在 10.0.0.77(不是 warm 记录里的原节点 10.0.0.10),然后应答丢失
+        db.force_update("real-f", {"resume_target_node": "10.0.0.77"})
+        driver = self._FailingResume(TimeoutError("lost ack"),
+                                     destroy_exc=RuntimeError("node-agent unreachable"),
+                                     destroy_fail_ids={"real-f"})
+        pool = WarmPool("firecracker", driver)
+        with self.assertRaises(ClaimUnconfirmed):
+            pool.claim("real-f", spec, pool="protected")
+        rec = db.get("real-f")
+        self.assertEqual(rec["warm_source_id"], "warm-f")
+        self.assertEqual(rec["resume_target_node"], "10.0.0.77")
+        self.assertEqual(int(rec["tap_idx"]), 9)
+        self.assertEqual(driver.destroy_nodes, [("real-f", "10.0.0.77")])  # 钉住的节点,不是 warm 原节点
+        self.assertIsNotNone(db.get("warm-f"))          # warm 来源也没被丢弃
+        self.assertNotEqual(db.get("warm-f")["pool_state"], "discard_pending")
+
+        # 重试:仍然确认不了 → 仍然围栏
+        with self.assertRaises(ClaimUnconfirmed):
+            pool.claim("real-f", spec, pool="protected")
+        # 清理终于确认 → 放开 journal,warm 确认销毁后丢弃,调用方可以冷建
+        driver.destroy_exc = None
+        self.assertFalse(pool.claim("real-f", spec, pool="protected"))
+        rec = db.get("real-f")
+        self.assertEqual((rec["warm_source_id"], rec["resume_target_node"]), ("", ""))
+        self.assertIsNone(db.get("warm-f"))
+
+    @mock_aws
+    def test_claim_retry_adopts_the_pinned_target(self):
+        _create_tables()
+        from sandbox_api.warm_pool import WarmPool
+        from sandbox_api.driver import SandboxSpec
+        from sandbox_api import db
+        self._seed_warm(db, "real-g", "warm-g")
+        db.force_update("real-g", {"warm_source_id": "warm-g", "resume_target_node": "10.0.0.77"})
+        seen = []
+
+        class Driver:
+            def resume(self, sid, record, snapshot_id=None):
+                seen.append((sid, snapshot_id))
+                return {"node": "10.0.0.77", "tap_idx": 9, "resume_target_node": "",
+                        "guest_ip": "172.18.9.2"}
+
+        pool = WarmPool("firecracker", Driver())
+        self.assertTrue(pool.claim("real-g", SandboxSpec(image="min", cpu=1, mem_mib=256),
+                                   pool="protected"))
+        self.assertEqual(seen, [("real-g", "warm-g")])
+        rec = db.get("real-g")
+        self.assertEqual((rec["node"], rec["resume_target_node"], rec["state"]),
+                         ("10.0.0.77", "", "running"))
+        self.assertIsNone(db.get("warm-g"))
+
+    @mock_aws
+    def test_api_create_claim_unconfirmed_keeps_placeholder_record(self):
+        _create_tables()
+        from sandbox_api import app, db
+        from sandbox_api.driver import ClaimUnconfirmed
+        from sandbox_api.drivers.firecracker import FirecrackerDriver
+        app._driver = FirecrackerDriver()
+        orig_claim, orig_can = app._warm_pool.claim, app._warm_pool.can_claim
+        app._warm_pool.can_claim = lambda pool: True
+        app._warm_pool.claim = lambda *a, **k: (_ for _ in ()).throw(ClaimUnconfirmed())
+        try:
+            with patch.object(app._driver, "create") as cold:
+                code, body = app.create_sandbox({"image": "min"}, caller_tenant="t1")
+        finally:
+            app._warm_pool.claim, app._warm_pool.can_claim = orig_claim, orig_can
+        self.assertEqual((code, body["reason"]), (409, "warm_claim_unconfirmed"))
+        cold.assert_not_called()                         # 冷建被围栏
+        self.assertIsNotNone(db.get(body["id"]))         # 占位记录(journal)保留
+        self.assertNotEqual(db.get(body["id"])["state"], "failed")
+
+
 class TestAPIAuth(unittest.TestCase):
     """控制面认证测试。"""
 
@@ -2277,7 +3198,10 @@ class TestProxyResponseStreaming(unittest.TestCase):
         self._closers.append(guest.close)
         for p in (patch.object(agent.Handler, "_authorize", lambda h: True),
                   patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True),
-                  patch.object(agent, "_guest_ip_for", lambda s: "127.0.0.1")):
+                  patch.object(agent, "_guest_target_for", lambda s: ("127.0.0.1", "fctap0")),
+                  patch.object(agent, "_connect_guest",
+                               lambda ip, port, tap, timeout: socket.create_connection(
+                                   (ip, port), timeout=timeout))):
             p.start()
             self._patches.append(p)
         node = ThreadingHTTPServer(("127.0.0.1", 0), agent.Handler)

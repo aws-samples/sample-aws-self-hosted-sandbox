@@ -29,7 +29,7 @@ from sandbox_api.crd import (
     FINALIZER,
     FirecrackerSandboxStore,
 )
-from sandbox_api.driver import SandboxSpec, ServiceSpec
+from sandbox_api.driver import RetryableNodeError, SandboxSpec, ServiceSpec
 from sandbox_api.drivers.firecracker import (
     FirecrackerDriver,
     normalize_image,
@@ -45,6 +45,13 @@ DRIVER_NAME = "firecracker"
 OPERATION_LEASE_S = int(os.environ.get("CRD_OPERATION_LEASE_S", "900"))
 WORKERS = max(1, int(os.environ.get("CRD_OPERATOR_WORKERS", "8")))
 RESYNC_S = max(5, int(os.environ.get("CRD_RESYNC_S", "20")))
+# 可重试的节点错误(地址冲突 / 来源忙 / 清单暂不可用)按指数退避重试,不转 failed。
+RETRY_BASE_S = max(1.0, float(os.environ.get("CRD_RETRY_BASE_S", "5")))
+RETRY_MAX_S = max(RETRY_BASE_S, float(os.environ.get("CRD_RETRY_MAX_S", "300")))
+_RETRY_CLEAR = {
+    "retry_operation_id": "", "retry_reason": "", "retry_count": 0,
+    "retry_not_before": "0",
+}
 LEADER_TTL_S = max(10, int(os.environ.get("LEADER_TTL_S", "30")))
 LEADER_LOCK_ID = os.environ.get(
     "CRD_OPERATOR_LEADER_LOCK_ID", "firecracker-operator"
@@ -205,6 +212,15 @@ class FirecrackerSandboxOperator:
 
         if _terminal_operation_failed(
             status, operation_id, generation
+        ):
+            return
+
+        # 同一操作的可重试失败:退避期内不动作也不发布状态(否则状态更新触发的 watch
+        # 事件会形成热循环);退避到期后由周期性 resync 再次进入。
+        # create 的 CR 没有 operationId:退避键退化为 generation(见 _retry_key)。
+        if (
+            record.get("retry_operation_id") == _retry_key(operation_id, generation)
+            and time.time() < float(record.get("retry_not_before", 0) or 0)
         ):
             return
 
@@ -381,7 +397,9 @@ class FirecrackerSandboxOperator:
             )
             if not claimed:
                 fields = self.driver.create(sid, spec, pool=pool)
-                db.force_update(sid, {**fields, "state": "running"})
+                db.force_update(sid, {**fields, "state": "running", **_RETRY_CLEAR})
+            elif (db.get(sid) or {}).get("retry_operation_id"):
+                db.force_update(sid, _RETRY_CLEAR)
 
             current = db.get(sid) or fresh
             db.write_event(sid, "created", "creating")
@@ -390,6 +408,8 @@ class FirecrackerSandboxOperator:
                 conditions=_conditions(True, "Reconciled", "running"),
             )
             self._snapshot_base_async(sid)
+        except RetryableNodeError as exc:
+            self._retry_later(sid, generation, operation_id, exc, "creating")
         except Exception as exc:
             self._operation_failed(
                 sid, generation, operation_id, "CreateFailed", exc
@@ -543,6 +563,9 @@ class FirecrackerSandboxOperator:
                 sid, current, generation, operation_id,
                 conditions=_conditions(True, "Reconciled", target),
             )
+        except RetryableNodeError as exc:
+            # VMM 没确认停掉:沙盒保持 running,按操作退避重试 suspend,不记终态失败。
+            self._retry_later(sid, generation, operation_id, exc, "running")
         except Exception as exc:
             # node-agent makes a best effort to resume a paused VM when the
             # snapshot fails. Preserve the legacy rollback-to-running rule.
@@ -593,12 +616,19 @@ class FirecrackerSandboxOperator:
             }:
                 raise RuntimeError(f"sandbox is not resumable from {prev}")
             if prev == "resuming":
-                runtime = self.driver.get_runtime_state(sid, fresh)
+                # 探测钉住的目标节点(丢了应答的 resume 可能已在那里起了 VM),不是记录里的旧节点
+                pinned_node = str(
+                    (db.get(sid, consistent=True) or {}).get("resume_target_node") or ""
+                )
+                probe = {**fresh, "node": pinned_node or fresh.get("node", "")}
+                runtime = self.driver.get_runtime_state(sid, probe)
                 if runtime == "running":
                     db.force_update(
                         sid,
                         {
                             "state": "running",
+                            "node": probe["node"],
+                            "resume_target_node": "",   # 已被接管:放开围栏
                             "error": "",
                             "operation_error": "",
                             "failed_operation_id": "",
@@ -652,6 +682,7 @@ class FirecrackerSandboxOperator:
                     "error": "",
                     "operation_error": "",
                     "failed_operation_id": "",
+                    **_RETRY_CLEAR,
                 },
             )
             db.write_event(
@@ -668,6 +699,12 @@ class FirecrackerSandboxOperator:
                 sid, current, generation, operation_id,
                 conditions=_conditions(True, "Reconciled", "running"),
             )
+        except RetryableNodeError as exc:
+            # 快照完好:不转 failed,恢复到 resume 前的可恢复状态,退避后再试。
+            restore = prev if prev in {
+                "suspended", "slept", "needs_reschedule", "orphaned",
+            } else "suspended"
+            self._retry_later(sid, generation, operation_id, exc, restore)
         except Exception as exc:
             self._operation_failed(
                 sid, generation, operation_id, "ResumeFailed", exc
@@ -692,7 +729,8 @@ class FirecrackerSandboxOperator:
         prev = record.get("state", "unknown")
         projection_deleted = False
         try:
-            db.force_update(sid, {"state": "destroying", "error": ""})
+            db.force_update(sid, {"state": "destroying", "error": "",
+                                  "delete_retry_reason": ""})
             self._publish(
                 sid,
                 db.get(sid) or {**record, "state": "destroying"},
@@ -710,6 +748,21 @@ class FirecrackerSandboxOperator:
             projection_deleted = True
             db.write_event(sid, "destroyed", prev)
             self.store.remove_finalizer(sid, resource)
+        except RetryableNodeError as exc:
+            # node-agent 明确说"还不能确认已停,什么都没删":沙盒还在,不是失败。
+            # 恢复进入删除前的状态并记下原因,finalizer 保留,下一轮 resync 再试。
+            db.force_update(sid, {
+                "state": prev if prev not in ("destroying", "unknown") else "running",
+                "error": str(exc),
+                "delete_retry_reason": exc.reason,
+            })
+            self._publish(
+                sid,
+                db.get(sid) or record,
+                int(resource.get("metadata", {}).get("generation", 0) or 0),
+                str(resource.get("spec", {}).get("operationId", "")),
+                conditions=_conditions(False, "DestroyRetryScheduled", exc.reason),
+            )
         except Exception as exc:
             if projection_deleted:
                 # Runtime and compatibility projection are already gone. A
@@ -1079,6 +1132,41 @@ class FirecrackerSandboxOperator:
                 error_type=type(exc).__name__,
             )
 
+    def _retry_later(
+        self,
+        sid: str,
+        generation: int,
+        operation_id: str,
+        exc: RetryableNodeError,
+        state: str,
+    ) -> None:
+        """记录本操作的类型化可重试结果 + 退避时间;API 据 retry_operation_id 立即返回 409/503。"""
+        key = _retry_key(operation_id, generation)
+        current = db.get(sid) or {}
+        count = (
+            int(current.get("retry_count", 0) or 0)
+            if current.get("retry_operation_id") == key else 0
+        ) + 1
+        delay = min(RETRY_MAX_S, RETRY_BASE_S * (2 ** min(count - 1, 20)))
+        db.force_update(sid, {
+            "state": state,
+            "error": str(exc),
+            "operation_error": "",
+            "retry_operation_id": key,
+            "retry_reason": exc.reason,
+            "retry_count": count,
+            "retry_not_before": str(time.time() + delay),
+        })
+        db.write_event(sid, "operation_retry_scheduled", state,
+                       {"reason": exc.reason, "delay_s": delay})
+        self._publish(
+            sid,
+            db.get(sid) or {**current, "state": state},
+            generation,
+            operation_id,
+            conditions=_conditions(False, "RetryScheduled", exc.reason),
+        )
+
     def _operation_failed(
         self,
         sid: str,
@@ -1215,6 +1303,11 @@ def _record_node_is_active(record: dict) -> bool:
         if host in {item.get("node_id"), item.get("ip")}:
             return True
     return False
+
+
+def _retry_key(operation_id: str, generation: int) -> str:
+    """可重试结果/退避的归属键:有 operationId 用它,否则(create)用 generation。"""
+    return operation_id or f"generation:{generation}"
 
 
 def _terminal_operation_failed(

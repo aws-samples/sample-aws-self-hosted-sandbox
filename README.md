@@ -189,7 +189,7 @@ create 请求 ──► 原子 claim 一个 warm ──► resume(~0.13s) ──
 - **原子领取无竞态**：`claim` 走 DynamoDB 条件写抢占（`pool_state=warm → claimed`），并发 create 不会领到同一个实例，抢输方自动回退冷建
 - **自动补水**：后台 loop（默认每 30s）按水位补足 `WARM_POOL_SIZE`（默认 5）；多副本控制面下**只有 leader 补池**（复用 P0 的 leader 门控，不重复造）
 - **优雅降级**：池空时透明回退冷建，功能不受影响
-- 可调：`WARM_POOL_SIZE` / `WARM_POOL_REFILL_S` / `WARM_CPU` / `WARM_MEM_MIB`（实现见 `sandbox-api/warm_pool.py`）
+- 可调：`WARM_POOL_SIZE` / `WARM_POOL_REFILL_S` / `WARM_CPU` / `WARM_MEM_MIB` / `WARM_CLAIM_REQUEUE_MAX`（默认 3，claim 遇可重试错误时把 warm 放回池子的次数上限）（实现见 `sandbox-api/warm_pool.py`）
 
 > 暖池依赖 suspend/resume 快照能力。`GET /capabilities` 的 `warm_pool` 字段反映是否启用。
 > 暖池已于 2026-07-07 真机 e2e 验证通过（含 resume 落原节点、vsock exec、池空降级），过程修复 4 个真机 bug，详见 **[docs/暖池-真机测试报告-2026-07-07.md](docs/暖池-真机测试报告-2026-07-07.md)**。
@@ -519,8 +519,12 @@ python3 node-agent/balloon_test.py
 python3 node-agent/pinning_test.py
 python3 node-agent/exec_limits_test.py
 python3 -m sandbox_api.exec_limits_test
-# 期望(Python 3.12)：控制面 100/100 + CRD/operator 16/16 + recovery 15/15 + node-agent auth 3/3
-#      + observability 23/23 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20 PASS
+python3 node-agent/tap_isolation_test.py
+python3 node-agent/vmm_stop_test.py
+python3 node-agent/proxy_response_test.py
+# 期望(Python 3.12)：控制面 139/139 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
+#      + observability 44/44 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20
+#      + tap 隔离 54(非 Linux root 跳过 4) + VMM 停止确认 47/47 + node-agent 反代响应 26/26 PASS
 ```
 
 ---

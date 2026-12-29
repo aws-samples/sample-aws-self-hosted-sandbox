@@ -48,7 +48,13 @@ from sandbox_api.crd import (
     FirecrackerSandboxStore,
     crd_control_enabled,
 )
-from sandbox_api.driver import SandboxSpec, ServiceSpec, UnsupportedOperation
+from sandbox_api.driver import (
+    RETRYABLE_NODE_ERRORS,
+    RetryableNodeError,
+    SandboxSpec,
+    ServiceSpec,
+    UnsupportedOperation,
+)
 from sandbox_api.idle_detection import IdleDetector
 from sandbox_api.observability import (
     RESUME_INFLIGHT,
@@ -387,6 +393,15 @@ def _request_crd_state(
     return operation_id
 
 
+def _retry_matches(record: dict, operation_id: str) -> bool:
+    """Operator 是否已给出本操作的类型化可重试结果(见 fc_operator._retry_later / _retry_key)。
+    create 没有 operationId,其结果以 "generation:N" 为键。"""
+    key = str(record.get("retry_operation_id", "") or "")
+    if not key:
+        return False
+    return key == operation_id if operation_id else key.startswith("generation:")
+
+
 def _crd_transition_result(
     sid: str,
     success_states: set[str],
@@ -406,11 +421,32 @@ def _crd_transition_result(
             and record.get("failed_operation_id") == operation_id
         ):
             break
+        if _retry_matches(record, operation_id):
+            break  # Operator 已给出本操作的类型化可重试结果(见 _retry_later)
         time.sleep(0.25)  # nosemgrep: arbitrary-sleep -- 等 Operator 收敛
     if record is None:
         return 404, {"error": "not found"}
     if record.get("state") in success_states:
         return 200, record
+    if _retry_matches(record, operation_id):
+        reason = str(record.get("retry_reason", ""))
+        status = next(
+            (code for (code, r) in RETRYABLE_NODE_ERRORS if r == reason), 409
+        )
+        try:
+            retry_after = max(0, round(
+                float(record.get("retry_not_before", 0) or 0) - time.time(), 1))
+        except (TypeError, ValueError):
+            retry_after = 0
+        return status, {
+            "error": str(record.get("error", "")),
+            "id": sid,
+            "reason": reason,
+            "state": record.get("state"),
+            "retry_after_s": retry_after,
+            # Operator 会在退避后自动重试;客户端按 id 轮询即可,不要重复 create/resume。
+            "retrying": True,
+        }
     if record.get("state") == "failed" or (
         operation_id
         and record.get("failed_operation_id") == operation_id
@@ -520,6 +556,9 @@ def create_sandbox(body: dict, caller_tenant: str | None = None) -> tuple[int, d
             code, result = _crd_transition_result(
                 sid, {"running"}, CRD_API_WAIT_S
             )
+            if result.get("retrying"):
+                # 沙盒已受理,Operator 退避后会继续创建:202 + id(重复 create 会多建一个)。
+                return 202, result
             return (201 if code == 200 else code), result
         except CRDCreateOutcomeUnknown as e:
             # The Kubernetes write may already have committed. Keep the DDB
@@ -567,6 +606,20 @@ def create_sandbox(body: dict, caller_tenant: str | None = None) -> tuple[int, d
         # 方案C:create 成功后异步打一次 Full base 快照(供后续 Diff 疏散),不阻塞 create 返回。
         _maybe_snapshot_base_async(sid)
         return 201, db.get(sid)
+    except RetryableNodeError as e:
+        if e.keeps_record:
+            # 暖池 claim 清理未确认:占位记录里的 journal(目标节点 / tap)必须保留,不能删。
+            return e.http_status, {"error": str(e), "reason": e.reason, "id": sid,
+                                   "retryable": True,
+                                   "hint": "sandbox is held in 'creating' with its warm-claim "
+                                           "journal; DELETE it to clean up the target node "
+                                           "before creating again"}
+        # 节点侧什么都没留下(预留已回滚):删占位记录,客户端可直接重试 create。
+        try:
+            db.delete(sid)
+        except Exception:
+            pass
+        return e.http_status, {"error": str(e), "reason": e.reason}
     except Exception as e:
         try:
             db.force_update(sid, {"state": "failed", "error": str(e)})
@@ -1147,6 +1200,8 @@ def destroy_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, di
         try:
             _ensure_crd(record)
             assert _crd_store is not None
+            if record.get("delete_retry_reason"):
+                db.force_update(sid, {"delete_retry_reason": ""})  # 上一次的结论不能当作本次的
             _crd_store.delete(sid)
             initial_failed = record.get("state") == "failed"
             initial_error = record.get("error", "")
@@ -1156,6 +1211,11 @@ def destroy_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, di
                 current = db.get(sid)
                 if current is None:
                     return 200, {"id": sid, "deleted": True}
+                if current.get("delete_retry_reason"):
+                    # Operator 已确认:node-agent 还不能确认运行时已停,沙盒保留,稍后会自动重试
+                    return 409, {"error": str(current.get("error", "")), "id": sid,
+                                 "reason": current["delete_retry_reason"],
+                                 "state": current.get("state"), "retrying": True}
                 if current.get("state") == "failed":
                     # A sandbox may already be failed before DELETE. That is
                     # still a valid cleanup request, so wait for the
@@ -1181,10 +1241,12 @@ def destroy_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, di
             return 500, {"error": str(exc)}
 
     lease_id = None
+    prev = record["state"]
     try:
         lease_id = db.acquire_lease(sid)
-        prev = record["state"]
         db.update_state(sid, "destroying", prev)
+        # 持有租约后重读整行(强一致):resume 钉子 / warm journal 可能是在上面那次读之后才写的
+        record = db.get(sid, consistent=True) or record
         _driver.destroy(sid, record)
         db.delete(sid)
         db.write_event(sid, "destroyed", prev)
@@ -1193,6 +1255,24 @@ def destroy_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, di
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return 409, {"error": "sandbox is locked by another operation"}
         return 500, {"error": str(e)}
+    except RetryableNodeError as e:
+        # node-agent 无法确认 VMM 已停(什么都没删):沙盒仍然存在,绝不能报"已删除"、
+        # 更不能删记录。恢复原状态,客户端稍后重试 DELETE。
+        try:
+            db.update_state(sid, prev, "destroying", {"error": str(e)})
+        except Exception:
+            pass
+        return e.http_status, {"error": str(e), "reason": e.reason, "state": prev,
+                               "id": sid}
+    except Exception as e:
+        # 目标节点清理没拿到确认(如 journal 里的节点连不上):沙盒与记录原样保留,可重试。
+        try:
+            if lease_id:  # 租约都没拿到时状态还没改过
+                db.update_state(sid, prev, "destroying", {"error": str(e)[:512]})
+        except Exception:
+            pass
+        return 503, {"error": "sandbox cleanup is not confirmed; retry later",
+                     "id": sid, "state": prev}
     finally:
         if lease_id:
             db.release_lease(sid, lease_id)
@@ -1236,6 +1316,11 @@ def suspend_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, di
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return 409, {"error": "sandbox is not in running state or is locked"}
         return 500, {"error": str(e)}
+    except RetryableNodeError as e:
+        # node-agent 明确说"还不能确认 VMM 已停":沙盒保持 running,稍后重试 suspend(非终态)。
+        db.force_update(sid, {"state": "running", "error": str(e)})
+        return e.http_status, {"error": str(e), "reason": e.reason, "state": "running",
+                               "hint": "snapshot is complete; retry suspend to finish stopping the VM"}
     except Exception as e:
         # suspend 失败(如快照上传失败):node-agent 已尝试恢复 VM 到运行态,
         # 内存未释放 → 回滚 running(而非 failed),绝不标 suspended。
@@ -1309,6 +1394,10 @@ def auto_sleep_sandbox(sid: str) -> tuple[int, dict]:
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return 409, {"error": "sandbox is not in running state or is locked"}
         return 500, {"error": str(e)}
+    except RetryableNodeError as e:
+        db.force_update(sid, {"state": "running", "error": str(e)})
+        return e.http_status, {"error": str(e), "reason": e.reason, "state": "running",
+                               "hint": "snapshot is complete; retry suspend to finish stopping the VM"}
     except Exception as e:
         # 快照失败:node-agent 已尽力把 VM 恢复运行,内存未释放 → 回滚 running(同 suspend)。
         db.force_update(sid, {"state": "running", "error": str(e)})
@@ -1376,7 +1465,8 @@ def resume_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, dic
         # resume 成功即回到活跃,给刚唤醒的沙盒一个完整 idle 周期。
         _idle_detector.forget(sid)
         db.update_state(sid, "running", "resuming",
-                        {**driver_fields, "restore_time_s": str(restore_time),
+                        {**driver_fields, "error": "",
+                         "restore_time_s": str(restore_time),
                          "resume_queue_wait_s": str(round(queue_wait, 4)),
                          "last_active_at": db._utcnow()})
         db.write_event(sid, "resumed", prev,
@@ -1389,6 +1479,14 @@ def resume_sandbox(sid: str, caller_tenant: str | None = None) -> tuple[int, dic
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
             return 409, {"error": "sandbox is not in suspended state or is locked"}
         return 500, {"error": str(e)}
+    except RetryableNodeError as e:
+        # 快照完好,只是目标节点暂时不能恢复(地址被占 / 来源忙 / 清单不可用):
+        # 回到原可恢复状态,稍后可再次 resume。
+        try:
+            db.update_state(sid, prev, "resuming", {"error": str(e)})
+        except ClientError:
+            pass  # 状态已被并发改走:不覆盖
+        return e.http_status, {"error": str(e), "reason": e.reason, "state": prev}
     except Exception as e:
         db.force_update(sid, {"state": "failed", "error": str(e)})
         return 500, {"error": str(e)}
