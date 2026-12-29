@@ -479,8 +479,9 @@ module "vpc" {
   enable_dns_hostnames    = true
   map_public_ip_on_launch = !var.nodes_in_private_subnets
 
-  # EKS + NLB(ingress)所需子网标签。私有部署去掉 role/elb,
-  # 让 internet-facing LoadBalancer 找不到可用子网(只允许 internal)。
+  # EKS + NLB(ingress)所需子网标签。私有部署去掉 role/elb,减少控制器自动选中公有子网的机会;
+  # 这只是辅助,不是暴露控制:NAT 拓扑里仍有走 IGW 的公有子网。真正的 LB 暴露控制在 stage2
+  # 私有模式的 admission policy(见 stage2 internal_lb_only_policy)。
   public_subnet_tags = merge(
     var.nodes_in_private_subnets ? {} : { "kubernetes.io/role/elb" = "1" },
     { "kubernetes.io/cluster/${var.cluster_name}" = "shared" },
@@ -527,6 +528,10 @@ module "eks" {
   # 公网 endpoint 关闭时不传(AWS 忽略该字段)。
   endpoint_public_access_cidrs             = var.endpoint_public_access ? var.endpoint_public_access_cidrs : null
   enable_cluster_creator_admin_permissions = true
+
+  # 把 phase3 的节点拓扑写进集群 tag,供 stage2 读取(Karpenter 子网选择、私有模式判断)。
+  # 仅私有节点时添加,默认部署不新增 tag。
+  cluster_tags = var.nodes_in_private_subnets ? { "sandbox.memorion.ai/node-subnets" = "private" } : {}
 
   vpc_id = module.vpc.vpc_id
   # 控制平面 ENI 放私有子网;节点组单独指定公有子网(见 node group subnet_ids)

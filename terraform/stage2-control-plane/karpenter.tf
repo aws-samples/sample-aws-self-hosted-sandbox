@@ -207,23 +207,31 @@ resource "helm_release" "karpenter" {
 variable "karpenter_private_subnets" {
   type        = bool
   default     = false
-  description = "Karpenter standard-arm64 节点放私有子网(按 kubernetes.io/role/internal-elb 选子网)。private_deployment 生效时自动开启(该模式下公有子网没有 role/elb 标签,也没有公网 IP)。"
+  description = "Karpenter standard-arm64 节点放私有子网(按 kubernetes.io/role/internal-elb 选子网)。以 phase3 写入的集群 tag sandbox.memorion.ai/node-subnets=private 为准自动开启;显式设 true 但集群不是私有节点拓扑(私有子网无 NAT)时 plan 报错。"
 }
 
 locals {
-  karpenter_private    = var.karpenter_private_subnets || local.private_deployment
+  # 只跟随 phase3 的节点拓扑(私有子网是否有 NAT),不跟随 API endpoint 是否私有。
+  karpenter_private    = local.private_nodes
   karpenter_subnet_tag = local.karpenter_private ? "kubernetes.io/role/internal-elb" : "kubernetes.io/role/elb"
 }
 
 resource "null_resource" "karpenter_nodepools" {
   count = var.install_karpenter ? 1 : 0
 
-  # karpenter_private_subnets 只在开启时进入 triggers,默认部署的 triggers 不变(不触发重建)。
+  # 私有子网只在私有节点拓扑时进入 triggers,默认部署的 triggers 不变(不触发重建)。
   triggers = merge({
     cluster_name = var.cluster_name
     node_arch    = "arm64"
     node_role    = aws_iam_role.karpenter_node.name
   }, local.karpenter_private ? { subnet_tag = local.karpenter_subnet_tag } : {})
+
+  lifecycle {
+    precondition {
+      condition     = !var.karpenter_private_subnets || local.private_nodes
+      error_message = "karpenter_private_subnets=true,但集群不是 phase3 私有节点拓扑(缺 tag sandbox.memorion.ai/node-subnets=private,私有子网可能没有 NAT 出网)。去掉该变量,或用 phase3 nodes_in_private_subnets=true 部署。"
+    }
+  }
 
   provisioner "local-exec" {
     interpreter = ["/bin/bash", "-c"]

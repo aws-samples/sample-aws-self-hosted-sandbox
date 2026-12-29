@@ -455,7 +455,9 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 ### 私有部署（无公网暴露）
 
 上面的快速开始是 POC 拓扑：公网 EKS API endpoint（按 `endpoint_public_access_cidrs` 收窄）、节点在公有子网带公网 IP。
-共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为，现有部署 `terraform plan` 无变化。
+共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为：`endpoint_public_access_cidrs` 为 /8 或更窄网段的现有部署
+`terraform plan` 无变化。唯一有意的、出于安全的不兼容变化：公网 endpoint 开启时，空列表、非法 CIDR 或宽于 /8 的网段
+（如 `0.0.0.0/0`）会在 plan 阶段被拒绝。
 
 > ⚠️ 私有部署只用于新建集群：已有集群把 `nodes_in_private_subnets` 改为 true 会替换全部节点组，
 > 运行中的沙盒中断、节点本地数据丢失。
@@ -466,7 +468,8 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 
 ```bash
 export AWS_REGION=us-east-1
-NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge       # 或 arm64 + c6g.metal
+# 沿用 Step 0.5 的 NODE_ARCH / SANDBOX_INSTANCE_TYPE（Step 1.5 的 rootfs 按它构建）
+: "${NODE_ARCH:?在 Step 0.5 设置}" "${SANDBOX_INSTANCE_TYPE:?在 Step 0.5 设置}"
 ACCT=$(aws sts get-caller-identity --query Account --output text)
 BUCKET="my-sandbox-snapshots-${ACCT}"                    # Step 1.5 使用的桶
 ROOTFS_KEY="rootfs/${NODE_ARCH}/min-rootfs.tar.gz"       # Step 1.5 上传的 key
@@ -489,7 +492,7 @@ aws eks update-kubeconfig --name claude-sbx --region us-east-1
 kubectl config set-cluster "$(kubectl config current-context)" \
   --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
 # stage2（Step 6）：加 -var="kube_api_server_override=https://127.0.0.1:8443"；
-# 仅当公网 endpoint 关闭时自动识别私有模式；私有节点 + 公网 endpoint 时须显式传 -var="private_deployment=true"。
+# 私有节点（phase3 写入集群 tag）或公网 endpoint 关闭时，stage2 自动识别私有模式。
 ```
 
 - 节点（system、sandbox、recovery standby）无公网 IP，自动挂 `AmazonSSMManagedInstanceCore`；
@@ -498,9 +501,9 @@ kubectl config set-cluster "$(kubectl config current-context)" \
   因为 bootstrap 要从 GitHub 下载 Firecracker、用 dnf 装包。`enable_vpc_endpoints=true` 只是附加项，
   让 AWS API 流量不出 VPC；不支持无 NAT 的纯 endpoints 模式。
 - 私有模式下 stage2 安装 ValidatingAdmissionPolicy：LoadBalancer Service 必须同时声明
-  `aws-load-balancer-internal=true` 与 `aws-load-balancer-scheme=internal`，internet-facing 的 ALB Ingress / IngressClassParams 被拒绝
-  （不会回收策略安装前已存在的 LB）；
-  启用 ingress-nginx 时只建 internal NLB。控制面、Portal 和预览用 `kubectl port-forward` 访问。
+  `aws-load-balancer-internal=true` 与 `aws-load-balancer-scheme=internal`，internet-facing 或入站网段未限定为 VPC CIDR 的 ALB Ingress / IngressClassParams 被拒绝
+  （不会回收策略安装前已存在的 LB）；LoadBalancer 的 `loadBalancerSourceRanges` 必须只含 VPC CIDR。
+  私有模式默认不装 ingress-nginx，`private_ingress_nginx=true` 时才装（internal NLB，源网段限于 VPC CIDR）。控制面、Portal 和预览用 `kubectl port-forward` 访问。
 - 完整变量表和清理说明：[docs/deploy.md](docs/deploy.md)「Step 2-P」。
 
 ---

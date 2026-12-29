@@ -436,7 +436,9 @@ done
 The quick start above is the POC topology: a public EKS API endpoint (narrowed by
 `endpoint_public_access_cidrs`) and nodes in public subnets with public IPs. For shared or
 production accounts, phase3 supports a private topology. All new variables default to the old
-behaviour, so existing deployments plan with no changes.
+behaviour: an existing deployment whose `endpoint_public_access_cidrs` are /8 or narrower plans with
+no changes. One intentional, security-motivated breaking change: with the public endpoint on, an empty
+list, an invalid CIDR, or any range wider than /8 (for example `0.0.0.0/0`) is now rejected at plan time.
 
 > ⚠️ Use the private topology for new clusters only: switching `nodes_in_private_subnets` to true on
 > an existing cluster replaces every node group, interrupting running sandboxes and losing
@@ -449,7 +451,8 @@ then replace Step 2 with:
 
 ```bash
 export AWS_REGION=us-east-1
-NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge       # or arm64 + c6g.metal
+# Reuse NODE_ARCH / SANDBOX_INSTANCE_TYPE from Step 0.5 (the rootfs in Step 1.5 was built for it)
+: "${NODE_ARCH:?set in Step 0.5}" "${SANDBOX_INSTANCE_TYPE:?set in Step 0.5}"
 ACCT=$(aws sts get-caller-identity --query Account --output text)
 BUCKET="my-sandbox-snapshots-${ACCT}"                    # bucket used in Step 1.5
 ROOTFS_KEY="rootfs/${NODE_ARCH}/min-rootfs.tar.gz"       # key uploaded in Step 1.5
@@ -472,8 +475,8 @@ aws eks update-kubeconfig --name claude-sbx --region us-east-1
 kubectl config set-cluster "$(kubectl config current-context)" \
   --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
 # stage2 (Step 6): add -var="kube_api_server_override=https://127.0.0.1:8443";
-# private mode is auto-detected only when the public endpoint is off; with private nodes and a
-# public endpoint, pass -var="private_deployment=true" explicitly.
+# stage2 auto-detects private mode from private nodes (cluster tag set by phase3) or a disabled
+# public endpoint.
 ```
 
 - Nodes (system, sandbox, recovery standby) get no public IP and automatically receive
@@ -484,9 +487,11 @@ kubectl config set-cluster "$(kubectl config current-context)" \
   the VPC; an endpoints-only (no NAT) mode is not supported.
 - stage2 in private mode installs a ValidatingAdmissionPolicy that rejects LoadBalancer Services
   unless they are annotated internal (both `aws-load-balancer-internal=true` and
-  `aws-load-balancer-scheme=internal`) and rejects internet-facing ALB Ingresses/IngressClassParams
-  (it does not reclaim load balancers that existed before it was installed); ingress-nginx, if
-  enabled, gets an internal NLB. Use `kubectl port-forward` for the control plane, Portal and previews.
+  `aws-load-balancer-scheme=internal`) and set VPC-only `loadBalancerSourceRanges`, and rejects ALB
+  Ingresses/IngressClassParams that are internet-facing or not limited to the VPC CIDR (it does not
+  reclaim load balancers that existed before it was installed). ingress-nginx is not installed in
+  private mode unless `private_ingress_nginx=true` (then: internal NLB, VPC-only source ranges).
+  Use `kubectl port-forward` for the control plane, Portal and previews.
 - Full variable table and cleanup notes: [docs/deploy.md](docs/deploy.md), "Step 2-P".
 
 ### Operations Prompt
