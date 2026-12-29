@@ -446,11 +446,48 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 
 开始前先确认：
 - AWS CLI 已配置（需要 EKS / EC2 / IAM / DynamoDB / ECR / S3 权限）
-- 已安装 kubectl, terraform (≥1.5), helm, git
+- 已安装 kubectl, terraform (≥1.9), helm, git
 - 对应实例的 EC2 vCPU 配额已申请（c6g.metal=64，i7i.8xlarge=32）
 
 确认就绪后，请读取并执行 docs/deploy.md 中的所有步骤。
 ```
+
+### 私有部署（无公网暴露）
+
+上面的快速开始是 POC 拓扑：公网 EKS API endpoint（按 `endpoint_public_access_cidrs` 收窄）、节点在公有子网带公网 IP。
+共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为，现有部署 `terraform plan` 无变化。
+
+> ⚠️ 私有部署只用于新建集群：已有集群把 `nodes_in_private_subnets` 改为 true 会替换全部节点组，
+> 运行中的沙盒中断、节点本地数据丢失。
+
+```bash
+cd terraform/phase3
+terraform apply \
+  -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
+  -var="endpoint_public_access=false" \
+  -var="nodes_in_private_subnets=true" \
+  -var="enable_nat_gateway=true" \
+  -var="create_ssm_jump_host=true"
+# 可选：-var="enable_vpc_endpoints=true" -var='default_tags={Project="x"}'
+
+# 终端 1：SSM 端口转发 127.0.0.1:8443 -> EKS 私网 endpoint:443
+eval "$(terraform output -raw ssm_port_forward_command)"
+# 终端 2：kubectl 指向转发端口，TLS 仍按真实主机名校验
+EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
+aws eks update-kubeconfig --name claude-sbx --region us-east-1
+kubectl config set-cluster "$(kubectl config current-context)" \
+  --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
+# stage2：加 -var="kube_api_server_override=https://127.0.0.1:8443" -var="create_ingress_nginx=false"
+```
+
+- 节点（system、sandbox、recovery standby）无公网 IP，自动挂 `AmazonSSMManagedInstanceCore`；
+  用 `aws ssm start-session` / `AWS-RunShellScript` 访问。
+- 私有节点必须开 `enable_nat_gateway=true`（bootstrap 要从 GitHub 下载 Firecracker、用 dnf 装包）；
+  `enable_vpc_endpoints=true` 让 AWS API 流量不出 VPC。
+- 公有子网去掉 `kubernetes.io/role/elb` 标签，无法放置 internet-facing 负载均衡；
+  控制面、Portal 和预览用 `kubectl port-forward` 访问。
+- 完整变量表和清理说明：[docs/deploy.md](docs/deploy.md)「Step 2-P」。
 
 ---
 

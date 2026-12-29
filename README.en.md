@@ -198,7 +198,7 @@ Follow these steps exactly, debugging any errors before proceeding.
 
 [Prerequisites]
 - AWS CLI configured (IAM permissions: EKS, EC2, IAM, DynamoDB, ECR, S3)
-- kubectl, terraform(>=1.5), helm, git installed
+- kubectl, terraform(>=1.9), helm, git installed
 - EC2 vCPU quota for the selected sandbox host (`c6g.metal`=64, `i7i.8xlarge`=32)
 
 [Step 0: Clone the repository]
@@ -430,6 +430,46 @@ done
 # Remove only the rootfs object uploaded by this run; do not empty a shared historical bucket.
 # aws s3 rm "s3://${S3_BUCKET}/${ROOTFS_KEY}" --region us-east-1
 ```
+
+### Private Deployment (no public exposure)
+
+The quick start above is the POC topology: a public EKS API endpoint (narrowed by
+`endpoint_public_access_cidrs`) and nodes in public subnets with public IPs. For shared or
+production accounts, phase3 supports a private topology. All new variables default to the old
+behaviour, so existing deployments plan with no changes.
+
+> ⚠️ Use the private topology for new clusters only: switching `nodes_in_private_subnets` to true on
+> an existing cluster replaces every node group, interrupting running sandboxes and losing
+> node-local data.
+
+```bash
+cd terraform/phase3
+terraform apply \
+  -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
+  -var="endpoint_public_access=false" \
+  -var="nodes_in_private_subnets=true" \
+  -var="enable_nat_gateway=true" \
+  -var="create_ssm_jump_host=true"
+# optional: -var="enable_vpc_endpoints=true" -var='default_tags={Project="x"}'
+
+# Terminal 1: SSM port forward 127.0.0.1:8443 -> private EKS endpoint:443
+eval "$(terraform output -raw ssm_port_forward_command)"
+# Terminal 2: point kubectl at the tunnel, keep TLS verification on the real hostname
+EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
+aws eks update-kubeconfig --name claude-sbx --region us-east-1
+kubectl config set-cluster "$(kubectl config current-context)" \
+  --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
+# stage2: add -var="kube_api_server_override=https://127.0.0.1:8443" -var="create_ingress_nginx=false"
+```
+
+- Nodes (system, sandbox, recovery standby) get no public IP and automatically receive
+  `AmazonSSMManagedInstanceCore`; use `aws ssm start-session` / `AWS-RunShellScript`.
+- `enable_nat_gateway=true` is required with private nodes (bootstrap downloads Firecracker from
+  GitHub and packages via dnf); `enable_vpc_endpoints=true` keeps AWS API traffic inside the VPC.
+- Public subnets lose the `kubernetes.io/role/elb` tag, so internet-facing load balancers cannot be
+  placed; access the control plane, Portal and previews with `kubectl port-forward`.
+- Full variable table and cleanup notes: [docs/deploy.md](docs/deploy.md), "Step 2-P".
 
 ### Operations Prompt
 

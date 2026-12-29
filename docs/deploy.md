@@ -34,7 +34,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
 ## 前提条件
 
 - AWS CLI 已配置（需要权限：EKS / EC2 / IAM / DynamoDB / ECR / S3；启用托管可观测性时还需要 APS/AMP、Amazon Managed Grafana、CloudWatch Logs、X-Ray 和 VPC Endpoint 权限）
-- 已安装：kubectl, terraform (≥1.5), helm, git, docker
+- 已安装：kubectl, terraform (≥1.9，phase3 的跨变量校验需要), helm, git, docker
 - EC2 vCPU 服务配额：Graviton `c6g.metal` 需要 64 vCPU；x86 默认 `i7i.8xlarge` 需要 32 vCPU
 - x86 部署区域必须提供 i7i 且支持 nested virtualization；部署前按 Step 0.5 查询
 - 生产部署必须设置 `API_KEYS`（见 Step 6 注意事项）
@@ -269,6 +269,99 @@ aws autoscaling describe-scaling-activities --region "$AWS_REGION" \
 >
 > 直接进入 Step 5（构建镜像）→ Step 6（部署控制面）。POC 用 kubectl port-forward 访问控制面，
 > 无需 ingress-nginx；沙盒节点即 phase3 的托管节点组，无需 Karpenter。
+
+---
+
+## Step 2-P: 私有部署（Private deployment，可选，替代 Step 2）
+
+默认的 Step 2 是 POC 拓扑：EKS 公网 API endpoint（按 `endpoint_public_access_cidrs` 收窄）、
+节点在公有子网并带公网 IP、无 NAT。共享账号 / 生产或任何"不允许公网暴露"的环境改用私有部署：
+EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery standby）放私有子网、无公网 IP，
+经 NAT Gateway 出网（可加 VPC endpoints），只能通过 **SSM Session Manager** 访问。
+所有新变量默认值都保持原行为，现有部署 `terraform plan` 无变化。
+
+> ⚠️ **只用于新建集群**：已有集群把 `nodes_in_private_subnets` 从 false 改为 true 会更换节点组子网，
+> Terraform 将**替换全部 system / sandbox / standby 节点组**，运行中的沙盒中断、节点本地数据丢失。
+> 确需迁移时先 suspend/快照并疏散沙盒，或直接新建私有集群。
+>
+> 组合校验写在变量 `validation` 中（`terraform apply -target=...` 也会执行）：公网 endpoint 开启时
+> CIDR 不能为空或含 `0.0.0.0/0`；两个 endpoint 不能同时关闭；私有节点必须开 NAT；跳板需要私有节点。
+
+| 变量（phase3） | 默认 | 私有部署 | 说明 |
+|---|---|---|---|
+| `endpoint_public_access` | `true` | `false` | 关闭 EKS 公网 API endpoint |
+| `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false |
+| `endpoint_public_access_cidrs` | `[]` | 不传 | 仅公网 endpoint 开启时必填，且不得含 `0.0.0.0/0`（变量 `validation` 拒绝） |
+| `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；去掉公有子网的 `kubernetes.io/role/elb` 标签（internet-facing LB 找不到子网）；自动给节点角色挂 `AmazonSSMManagedInstanceCore` |
+| `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
+| `enable_vpc_endpoints` | `false` | 可选 | S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |
+| `vpc_interface_endpoint_services` | ecr.api, ecr.dkr, sts, eks, eks-auth, ssm, ssmmessages, ec2messages, ec2, logs, autoscaling | — | 服务短名列表 |
+| `vpc_interface_endpoint_az_indices` | `[0,1,2]` | 测试可 `[0]` | interface endpoint 放在哪些 AZ |
+| `node_ssm_access` | `false` | 自动 | 公有子网部署也想用 SSM 时设 true |
+| `create_ssm_jump_host` | `false` | `true` | 私有子网里一台 `t4g.nano` SSM 跳板：无公网 IP、无入站规则、只有 SSM 权限，允许访问 EKS 私网 endpoint 443 |
+| `ssm_jump_host_instance_type` | `t4g.nano` | 默认即可 | SSM 跳板实例类型（Graviton，AL2023 arm64） |
+| `default_tags` | `{}` | 建议 | provider default_tags（stage1 / stage2 同名变量），例如 `{Project="x",Owner="y"}` |
+
+```bash
+cd terraform/phase3
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="my-sandbox-snapshots-${ACCT}"
+
+terraform init && terraform apply -auto-approve \
+  -var="node_arch=${NODE_ARCH}" \
+  -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
+  -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \
+  -var="system_node_count=${SYSTEM_NODE_COUNT}" \
+  -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
+  -var="rootfs_images=web" \
+  -var="endpoint_public_access=false" \
+  -var="nodes_in_private_subnets=true" \
+  -var="enable_nat_gateway=true" \
+  -var="create_ssm_jump_host=true"
+#   可选：-var="enable_vpc_endpoints=true" -var='vpc_interface_endpoint_az_indices=[0]'
+```
+
+**访问私有 API endpoint（本机，经 SSM 端口转发）**：需要本机安装
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)。
+
+```bash
+# 终端 1：常驻端口转发（127.0.0.1:8443 → 私网 endpoint:443）
+eval "$(terraform output -raw ssm_port_forward_command)"
+
+# 终端 2：kubeconfig 指向本机转发端口，TLS 仍按集群真实主机名校验
+EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
+aws eks update-kubeconfig --name claude-sbx --region us-east-1
+CTX=$(kubectl config current-context)
+kubectl config set-cluster "$CTX" --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
+kubectl get nodes -o wide   # 节点 EXTERNAL-IP 应为 <none>
+```
+
+**stage2 从 VPC 外运行**：保持终端 1 的转发，Step 6 的 `terraform apply` / `destroy` 额外传
+`-var="kube_api_server_override=https://127.0.0.1:8443"`（只接受 `https://127.0.0.1|localhost[:port]`）。
+kubernetes / helm provider 改连本机端口，`tls_server_name` 自动取集群 endpoint 主机名，CA 仍取自集群。
+stage2 里少数 `local-exec`（Karpenter NodePool、P2 可观测性）调用 `kubectl`，使用上面改过的 kubeconfig。
+Step 6 还须传 `-var="create_ingress_nginx=false"`，不要启用 `expose_control_plane` 或 Step 6.5 的公网 NLB；
+控制面 / Portal / 预览一律用 `kubectl port-forward`（经同一条 SSM 转发链路）访问。
+
+替代方案：在 VPC 内的 SSM 托管主机（例如跳板本身，自行装 terraform/kubectl/helm 并授予部署所需 IAM 权限）
+上直接执行 stage2，不需要 `kube_api_server_override`。跳板默认只有 SSM 权限，不建议给它长期挂管理员权限。
+
+**guest 出网说明**：沙盒 guest 经宿主 NAT 出网，`SBX-GUEST-FWD` 只拦截 IMDS、Pod Identity、其他 guest 与 8002，
+因此 guest 可以连到 VPC 内的 443（含 interface endpoint 与 EKS 私网 endpoint）。这些调用仍需 AWS / Kubernetes 凭证
+（guest 拿不到节点凭证），但如需更严，可为 endpoint 配 endpoint policy，或在宿主 guest 链中拦截 VPC CIDR。
+
+**SSM 访问节点**：私有部署下节点角色自动有 `AmazonSSMManagedInstanceCore`，NAT（或 ssm/ssmmessages/ec2messages
+interface endpoint）提供到 SSM 的路径：
+
+```bash
+aws ssm start-session --target <instance-id>
+aws ssm send-command --document-name AWS-RunShellScript --instance-ids <instance-id> \
+  --parameters 'commands=["sudo systemctl status kubelet --no-pager"]'
+```
+
+清理时 phase3 `terraform destroy` 传与 apply 相同的私有部署变量（无需 `endpoint_public_access_cidrs`）；
+stage2 destroy 同样需要端口转发和 `kube_api_server_override`。
 
 ---
 
@@ -959,6 +1052,9 @@ cd ../phase3 && terraform destroy -auto-approve \
   -var="system_node_count=${SYSTEM_NODE_COUNT}" \
   -var="rootfs_s3_uri=s3://my-sandbox-snapshots-${ACCT}/${ROOTFS_KEY}" \
   -var="endpoint_public_access_cidrs=[\"${MY_IP}/32\"]"
+# 私有部署（Step 2-P）：把最后一行换成与 apply 相同的
+#   -var="endpoint_public_access=false" -var="nodes_in_private_subnets=true" \
+#   -var="enable_nat_gateway=true" -var="create_ssm_jump_host=true" [-var="enable_vpc_endpoints=true" ...]
 # VPC 删除卡住 >5min → 删 eks-cluster-sg：
 #   SG=$(aws ec2 describe-security-groups --region us-east-1 \
 #     --filters "Name=group-name,Values=eks-cluster-sg-claude-sbx-*" \

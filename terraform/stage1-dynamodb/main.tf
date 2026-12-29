@@ -14,7 +14,18 @@ terraform {
   }
 }
 
-provider "aws" { region = var.region }
+provider "aws" {
+  region = var.region
+  default_tags {
+    tags = var.default_tags
+  }
+}
+
+variable "default_tags" {
+  type        = map(string)
+  default     = {}
+  description = "附加到本栈所有 DynamoDB 表上的默认标签(provider default_tags)。"
+}
 
 variable "region" {
   type    = string

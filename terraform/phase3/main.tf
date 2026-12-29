@@ -16,10 +16,15 @@
 #   aws eks update-kubeconfig --name claude-sbx --region us-east-1
 #   kubectl get nodes
 #
+# 私有部署(无公网 API endpoint、节点无公网 IP、仅 SSM 访问):
+#   terraform apply -var=endpoint_public_access=false -var=nodes_in_private_subnets=true \
+#     -var=enable_nat_gateway=true -var=create_ssm_jump_host=true -var=rootfs_s3_uri=...
+#   见 docs/deploy.md「Step 2-P: 私有部署」。
+#
 # 销毁:terraform destroy
 
 terraform {
-  required_version = ">= 1.5"
+  required_version = ">= 1.9" # 变量 validation 跨变量引用需要 1.9+
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -30,6 +35,15 @@ terraform {
 
 provider "aws" {
   region = var.region
+  default_tags {
+    tags = var.default_tags
+  }
+}
+
+variable "default_tags" {
+  type        = map(string)
+  default     = {}
+  description = "附加到本栈所有支持 tag 的 AWS 资源上的默认标签(provider default_tags),如 {Project=\"x\",Owner=\"y\"}。资源自身同名 tag 优先。"
 }
 
 variable "region" {
@@ -217,7 +231,102 @@ locals {
 
 variable "endpoint_public_access_cidrs" {
   type        = list(string)
-  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR(必填,无默认值以避免误开全网)。收窄到自己的 IP,apply 时传入:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'"
+  default     = []
+  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必填且不得含 0.0.0.0/0,收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。endpoint_public_access=false 时忽略。"
+  # 变量级校验(而非资源 precondition):即使 terraform apply -target=module.eks 也会执行,
+  # 防止空列表落到 AWS 默认 0.0.0.0/0。
+  validation {
+    condition = !var.endpoint_public_access || (
+      length(var.endpoint_public_access_cidrs) > 0 &&
+      !contains(var.endpoint_public_access_cidrs, "0.0.0.0/0")
+    )
+    error_message = "endpoint_public_access=true 时必须传入收窄的 endpoint_public_access_cidrs(非空,且不含 0.0.0.0/0);若不需要公网 API,设 endpoint_public_access=false。"
+  }
+}
+
+# ---------- 私有部署(Private deployment)开关 ----------
+# 默认值保持原有行为:公网 EKS endpoint(按 CIDR 收窄)+ 节点在公有子网带公网 IP + 无 NAT。
+# 私有部署:endpoint_public_access=false + nodes_in_private_subnets=true + enable_nat_gateway=true,
+# 可再加 enable_vpc_endpoints=true / create_ssm_jump_host=true。见 docs/deploy.md「私有部署」。
+variable "endpoint_public_access" {
+  type        = bool
+  default     = true
+  description = "是否开启 EKS 公网 API endpoint。false 时 API 只能在 VPC 内访问(经 SSM 跳板端口转发或 VPC 内主机运行 kubectl/stage2)。"
+}
+
+variable "endpoint_private_access" {
+  type        = bool
+  default     = true
+  description = "是否开启 EKS 私网 API endpoint(VPC 内解析到私网 ENI)。endpoint_public_access=false 时必须为 true。"
+  validation {
+    condition     = var.endpoint_public_access || var.endpoint_private_access
+    error_message = "endpoint_public_access 与 endpoint_private_access 不能同时为 false。"
+  }
+}
+
+variable "nodes_in_private_subnets" {
+  type        = bool
+  default     = false
+  description = "true 时 system / sandbox / recovery standby 节点组全部放私有子网(无公网 IP),VPC 不再给公有子网自动分配公网 IP,并自动给节点角色挂 AmazonSSMManagedInstanceCore。需要 enable_nat_gateway=true(节点 bootstrap 要从 GitHub 下载 Firecracker、dnf 装包)。现有集群从 false 改为 true 会替换全部节点组。"
+  validation {
+    condition     = !var.nodes_in_private_subnets || var.enable_nat_gateway
+    error_message = "nodes_in_private_subnets=true 需要 enable_nat_gateway=true:节点 bootstrap 要从 GitHub 下载 Firecracker、从 dnf/juicefs.com 装包,只有 VPC endpoints 时这些下载会失败。"
+  }
+}
+
+variable "enable_nat_gateway" {
+  type        = bool
+  default     = false
+  description = "为私有子网创建单个 NAT Gateway(占用 1 个 EIP,按小时 + 流量计费)。nodes_in_private_subnets=true 时必须开启。"
+}
+
+variable "enable_vpc_endpoints" {
+  type        = bool
+  default     = false
+  description = "为私有子网创建 S3/DynamoDB gateway endpoint 和 vpc_interface_endpoint_services 列出的 interface endpoint(私有 DNS,只允许 VPC CIDR 访问 443)。让 AWS API 流量(ECR 拉镜像、S3 快照、SSM、STS…)不出 VPC,也减少 NAT 流量费。每个 interface endpoint 每 AZ 按小时计费。"
+}
+
+variable "vpc_interface_endpoint_services" {
+  type = list(string)
+  default = [
+    "ecr.api", "ecr.dkr", "sts", "eks", "eks-auth",
+    "ssm", "ssmmessages", "ec2messages", "ec2", "logs", "autoscaling",
+  ]
+  description = "enable_vpc_endpoints=true 时创建的 interface endpoint 服务短名(com.amazonaws.<region>.<name>)。"
+}
+
+variable "vpc_interface_endpoint_az_indices" {
+  type        = set(number)
+  default     = [0, 1, 2]
+  description = "interface endpoint 放在哪些 AZ 的私有子网(0/1/2)。测试环境可只放 [sandbox_az_index] 以省钱(其他 AZ 跨 AZ 访问)。"
+  validation {
+    condition = length(var.vpc_interface_endpoint_az_indices) > 0 && alltrue([
+      for index in var.vpc_interface_endpoint_az_indices : contains([0, 1, 2], index)
+    ])
+    error_message = "vpc_interface_endpoint_az_indices 至少 1 个,且仅支持 0、1、2。"
+  }
+}
+
+variable "node_ssm_access" {
+  type        = bool
+  default     = false
+  description = "给所有节点组角色挂 AmazonSSMManagedInstanceCore(SSM Session Manager / RunCommand)。nodes_in_private_subnets=true 时自动开启。"
+}
+
+variable "create_ssm_jump_host" {
+  type        = bool
+  default     = false
+  description = "在私有子网创建一台无公网 IP、无入站规则的 SSM 跳板(仅挂 AmazonSSMManagedInstanceCore),并允许它访问 EKS 私网 endpoint 443。用于 SSM 端口转发 kubectl/terraform 到私有 API endpoint。"
+  validation {
+    condition     = !var.create_ssm_jump_host || var.nodes_in_private_subnets
+    error_message = "create_ssm_jump_host=true 需要 nodes_in_private_subnets=true(并因此 enable_nat_gateway=true),否则跳板所在私有子网没有出网路径,SSM agent 无法注册。"
+  }
+}
+
+variable "ssm_jump_host_instance_type" {
+  type        = string
+  default     = "t4g.nano"
+  description = "SSM 跳板实例类型(Graviton,AL2023 arm64)。"
 }
 
 # B2(FirecrackerDriver): 节点 userData 从此 S3 URI 拉取最小可启动 rootfs.tar.gz
@@ -303,7 +412,7 @@ locals {
     UNIT
     systemctl daemon-reload && systemctl enable --now sbx-zram.service || echo "[pre-bootstrap] zram setup failed (non-fatal)"
   EOT
-  sandbox_zram_setup = var.sandbox_zram_size_gib > 0 ? local.sandbox_zram_script : ""
+  sandbox_zram_setup  = var.sandbox_zram_size_gib > 0 ? local.sandbox_zram_script : ""
   # nodeadm NodeConfig:允许宿主有 swap(zram),Pod 本身不使用 swap
   sandbox_kubelet_swap_nodeconfig = <<-EOT
       ---
@@ -322,28 +431,46 @@ locals {
   }] : []
 }
 
+locals {
+  # 节点组子网:默认公有子网(原行为);私有部署放私有子网。
+  node_subnet_ids = (
+    var.nodes_in_private_subnets
+    ? module.vpc.private_subnets
+    : module.vpc.public_subnets
+  )
+  # 私有部署时节点角色自动获得 SSM,保证无公网 IP 时仍可 Session Manager 排障。
+  node_ssm_enabled = var.node_ssm_access || var.nodes_in_private_subnets
+  node_ssm_policy = local.node_ssm_enabled ? {
+    ssm_core = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+  } : {}
+  vpc_cidr = "10.0.0.0/16"
+}
+
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
   version = "~> 6.0"
 
   name = "${var.cluster_name}-vpc"
-  cidr = "10.0.0.0/16"
+  cidr = local.vpc_cidr
 
   azs             = ["${var.region}a", "${var.region}b", "${var.region}c"]
   private_subnets = ["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]
   public_subnets  = ["10.0.101.0/24", "10.0.102.0/24", "10.0.103.0/24"]
 
-  # POC:禁用 NAT(此共享账号 EIP 配额已被占满,AllocateAddress 会失败)。
-  # 节点组改放公有子网 + 自动分配公网 IP,直接出网,无需 NAT。
-  enable_nat_gateway      = false
+  # 默认(POC):禁用 NAT(此共享账号 EIP 配额已被占满,AllocateAddress 会失败)。
+  # 节点组放公有子网 + 自动分配公网 IP,直接出网,无需 NAT。
+  # 私有部署(nodes_in_private_subnets=true):单 NAT 出网,公有子网不再自动分配公网 IP。
+  enable_nat_gateway      = var.enable_nat_gateway
+  single_nat_gateway      = var.enable_nat_gateway
   enable_dns_hostnames    = true
-  map_public_ip_on_launch = true
+  map_public_ip_on_launch = !var.nodes_in_private_subnets
 
-  # EKS + NLB(ingress)所需子网标签
-  public_subnet_tags = {
-    "kubernetes.io/role/elb"                    = "1"
-    "kubernetes.io/cluster/${var.cluster_name}" = "shared"
-  }
+  # EKS + NLB(ingress)所需子网标签。私有部署去掉 role/elb,
+  # 让 internet-facing LoadBalancer 找不到可用子网(只允许 internal)。
+  public_subnet_tags = merge(
+    var.nodes_in_private_subnets ? {} : { "kubernetes.io/role/elb" = "1" },
+    { "kubernetes.io/cluster/${var.cluster_name}" = "shared" },
+  )
   private_subnet_tags = {
     "kubernetes.io/role/internal-elb"           = "1"
     "kubernetes.io/cluster/${var.cluster_name}" = "shared"
@@ -378,9 +505,12 @@ module "eks" {
     }
   }
 
-  endpoint_public_access = true
-  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——生产/共享账号务必传入自己的 IP。
-  endpoint_public_access_cidrs             = var.endpoint_public_access_cidrs
+  # 默认公网 endpoint(按 CIDR 收窄)+ 私网 endpoint;私有部署设 endpoint_public_access=false。
+  endpoint_public_access  = var.endpoint_public_access
+  endpoint_private_access = var.endpoint_private_access
+  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——由 precondition 拒绝空列表/0.0.0.0/0。
+  # 公网 endpoint 关闭时不传(AWS 忽略该字段)。
+  endpoint_public_access_cidrs             = var.endpoint_public_access ? var.endpoint_public_access_cidrs : null
   enable_cluster_creator_admin_permissions = true
 
   vpc_id = module.vpc.vpc_id
@@ -401,8 +531,10 @@ module "eks" {
       max_size     = var.system_node_count
       desired_size = var.system_node_count
 
-      # POC VPC 没有 NAT，system 节点暂放三个公有子网；生产应改私有子网 + VPC endpoints/NAT。
-      subnet_ids = module.vpc.public_subnets
+      # 默认 POC VPC 没有 NAT，system 节点放三个公有子网；nodes_in_private_subnets=true 时放私有子网。
+      subnet_ids = local.node_subnet_ids
+
+      iam_role_additional_policies = local.node_ssm_policy
 
       labels = {
         role            = "system"
@@ -447,13 +579,16 @@ module "eks" {
       # 钉死到 sandbox_az_index 指定的单个 AZ,否则 EKS 会把两台分散到不同 AZ,
       # 导致 spot 疏散后状态卷无法 attach 到另一 AZ 的新节点。默认 0=region-a;
       # 若所选 i7i 规格暂时无容量,可切到 1=region-b 或 2=region-c。
-      subnet_ids = [module.vpc.public_subnets[var.sandbox_az_index]]
+      subnet_ids = [local.node_subnet_ids[var.sandbox_az_index]]
 
       # B2: 节点 userData 需从 S3 拉 rootfs.tar.gz —— 只授予 rootfs_s3_uri 所在目录的只读权限,
       # 不再挂 AmazonS3ReadOnlyAccess(全账号桶可读)。快照读写走 node-agent 的 IRSA。
-      iam_role_additional_policies = var.rootfs_s3_uri != "" ? {
-        rootfs_read = aws_iam_policy.sandbox_node_rootfs_read[0].arn
-      } : {}
+      iam_role_additional_policies = merge(
+        var.rootfs_s3_uri != "" ? {
+          rootfs_read = aws_iam_policy.sandbox_node_rootfs_read[0].arn
+        } : {},
+        local.node_ssm_policy,
+      )
 
       # IMDSv2 强制 + hop limit 1:经 tap NAT 转发的 guest 流量多一跳,拿不到 token 响应
       # (宿主 iptables 另行丢弃 guest→169.254.169.254,双保险)。node-agent 为 hostNetwork 不受影响。
@@ -677,11 +812,11 @@ module "eks" {
         var.recovery_max_claimed_hosts_per_az
       )
       desired_size = var.recovery_standby_count_per_az
-      subnet_ids   = [module.vpc.public_subnets[az_index]]
+      subnet_ids   = [local.node_subnet_ids[az_index]]
 
-      iam_role_additional_policies = {
+      iam_role_additional_policies = merge({
         s3_readonly = "arn:aws:iam::aws:policy/AmazonS3ReadOnlyAccess"
-      }
+      }, local.node_ssm_policy)
 
       # Standby 只有根盘；被认领后由恢复控制器把旧节点幸存的状态 EBS
       # attach 过来，node-agent 再挂载到 /var/lib/sbx。
@@ -857,6 +992,150 @@ resource "null_resource" "sandbox_asg_grace_period" {
   }
 }
 
+# ---------- 私有部署:VPC endpoints(可选) ----------
+# Gateway endpoint(S3 / DynamoDB)免费;interface endpoint 按小时 × AZ 计费。
+resource "aws_vpc_endpoint" "gateway" {
+  for_each = var.enable_vpc_endpoints ? toset(["s3", "dynamodb"]) : toset([])
+
+  vpc_id            = module.vpc.vpc_id
+  service_name      = "com.amazonaws.${var.region}.${each.key}"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = concat(module.vpc.private_route_table_ids, module.vpc.public_route_table_ids)
+
+  tags = { Name = "${var.cluster_name}-${each.key}" }
+}
+
+resource "aws_security_group" "vpc_endpoints" {
+  count = var.enable_vpc_endpoints ? 1 : 0
+
+  name_prefix = "${var.cluster_name}-vpce-"
+  description = "Interface VPC endpoints: HTTPS from inside the VPC only"
+  vpc_id      = module.vpc.vpc_id
+
+  ingress {
+    description = "HTTPS from VPC"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = [local.vpc_cidr]
+  }
+
+  tags = { Name = "${var.cluster_name}-vpce" }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_vpc_endpoint" "interface" {
+  for_each = var.enable_vpc_endpoints ? toset(var.vpc_interface_endpoint_services) : toset([])
+
+  vpc_id              = module.vpc.vpc_id
+  service_name        = "com.amazonaws.${var.region}.${each.key}"
+  vpc_endpoint_type   = "Interface"
+  private_dns_enabled = true
+  subnet_ids = [
+    for index in sort(tolist(var.vpc_interface_endpoint_az_indices)) :
+    module.vpc.private_subnets[index]
+  ]
+  security_group_ids = [aws_security_group.vpc_endpoints[0].id]
+
+  tags = { Name = "${var.cluster_name}-${each.key}" }
+}
+
+# ---------- 私有部署:SSM 跳板(可选) ----------
+# 无公网 IP、无入站规则;只经 SSM Session Manager 访问。用于
+# AWS-StartPortForwardingSessionToRemoteHost 把本机端口转发到 EKS 私网 endpoint:443。
+data "aws_ssm_parameter" "jump_host_ami" {
+  count = var.create_ssm_jump_host ? 1 : 0
+  name  = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+}
+
+resource "aws_iam_role" "jump_host" {
+  count       = var.create_ssm_jump_host ? 1 : 0
+  name_prefix = "${var.cluster_name}-ssm-jump-"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ec2.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "jump_host_ssm" {
+  count      = var.create_ssm_jump_host ? 1 : 0
+  role       = aws_iam_role.jump_host[0].name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+resource "aws_iam_instance_profile" "jump_host" {
+  count       = var.create_ssm_jump_host ? 1 : 0
+  name_prefix = "${var.cluster_name}-ssm-jump-"
+  role        = aws_iam_role.jump_host[0].name
+}
+
+resource "aws_security_group" "jump_host" {
+  count       = var.create_ssm_jump_host ? 1 : 0
+  name_prefix = "${var.cluster_name}-ssm-jump-"
+  description = "SSM jump host: no inbound; HTTPS egress only"
+  vpc_id      = module.vpc.vpc_id
+
+  egress {
+    description = "HTTPS egress (SSM via NAT/VPC endpoints, EKS private endpoint)"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = { Name = "${var.cluster_name}-ssm-jump" }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_security_group_rule" "cluster_api_from_jump_host" {
+  count                    = var.create_ssm_jump_host ? 1 : 0
+  description              = "EKS private API endpoint from SSM jump host"
+  type                     = "ingress"
+  from_port                = 443
+  to_port                  = 443
+  protocol                 = "tcp"
+  security_group_id        = module.eks.cluster_security_group_id
+  source_security_group_id = aws_security_group.jump_host[0].id
+}
+
+resource "aws_instance" "jump_host" {
+  count                       = var.create_ssm_jump_host ? 1 : 0
+  ami                         = data.aws_ssm_parameter.jump_host_ami[0].value
+  instance_type               = var.ssm_jump_host_instance_type
+  subnet_id                   = module.vpc.private_subnets[var.sandbox_az_index]
+  associate_public_ip_address = false
+  iam_instance_profile        = aws_iam_instance_profile.jump_host[0].name
+  vpc_security_group_ids      = [aws_security_group.jump_host[0].id]
+
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
+  root_block_device {
+    volume_type = "gp3"
+    volume_size = 8
+    encrypted   = true
+  }
+
+  tags = { Name = "${var.cluster_name}-ssm-jump" }
+
+  lifecycle {
+    ignore_changes = [ami]
+  }
+}
+
 # ---------- ECR 仓库(直接创建,不依赖 phase1) ----------
 resource "aws_ecr_repository" "sbx" {
   name                 = "claude-sbx"
@@ -899,4 +1178,22 @@ output "recovery_standby_node_group_names" {
       "sandbox_standby_${az_index}"
     ].node_group_id
   }
+}
+
+output "cluster_endpoint" {
+  value = module.eks.cluster_endpoint
+}
+
+output "ssm_jump_host_id" {
+  value = var.create_ssm_jump_host ? aws_instance.jump_host[0].id : null
+}
+
+# 私有 endpoint:本机经 SSM 跳板转发到 EKS 私网 endpoint:443(另开终端常驻)
+output "ssm_port_forward_command" {
+  value = var.create_ssm_jump_host ? join(" ", [
+    "aws ssm start-session --region ${var.region}",
+    "--target ${aws_instance.jump_host[0].id}",
+    "--document-name AWS-StartPortForwardingSessionToRemoteHost",
+    "--parameters '{\"host\":[\"${trimprefix(module.eks.cluster_endpoint, "https://")}\"],\"portNumber\":[\"443\"],\"localPortNumber\":[\"8443\"]}'",
+  ]) : null
 }

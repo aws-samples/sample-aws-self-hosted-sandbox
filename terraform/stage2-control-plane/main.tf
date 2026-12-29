@@ -286,12 +286,51 @@ variable "node_arch" {
 
 # ---------- Providers ----------
 
-provider "aws" { region = var.region }
+provider "aws" {
+  region = var.region
+  default_tags {
+    tags = var.default_tags
+  }
+}
+
+variable "default_tags" {
+  type        = map(string)
+  default     = {}
+  description = "附加到本栈所有支持 tag 的 AWS 资源上的默认标签(provider default_tags)。资源自身同名 tag 优先。"
+}
+
+# 私有 EKS endpoint(phase3 endpoint_public_access=false)时,从 VPC 外运行 stage2 需先用
+# SSM 端口转发把本机端口接到私网 endpoint:443,再把这里设为 https://127.0.0.1:<本机端口>。
+# TLS 仍按集群真实主机名校验(tls_server_name),CA 仍取自集群。留空 = 直连集群 endpoint(默认)。
+variable "kube_api_server_override" {
+  type        = string
+  default     = ""
+  description = "覆盖 kubernetes/helm provider 的 API server 地址(如 https://127.0.0.1:8443,配合 SSM 端口转发访问私有 EKS endpoint)。留空则使用集群 endpoint。"
+  validation {
+    condition     = var.kube_api_server_override == "" || can(regex("^https://(127\\.0\\.0\\.1|localhost)(:[0-9]+)?$", var.kube_api_server_override))
+    error_message = "kube_api_server_override 只允许 https://127.0.0.1[:port] 或 https://localhost[:port](本机 SSM 端口转发)。"
+  }
+}
 
 data "aws_eks_cluster" "main" { name = var.cluster_name }
 
+locals {
+  kube_host = (
+    var.kube_api_server_override != ""
+    ? var.kube_api_server_override
+    : data.aws_eks_cluster.main.endpoint
+  )
+  # 走本机转发时按真实 endpoint 主机名做 TLS SNI/证书校验;直连时不设置。
+  kube_tls_server_name = (
+    var.kube_api_server_override != ""
+    ? trimprefix(data.aws_eks_cluster.main.endpoint, "https://")
+    : null
+  )
+}
+
 provider "kubernetes" {
-  host                   = data.aws_eks_cluster.main.endpoint
+  host                   = local.kube_host
+  tls_server_name        = local.kube_tls_server_name
   cluster_ca_certificate = base64decode(data.aws_eks_cluster.main.certificate_authority[0].data)
   exec {
     api_version = "client.authentication.k8s.io/v1beta1"
@@ -302,7 +341,8 @@ provider "kubernetes" {
 
 provider "helm" {
   kubernetes {
-    host                   = data.aws_eks_cluster.main.endpoint
+    host                   = local.kube_host
+    tls_server_name        = local.kube_tls_server_name
     cluster_ca_certificate = base64decode(data.aws_eks_cluster.main.certificate_authority[0].data)
     exec {
       api_version = "client.authentication.k8s.io/v1beta1"
