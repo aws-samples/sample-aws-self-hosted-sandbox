@@ -479,6 +479,7 @@ aws eks update-kubeconfig --name claude-sbx --region us-east-1
 kubectl config set-cluster "$(kubectl config current-context)" \
   --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
 # stage2：加 -var="kube_api_server_override=https://127.0.0.1:8443" -var="create_ingress_nginx=false"
+# stage2 若 install_karpenter=true，再加 -var="karpenter_private_subnets=true"
 ```
 
 - 节点（system、sandbox、recovery standby）无公网 IP，自动挂 `AmazonSSMManagedInstanceCore`；

@@ -285,13 +285,13 @@ EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery st
 > 确需迁移时先 suspend/快照并疏散沙盒，或直接新建私有集群。
 >
 > 组合校验写在变量 `validation` 中（`terraform apply -target=...` 也会执行）：公网 endpoint 开启时
-> CIDR 不能为空或含 `0.0.0.0/0`；两个 endpoint 不能同时关闭；私有节点必须开 NAT；跳板需要私有节点。
+> CIDR 不能为空、必须合法且前缀不短于 /8（拒绝 `0.0.0.0/0`、`0.0.0.0/1` 等）；两个 endpoint 不能同时关闭；私有节点必须开 NAT；跳板需要私有节点。
 
 | 变量（phase3） | 默认 | 私有部署 | 说明 |
 |---|---|---|---|
 | `endpoint_public_access` | `true` | `false` | 关闭 EKS 公网 API endpoint |
 | `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false |
-| `endpoint_public_access_cidrs` | `[]` | 不传 | 仅公网 endpoint 开启时必填，且不得含 `0.0.0.0/0`（变量 `validation` 拒绝） |
+| `endpoint_public_access_cidrs` | `[]` | 不传 | 仅公网 endpoint 开启时必填，前缀不短于 /8（变量 `validation` 拒绝 `0.0.0.0/0` 等全网段） |
 | `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；去掉公有子网的 `kubernetes.io/role/elb` 标签（internet-facing LB 找不到子网）；自动给节点角色挂 `AmazonSSMManagedInstanceCore` |
 | `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
 | `enable_vpc_endpoints` | `false` | 可选 | S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |
@@ -341,7 +341,7 @@ kubectl get nodes -o wide   # 节点 EXTERNAL-IP 应为 <none>
 `-var="kube_api_server_override=https://127.0.0.1:8443"`（只接受 `https://127.0.0.1|localhost[:port]`）。
 kubernetes / helm provider 改连本机端口，`tls_server_name` 自动取集群 endpoint 主机名，CA 仍取自集群。
 stage2 里少数 `local-exec`（Karpenter NodePool、P2 可观测性）调用 `kubectl`，使用上面改过的 kubeconfig。
-Step 6 还须传 `-var="create_ingress_nginx=false"`，不要启用 `expose_control_plane` 或 Step 6.5 的公网 NLB；
+Step 6 还须传 `-var="create_ingress_nginx=false"`；若 `install_karpenter=true`，同时传 `-var="karpenter_private_subnets=true"`（私有模式下公有子网没有 `kubernetes.io/role/elb` 标签），不要启用 `expose_control_plane` 或 Step 6.5 的公网 NLB；
 控制面 / Portal / 预览一律用 `kubectl port-forward`（经同一条 SSM 转发链路）访问。
 
 替代方案：在 VPC 内的 SSM 托管主机（例如跳板本身，自行装 terraform/kubectl/helm 并授予部署所需 IAM 权限）

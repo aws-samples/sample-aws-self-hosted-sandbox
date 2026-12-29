@@ -200,17 +200,29 @@ resource "helm_release" "karpenter" {
 # 修复点：
 #   - amiFamily → amiSelectorTerms[].alias: al2023@latest
 #   - role → 使用 karpenter_node role（EKS worker，非 controller）
-#   - standard-arm64 使用 public subnet（elb 标签），无 NAT 时节点也能出网
+#   - standard-arm64 默认使用 public subnet（elb 标签），无 NAT 时节点也能出网；
+#     私有部署设 karpenter_private_subnets=true 改用 internal-elb 标签的私有子网
 #   - securityGroupSelectorTerms 使用 owned 标签（与 phase3 SG 标签一致）
+
+variable "karpenter_private_subnets" {
+  type        = bool
+  default     = false
+  description = "Karpenter standard-arm64 节点放私有子网(按 kubernetes.io/role/internal-elb 选子网)。phase3 nodes_in_private_subnets=true 时必须设为 true(该模式下公有子网没有 role/elb 标签,也没有公网 IP)。"
+}
+
+locals {
+  karpenter_subnet_tag = var.karpenter_private_subnets ? "kubernetes.io/role/internal-elb" : "kubernetes.io/role/elb"
+}
 
 resource "null_resource" "karpenter_nodepools" {
   count = var.install_karpenter ? 1 : 0
 
-  triggers = {
+  # karpenter_private_subnets 只在开启时进入 triggers,默认部署的 triggers 不变(不触发重建)。
+  triggers = merge({
     cluster_name = var.cluster_name
     node_arch    = "arm64"
     node_role    = aws_iam_role.karpenter_node.name
-  }
+  }, var.karpenter_private_subnets ? { subnet_tag = local.karpenter_subnet_tag } : {})
 
   provisioner "local-exec" {
     command = <<-EOT
@@ -227,7 +239,7 @@ resource "null_resource" "karpenter_nodepools" {
         role: ${aws_iam_role.karpenter_node.name}
         subnetSelectorTerms:
           - tags:
-              kubernetes.io/role/elb: "1"
+              ${local.karpenter_subnet_tag}: "1"
         securityGroupSelectorTerms:
           - tags:
               kubernetes.io/cluster/${var.cluster_name}: owned

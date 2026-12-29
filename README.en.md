@@ -461,6 +461,7 @@ aws eks update-kubeconfig --name claude-sbx --region us-east-1
 kubectl config set-cluster "$(kubectl config current-context)" \
   --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
 # stage2: add -var="kube_api_server_override=https://127.0.0.1:8443" -var="create_ingress_nginx=false"
+# stage2 with install_karpenter=true: also add -var="karpenter_private_subnets=true"
 ```
 
 - Nodes (system, sandbox, recovery standby) get no public IP and automatically receive

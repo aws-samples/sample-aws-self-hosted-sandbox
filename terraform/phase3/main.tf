@@ -232,15 +232,18 @@ locals {
 variable "endpoint_public_access_cidrs" {
   type        = list(string)
   default     = []
-  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必填且不得含 0.0.0.0/0,收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。endpoint_public_access=false 时忽略。"
+  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必填,前缀不短于 /8(拒绝 0.0.0.0/0 等全网段),收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。endpoint_public_access=false 时忽略。"
   # 变量级校验(而非资源 precondition):即使 terraform apply -target=module.eks 也会执行,
   # 防止空列表落到 AWS 默认 0.0.0.0/0。
   validation {
     condition = !var.endpoint_public_access || (
       length(var.endpoint_public_access_cidrs) > 0 &&
-      !contains(var.endpoint_public_access_cidrs, "0.0.0.0/0")
+      alltrue([
+        for c in var.endpoint_public_access_cidrs :
+        can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]) >= 8, false)
+      ])
     )
-    error_message = "endpoint_public_access=true 时必须传入收窄的 endpoint_public_access_cidrs(非空,且不含 0.0.0.0/0);若不需要公网 API,设 endpoint_public_access=false。"
+    error_message = "endpoint_public_access=true 时必须传入收窄的 endpoint_public_access_cidrs(非空,合法 CIDR,前缀不短于 /8,即不得 0.0.0.0/0 或 0.0.0.0/1 这类全网段);若不需要公网 API,设 endpoint_public_access=false。"
   }
 }
 
@@ -508,7 +511,7 @@ module "eks" {
   # 默认公网 endpoint(按 CIDR 收窄)+ 私网 endpoint;私有部署设 endpoint_public_access=false。
   endpoint_public_access  = var.endpoint_public_access
   endpoint_private_access = var.endpoint_private_access
-  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——由 precondition 拒绝空列表/0.0.0.0/0。
+  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——由变量 validation 拒绝空列表/过宽网段。
   # 公网 endpoint 关闭时不传(AWS 忽略该字段)。
   endpoint_public_access_cidrs             = var.endpoint_public_access ? var.endpoint_public_access_cidrs : null
   enable_cluster_creator_admin_permissions = true
