@@ -24,7 +24,7 @@
 # 销毁:terraform destroy
 
 terraform {
-  required_version = ">= 1.9" # 变量 validation 跨变量引用需要 1.9+
+  required_version = ">= 1.5"
   required_providers {
     aws = {
       source  = "hashicorp/aws"
@@ -232,25 +232,14 @@ locals {
 variable "endpoint_public_access_cidrs" {
   type        = list(string)
   default     = []
-  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必填,前缀不短于 /8(拒绝 0.0.0.0/0 等全网段),收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。endpoint_public_access=false 时忽略。"
-  # 变量级校验(而非资源 precondition):即使 terraform apply -target=module.eks 也会执行,
-  # 防止空列表落到 AWS 默认 0.0.0.0/0。
-  validation {
-    condition = !var.endpoint_public_access || (
-      length(var.endpoint_public_access_cidrs) > 0 &&
-      alltrue([
-        for c in var.endpoint_public_access_cidrs :
-        can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]) >= 8, false)
-      ])
-    )
-    error_message = "endpoint_public_access=true 时必须传入收窄的 endpoint_public_access_cidrs(非空,合法 CIDR,前缀不短于 /8,即不得 0.0.0.0/0 或 0.0.0.0/1 这类全网段);若不需要公网 API,设 endpoint_public_access=false。"
-  }
+  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必填(非空、合法、前缀不短于 /8),收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。endpoint_public_access=false 时忽略。组合校验见 data.aws_partition.deploy_guard。"
 }
 
 # ---------- 私有部署(Private deployment)开关 ----------
 # 默认值保持原有行为:公网 EKS endpoint(按 CIDR 收窄)+ 节点在公有子网带公网 IP + 无 NAT。
-# 私有部署:endpoint_public_access=false + nodes_in_private_subnets=true + enable_nat_gateway=true,
-# 可再加 enable_vpc_endpoints=true / create_ssm_jump_host=true。见 docs/deploy.md「私有部署」。
+# 私有部署:endpoint_public_access=false + nodes_in_private_subnets=true + enable_nat_gateway=true
+# (+ create_ssm_jump_host=true,可选 enable_vpc_endpoints=true)。见 docs/deploy.md「Step 2-P」。
+# 私有部署的出网必须经 NAT Gateway(带 1 个出网 EIP,只出不进);不支持纯 VPC endpoints 的无 NAT 模式。
 variable "endpoint_public_access" {
   type        = bool
   default     = true
@@ -260,42 +249,34 @@ variable "endpoint_public_access" {
 variable "endpoint_private_access" {
   type        = bool
   default     = true
-  description = "是否开启 EKS 私网 API endpoint(VPC 内解析到私网 ENI)。endpoint_public_access=false 时必须为 true。"
-  validation {
-    condition     = var.endpoint_public_access || var.endpoint_private_access
-    error_message = "endpoint_public_access 与 endpoint_private_access 不能同时为 false。"
-  }
+  description = "是否开启 EKS 私网 API endpoint(VPC 内解析到私网 ENI)。endpoint_public_access=false、nodes_in_private_subnets=true 或 create_ssm_jump_host=true 时必须为 true。"
 }
 
 variable "nodes_in_private_subnets" {
   type        = bool
   default     = false
-  description = "true 时 system / sandbox / recovery standby 节点组全部放私有子网(无公网 IP),VPC 不再给公有子网自动分配公网 IP,并自动给节点角色挂 AmazonSSMManagedInstanceCore。需要 enable_nat_gateway=true(节点 bootstrap 要从 GitHub 下载 Firecracker、dnf 装包)。现有集群从 false 改为 true 会替换全部节点组。"
-  validation {
-    condition     = !var.nodes_in_private_subnets || var.enable_nat_gateway
-    error_message = "nodes_in_private_subnets=true 需要 enable_nat_gateway=true:节点 bootstrap 要从 GitHub 下载 Firecracker、从 dnf/juicefs.com 装包,只有 VPC endpoints 时这些下载会失败。"
-  }
+  description = "true 时 system / sandbox / recovery standby 节点组全部放私有子网(无公网 IP),VPC 不再给公有子网自动分配公网 IP,并自动给节点角色挂 AmazonSSMManagedInstanceCore。要求 enable_nat_gateway=true(出网经 NAT 的 EIP,只出不进;节点 bootstrap 要从 GitHub 下载 Firecracker、dnf 装包)与 endpoint_private_access=true。现有集群从 false 改为 true 会替换全部节点组。"
 }
 
 variable "enable_nat_gateway" {
   type        = bool
   default     = false
-  description = "为私有子网创建单个 NAT Gateway(占用 1 个 EIP,按小时 + 流量计费)。nodes_in_private_subnets=true 时必须开启。"
+  description = "为私有子网创建单个 NAT Gateway(占用 1 个出网 EIP,无入站暴露;按小时 + 流量计费)。nodes_in_private_subnets=true 时必须开启。"
 }
 
 variable "enable_vpc_endpoints" {
   type        = bool
   default     = false
-  description = "为私有子网创建 S3/DynamoDB gateway endpoint 和 vpc_interface_endpoint_services 列出的 interface endpoint(私有 DNS,只允许 VPC CIDR 访问 443)。让 AWS API 流量(ECR 拉镜像、S3 快照、SSM、STS…)不出 VPC,也减少 NAT 流量费。每个 interface endpoint 每 AZ 按小时计费。"
+  description = "在 NAT 之外,为私有子网创建 S3/DynamoDB gateway endpoint 和 vpc_interface_endpoint_services 列出的 interface endpoint(私有 DNS,只允许 VPC CIDR 访问 443)。AWS API 流量(ECR 拉镜像、S3 快照、SSM、STS…)不出 VPC,减少 NAT 流量费;不能替代 NAT。每个 interface endpoint 每 AZ 按小时计费。"
 }
 
 variable "vpc_interface_endpoint_services" {
   type = list(string)
   default = [
     "ecr.api", "ecr.dkr", "sts", "eks", "eks-auth",
-    "ssm", "ssmmessages", "ec2messages", "ec2", "logs", "autoscaling",
+    "ssm", "ssmmessages", "ec2", "logs", "autoscaling",
   ]
-  description = "enable_vpc_endpoints=true 时创建的 interface endpoint 服务短名(com.amazonaws.<region>.<name>)。"
+  description = "enable_vpc_endpoints=true 时创建的 interface endpoint 服务短名(com.amazonaws.<region>.<name>)。只建在该服务实际提供的 AZ 中。ec2messages 默认不建(新版 SSM agent 用 ssmmessages;2024 年后开放的 Region 不提供),旧 agent 需要时自行加入。"
 }
 
 variable "vpc_interface_endpoint_az_indices" {
@@ -319,10 +300,40 @@ variable "node_ssm_access" {
 variable "create_ssm_jump_host" {
   type        = bool
   default     = false
-  description = "在私有子网创建一台无公网 IP、无入站规则的 SSM 跳板(仅挂 AmazonSSMManagedInstanceCore),并允许它访问 EKS 私网 endpoint 443。用于 SSM 端口转发 kubectl/terraform 到私有 API endpoint。"
-  validation {
-    condition     = !var.create_ssm_jump_host || var.nodes_in_private_subnets
-    error_message = "create_ssm_jump_host=true 需要 nodes_in_private_subnets=true(并因此 enable_nat_gateway=true),否则跳板所在私有子网没有出网路径,SSM agent 无法注册。"
+  description = "在私有子网创建一台无公网 IP、无入站规则的 SSM 跳板(仅挂 AmazonSSMManagedInstanceCore),并允许它访问 EKS 私网 endpoint 443。用于 SSM 端口转发 kubectl/terraform 到私有 API endpoint。要求 nodes_in_private_subnets=true 与 endpoint_private_access=true。"
+}
+
+# 组合校验。放在 data source 的 precondition 里而不是跨变量 validation(后者需要 Terraform 1.9+),
+# 并由 module.eks 的输入引用它:terraform apply -target=module.eks 也会先读这个 data source,
+# 校验不会被 -target 绕过。data source 在 plan 时读取,不产生资源变更。
+data "aws_partition" "deploy_guard" {
+  lifecycle {
+    precondition {
+      condition     = var.endpoint_public_access || var.endpoint_private_access
+      error_message = "endpoint_public_access 与 endpoint_private_access 不能同时为 false。"
+    }
+    precondition {
+      condition = !var.endpoint_public_access || (
+        length(var.endpoint_public_access_cidrs) > 0 &&
+        alltrue([
+          for c in var.endpoint_public_access_cidrs :
+          can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]) >= 8, false)
+        ])
+      )
+      error_message = "endpoint_public_access=true 时必须传入收窄的 endpoint_public_access_cidrs:非空、合法 CIDR、前缀不短于 /8(拒绝 0.0.0.0/0 以及 0.0.0.0/1+128.0.0.0/1 这类拼出全网的写法;空列表会落到 AWS 默认 0.0.0.0/0)。若不需要公网 API,设 endpoint_public_access=false。"
+    }
+    precondition {
+      condition     = !var.nodes_in_private_subnets || var.enable_nat_gateway
+      error_message = "nodes_in_private_subnets=true 需要 enable_nat_gateway=true:私有部署经 NAT Gateway(1 个出网 EIP,无入站暴露)出网,节点 bootstrap 要从 GitHub 下载 Firecracker、从 dnf/juicefs.com 装包;不支持只用 VPC endpoints。"
+    }
+    precondition {
+      condition     = !(var.nodes_in_private_subnets || var.create_ssm_jump_host) || var.endpoint_private_access
+      error_message = "nodes_in_private_subnets=true 或 create_ssm_jump_host=true 需要 endpoint_private_access=true,否则节点/跳板的 API 流量经 NAT EIP 走公网 endpoint,被 endpoint_public_access_cidrs 拦截。"
+    }
+    precondition {
+      condition     = !var.create_ssm_jump_host || var.nodes_in_private_subnets
+      error_message = "create_ssm_jump_host=true 需要 nodes_in_private_subnets=true(并因此 enable_nat_gateway=true),否则跳板所在私有子网没有出网路径,SSM agent 无法注册。"
+    }
   }
 }
 
@@ -456,7 +467,7 @@ module "vpc" {
   name = "${var.cluster_name}-vpc"
   cidr = local.vpc_cidr
 
-  azs             = ["${var.region}a", "${var.region}b", "${var.region}c"]
+  azs             = local.vpc_azs
   private_subnets = ["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]
   public_subnets  = ["10.0.101.0/24", "10.0.102.0/24", "10.0.103.0/24"]
 
@@ -509,9 +520,10 @@ module "eks" {
   }
 
   # 默认公网 endpoint(按 CIDR 收窄)+ 私网 endpoint;私有部署设 endpoint_public_access=false。
-  endpoint_public_access  = var.endpoint_public_access
+  # 引用 deploy_guard 让组合校验先于 EKS 执行(含 -target=module.eks);值恒等于 var.endpoint_public_access。
+  endpoint_public_access  = data.aws_partition.deploy_guard.partition != "" && var.endpoint_public_access
   endpoint_private_access = var.endpoint_private_access
-  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——由变量 validation 拒绝空列表/过宽网段。
+  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——由 data.aws_partition.deploy_guard 拒绝空列表/短于 /8 的网段。
   # 公网 endpoint 关闭时不传(AWS 忽略该字段)。
   endpoint_public_access_cidrs             = var.endpoint_public_access ? var.endpoint_public_access_cidrs : null
   enable_cluster_creator_admin_permissions = true
@@ -1030,20 +1042,43 @@ resource "aws_security_group" "vpc_endpoints" {
   }
 }
 
+# 只在服务实际提供的 AZ 建 ENI(部分服务/新 Region 并非每个 AZ 都有);服务在该 Region
+# 不存在时 data source 直接报错,应从 vpc_interface_endpoint_services 中去掉它。
+data "aws_vpc_endpoint_service" "interface" {
+  for_each     = var.enable_vpc_endpoints ? toset(var.vpc_interface_endpoint_services) : toset([])
+  service_name = "com.amazonaws.${var.region}.${each.key}"
+  service_type = "Interface"
+}
+
+locals {
+  vpc_azs = ["${var.region}a", "${var.region}b", "${var.region}c"]
+  vpc_endpoint_subnets = {
+    for svc, info in data.aws_vpc_endpoint_service.interface : svc => [
+      for index in sort(tolist(var.vpc_interface_endpoint_az_indices)) :
+      module.vpc.private_subnets[index]
+      if contains(info.availability_zones, local.vpc_azs[index])
+    ]
+  }
+}
+
 resource "aws_vpc_endpoint" "interface" {
-  for_each = var.enable_vpc_endpoints ? toset(var.vpc_interface_endpoint_services) : toset([])
+  for_each = local.vpc_endpoint_subnets
 
   vpc_id              = module.vpc.vpc_id
-  service_name        = "com.amazonaws.${var.region}.${each.key}"
+  service_name        = data.aws_vpc_endpoint_service.interface[each.key].service_name
   vpc_endpoint_type   = "Interface"
   private_dns_enabled = true
-  subnet_ids = [
-    for index in sort(tolist(var.vpc_interface_endpoint_az_indices)) :
-    module.vpc.private_subnets[index]
-  ]
-  security_group_ids = [aws_security_group.vpc_endpoints[0].id]
+  subnet_ids          = each.value
+  security_group_ids  = [aws_security_group.vpc_endpoints[0].id]
 
   tags = { Name = "${var.cluster_name}-${each.key}" }
+
+  lifecycle {
+    precondition {
+      condition     = length(each.value) > 0
+      error_message = "interface endpoint ${each.key} 在 vpc_interface_endpoint_az_indices 选中的 AZ 中都不提供;换 AZ 或从 vpc_interface_endpoint_services 中去掉它。"
+    }
+  }
 }
 
 # ---------- 私有部署:SSM 跳板(可选) ----------
@@ -1134,6 +1169,9 @@ resource "aws_instance" "jump_host" {
 
   tags = { Name = "${var.cluster_name}-ssm-jump" }
 
+  # 组合校验(见 deploy_guard),-target=aws_instance.jump_host 时也执行
+  depends_on = [data.aws_partition.deploy_guard]
+
   lifecycle {
     ignore_changes = [ami]
   }
@@ -1183,8 +1221,9 @@ output "recovery_standby_node_group_names" {
   }
 }
 
+# 仅私有 API / 跳板模式输出(默认部署不新增 output,plan 无 output 变化)
 output "cluster_endpoint" {
-  value = module.eks.cluster_endpoint
+  value = (!var.endpoint_public_access || var.create_ssm_jump_host) ? module.eks.cluster_endpoint : null
 }
 
 output "ssm_jump_host_id" {

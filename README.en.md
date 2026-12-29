@@ -198,7 +198,7 @@ Follow these steps exactly, debugging any errors before proceeding.
 
 [Prerequisites]
 - AWS CLI configured (IAM permissions: EKS, EC2, IAM, DynamoDB, ECR, S3)
-- kubectl, terraform(>=1.9), helm, git installed
+- kubectl, terraform(>=1.5.7), helm, git installed
 - EC2 vCPU quota for the selected sandbox host (`c6g.metal`=64, `i7i.8xlarge`=32)
 
 [Step 0: Clone the repository]
@@ -442,8 +442,19 @@ behaviour, so existing deployments plan with no changes.
 > an existing cluster replaces every node group, interrupting running sandboxes and losing
 > node-local data.
 
+Prerequisites: complete the quick start's Step 1 (DynamoDB) and the rootfs build
+([docs/deploy.md](docs/deploy.md) Step 0.5 and Step 1.5), install the
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
+then replace Step 2 with:
+
 ```bash
+export AWS_REGION=us-east-1
+NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge       # or arm64 + c6g.metal
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="my-sandbox-snapshots-${ACCT}"                    # bucket used in Step 1.5
+ROOTFS_KEY="rootfs/${NODE_ARCH}/min-rootfs.tar.gz"       # key uploaded in Step 1.5
 cd terraform/phase3
+terraform init
 terraform apply \
   -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
@@ -453,23 +464,29 @@ terraform apply \
   -var="create_ssm_jump_host=true"
 # optional: -var="enable_vpc_endpoints=true" -var='default_tags={Project="x"}'
 
-# Terminal 1: SSM port forward 127.0.0.1:8443 -> private EKS endpoint:443
+# Terminal 1 (keep open): SSM port forward 127.0.0.1:8443 -> private EKS endpoint:443
 eval "$(terraform output -raw ssm_port_forward_command)"
-# Terminal 2: point kubectl at the tunnel, keep TLS verification on the real hostname
+# Terminal 2 (in terraform/phase3): point kubectl at the tunnel, TLS still verified on the real hostname
 EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
 aws eks update-kubeconfig --name claude-sbx --region us-east-1
 kubectl config set-cluster "$(kubectl config current-context)" \
   --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
-# stage2: add -var="kube_api_server_override=https://127.0.0.1:8443" -var="create_ingress_nginx=false"
-# stage2 with install_karpenter=true: also add -var="karpenter_private_subnets=true"
+# stage2 (Step 6): add -var="kube_api_server_override=https://127.0.0.1:8443";
+# private mode is auto-detected only when the public endpoint is off; with private nodes and a
+# public endpoint, pass -var="private_deployment=true" explicitly.
 ```
 
 - Nodes (system, sandbox, recovery standby) get no public IP and automatically receive
   `AmazonSSMManagedInstanceCore`; use `aws ssm start-session` / `AWS-RunShellScript`.
-- `enable_nat_gateway=true` is required with private nodes (bootstrap downloads Firecracker from
-  GitHub and packages via dnf); `enable_vpc_endpoints=true` keeps AWS API traffic inside the VPC.
-- Public subnets lose the `kubernetes.io/role/elb` tag, so internet-facing load balancers cannot be
-  placed; access the control plane, Portal and previews with `kubectl port-forward`.
+- Private mode requires `enable_nat_gateway=true`: egress goes through one NAT gateway and its
+  egress-only Elastic IP (no inbound exposure), because bootstrap downloads Firecracker from GitHub
+  and packages via dnf. `enable_vpc_endpoints=true` is an add-on that keeps AWS API traffic inside
+  the VPC; an endpoints-only (no NAT) mode is not supported.
+- stage2 in private mode installs a ValidatingAdmissionPolicy that rejects LoadBalancer Services
+  unless they are annotated internal (both `aws-load-balancer-internal=true` and
+  `aws-load-balancer-scheme=internal`) and rejects internet-facing ALB Ingresses/IngressClassParams
+  (it does not reclaim load balancers that existed before it was installed); ingress-nginx, if
+  enabled, gets an internal NLB. Use `kubectl port-forward` for the control plane, Portal and previews.
 - Full variable table and cleanup notes: [docs/deploy.md](docs/deploy.md), "Step 2-P".
 
 ### Operations Prompt

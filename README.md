@@ -446,7 +446,7 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 
 开始前先确认：
 - AWS CLI 已配置（需要 EKS / EC2 / IAM / DynamoDB / ECR / S3 权限）
-- 已安装 kubectl, terraform (≥1.9), helm, git
+- 已安装 kubectl, terraform (≥1.5.7), helm, git
 - 对应实例的 EC2 vCPU 配额已申请（c6g.metal=64，i7i.8xlarge=32）
 
 确认就绪后，请读取并执行 docs/deploy.md 中的所有步骤。
@@ -460,8 +460,18 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 > ⚠️ 私有部署只用于新建集群：已有集群把 `nodes_in_private_subnets` 改为 true 会替换全部节点组，
 > 运行中的沙盒中断、节点本地数据丢失。
 
+前置：先完成 Step 1（DynamoDB）和 rootfs 构建（[docs/deploy.md](docs/deploy.md) Step 0.5、Step 1.5），
+本机安装 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)，
+然后用下面的命令替代 Step 2：
+
 ```bash
+export AWS_REGION=us-east-1
+NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge       # 或 arm64 + c6g.metal
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="my-sandbox-snapshots-${ACCT}"                    # Step 1.5 使用的桶
+ROOTFS_KEY="rootfs/${NODE_ARCH}/min-rootfs.tar.gz"       # Step 1.5 上传的 key
 cd terraform/phase3
+terraform init
 terraform apply \
   -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
@@ -471,23 +481,26 @@ terraform apply \
   -var="create_ssm_jump_host=true"
 # 可选：-var="enable_vpc_endpoints=true" -var='default_tags={Project="x"}'
 
-# 终端 1：SSM 端口转发 127.0.0.1:8443 -> EKS 私网 endpoint:443
+# 终端 1（常驻）：SSM 端口转发 127.0.0.1:8443 -> EKS 私网 endpoint:443
 eval "$(terraform output -raw ssm_port_forward_command)"
-# 终端 2：kubectl 指向转发端口，TLS 仍按真实主机名校验
+# 终端 2（在 terraform/phase3 下）：kubectl 指向转发端口，TLS 仍按真实主机名校验
 EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
 aws eks update-kubeconfig --name claude-sbx --region us-east-1
 kubectl config set-cluster "$(kubectl config current-context)" \
   --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
-# stage2：加 -var="kube_api_server_override=https://127.0.0.1:8443" -var="create_ingress_nginx=false"
-# stage2 若 install_karpenter=true，再加 -var="karpenter_private_subnets=true"
+# stage2（Step 6）：加 -var="kube_api_server_override=https://127.0.0.1:8443"；
+# 仅当公网 endpoint 关闭时自动识别私有模式；私有节点 + 公网 endpoint 时须显式传 -var="private_deployment=true"。
 ```
 
 - 节点（system、sandbox、recovery standby）无公网 IP，自动挂 `AmazonSSMManagedInstanceCore`；
   用 `aws ssm start-session` / `AWS-RunShellScript` 访问。
-- 私有节点必须开 `enable_nat_gateway=true`（bootstrap 要从 GitHub 下载 Firecracker、用 dnf 装包）；
-  `enable_vpc_endpoints=true` 让 AWS API 流量不出 VPC。
-- 公有子网去掉 `kubernetes.io/role/elb` 标签，无法放置 internet-facing 负载均衡；
-  控制面、Portal 和预览用 `kubectl port-forward` 访问。
+- 私有部署**必须** `enable_nat_gateway=true`：出网经单个 NAT Gateway 及其只出不进的 EIP（无入站暴露），
+  因为 bootstrap 要从 GitHub 下载 Firecracker、用 dnf 装包。`enable_vpc_endpoints=true` 只是附加项，
+  让 AWS API 流量不出 VPC；不支持无 NAT 的纯 endpoints 模式。
+- 私有模式下 stage2 安装 ValidatingAdmissionPolicy：LoadBalancer Service 必须同时声明
+  `aws-load-balancer-internal=true` 与 `aws-load-balancer-scheme=internal`，internet-facing 的 ALB Ingress / IngressClassParams 被拒绝
+  （不会回收策略安装前已存在的 LB）；
+  启用 ingress-nginx 时只建 internal NLB。控制面、Portal 和预览用 `kubectl port-forward` 访问。
 - 完整变量表和清理说明：[docs/deploy.md](docs/deploy.md)「Step 2-P」。
 
 ---

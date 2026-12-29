@@ -34,7 +34,7 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
 ## 前提条件
 
 - AWS CLI 已配置（需要权限：EKS / EC2 / IAM / DynamoDB / ECR / S3；启用托管可观测性时还需要 APS/AMP、Amazon Managed Grafana、CloudWatch Logs、X-Ray 和 VPC Endpoint 权限）
-- 已安装：kubectl, terraform (≥1.9，phase3 的跨变量校验需要), helm, git, docker
+- 已安装：kubectl, terraform (≥1.5.7), helm, git, docker
 - EC2 vCPU 服务配额：Graviton `c6g.metal` 需要 64 vCPU；x86 默认 `i7i.8xlarge` 需要 32 vCPU
 - x86 部署区域必须提供 i7i 且支持 nested virtualization；部署前按 Step 0.5 查询
 - 生产部署必须设置 `API_KEYS`（见 Step 6 注意事项）
@@ -277,25 +277,33 @@ aws autoscaling describe-scaling-activities --region "$AWS_REGION" \
 默认的 Step 2 是 POC 拓扑：EKS 公网 API endpoint（按 `endpoint_public_access_cidrs` 收窄）、
 节点在公有子网并带公网 IP、无 NAT。共享账号 / 生产或任何"不允许公网暴露"的环境改用私有部署：
 EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery standby）放私有子网、无公网 IP，
-经 NAT Gateway 出网（可加 VPC endpoints），只能通过 **SSM Session Manager** 访问。
-所有新变量默认值都保持原行为，现有部署 `terraform plan` 无变化。
+**必须**经单个 NAT Gateway 出网（占 1 个只出不进的 EIP，无入站暴露；VPC endpoints 只是附加项，
+不支持无 NAT 的纯 endpoints 模式），只能通过 **SSM Session Manager** 访问。
+所有新变量默认值都保持原行为，现有部署 `terraform plan` 无资源、无 output 变化。
 
 > ⚠️ **只用于新建集群**：已有集群把 `nodes_in_private_subnets` 从 false 改为 true 会更换节点组子网，
 > Terraform 将**替换全部 system / sandbox / standby 节点组**，运行中的沙盒中断、节点本地数据丢失。
 > 确需迁移时先 suspend/快照并疏散沙盒，或直接新建私有集群。
 >
-> 组合校验写在变量 `validation` 中（`terraform apply -target=...` 也会执行）：公网 endpoint 开启时
-> CIDR 不能为空、必须合法且前缀不短于 /8（拒绝 `0.0.0.0/0`、`0.0.0.0/1` 等）；两个 endpoint 不能同时关闭；私有节点必须开 NAT；跳板需要私有节点。
+> 组合校验写在 `data.aws_partition.deploy_guard` 的 precondition 里，`module.eks` 与跳板都引用它，
+> 因此 `terraform apply -target=module.eks` 也会执行（兼容 Terraform ≥1.5.7）：两个 endpoint 不能同时关闭；
+> 公网 endpoint 开启时 `endpoint_public_access_cidrs` 必须非空、为合法 CIDR 且前缀不短于 /8；私有节点必须开 NAT；
+> 私有节点与跳板必须开私网 endpoint（否则 API 流量经 NAT EIP 走公网 endpoint，被 CIDR 白名单拦截）；跳板需要私有节点。
+>
+> **有意的迁移点（安全收紧）**：原来 `endpoint_public_access_cidrs` 是必填变量，任何值都被接受，
+> 显式传 `[]`、`["0.0.0.0/0"]` 或 `["0.0.0.0/1","128.0.0.0/1"]` 都会把公网 API 开放给全网。现在公网 endpoint 开启时，
+> 空列表、非法 CIDR 和前缀短于 /8 的网段会在 plan 阶段被拒绝；/8 及更窄的写法（含 Step 2 推荐的 `/32`）不受影响。
+> 现有部署若用了更宽的网段，升级后 plan 会报错，请改成实际出口网段。
 
 | 变量（phase3） | 默认 | 私有部署 | 说明 |
 |---|---|---|---|
 | `endpoint_public_access` | `true` | `false` | 关闭 EKS 公网 API endpoint |
-| `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false |
-| `endpoint_public_access_cidrs` | `[]` | 不传 | 仅公网 endpoint 开启时必填，前缀不短于 /8（变量 `validation` 拒绝 `0.0.0.0/0` 等全网段） |
-| `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；去掉公有子网的 `kubernetes.io/role/elb` 标签（internet-facing LB 找不到子网）；自动给节点角色挂 `AmazonSSMManagedInstanceCore` |
-| `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
-| `enable_vpc_endpoints` | `false` | 可选 | S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |
-| `vpc_interface_endpoint_services` | ecr.api, ecr.dkr, sts, eks, eks-auth, ssm, ssmmessages, ec2messages, ec2, logs, autoscaling | — | 服务短名列表 |
+| `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false；私有节点 / 跳板模式必须为 true |
+| `endpoint_public_access_cidrs` | `[]` | 不传 | 仅公网 endpoint 开启时必填：非空、合法 CIDR、前缀不短于 /8 |
+| `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；自动给节点角色挂 `AmazonSSMManagedInstanceCore`；公有子网去掉 `kubernetes.io/role/elb` 标签（只是辅助，真正的 LB 暴露控制在 stage2 的 admission policy，见下） |
+| `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个只出不进的 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
+| `enable_vpc_endpoints` | `false` | 可选 | NAT 之外的附加项：S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443，只建在服务实际提供的 AZ）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |
+| `vpc_interface_endpoint_services` | ecr.api, ecr.dkr, sts, eks, eks-auth, ssm, ssmmessages, ec2, logs, autoscaling | — | 服务短名列表。`ec2messages` 默认不建（新版 SSM agent 走 ssmmessages；2024 年后开放的 Region 不提供），旧 agent 需要时自行加入 |
 | `vpc_interface_endpoint_az_indices` | `[0,1,2]` | 测试可 `[0]` | interface endpoint 放在哪些 AZ |
 | `node_ssm_access` | `false` | 自动 | 公有子网部署也想用 SSM 时设 true |
 | `create_ssm_jump_host` | `false` | `true` | 私有子网里一台 `t4g.nano` SSM 跳板：无公网 IP、无入站规则、只有 SSM 权限，允许访问 EKS 私网 endpoint 443 |
@@ -340,9 +348,22 @@ kubectl get nodes -o wide   # 节点 EXTERNAL-IP 应为 <none>
 **stage2 从 VPC 外运行**：保持终端 1 的转发，Step 6 的 `terraform apply` / `destroy` 额外传
 `-var="kube_api_server_override=https://127.0.0.1:8443"`（只接受 `https://127.0.0.1|localhost[:port]`）。
 kubernetes / helm provider 改连本机端口，`tls_server_name` 自动取集群 endpoint 主机名，CA 仍取自集群。
-stage2 里少数 `local-exec`（Karpenter NodePool、P2 可观测性）调用 `kubectl`，使用上面改过的 kubeconfig。
-Step 6 还须传 `-var="create_ingress_nginx=false"`；若 `install_karpenter=true`，同时传 `-var="karpenter_private_subnets=true"`（私有模式下公有子网没有 `kubernetes.io/role/elb` 标签），不要启用 `expose_control_plane` 或 Step 6.5 的公网 NLB；
-控制面 / Portal / 预览一律用 `kubectl port-forward`（经同一条 SSM 转发链路）访问。
+stage2 里的 `local-exec`（Karpenter NodePool、P2 可观测性）不再使用调用者当前的 kubectl context：
+每次执行都用 `aws eks update-kubeconfig --kubeconfig <临时文件>` 为本集群生成一次性 kubeconfig，
+设置了 `kube_api_server_override` 时同样改走本机转发并按真实主机名校验 TLS。
+
+**stage2 私有模式**（集群公网 endpoint 关闭时自动开启；私有节点但保留公网 endpoint 的组合**必须**显式传
+`-var="private_deployment=true"`，否则不会安装下面的策略）：
+- 安装 ValidatingAdmissionPolicy `sbx-internal-load-balancers-only`：`type: LoadBalancer` 的 Service 必须同时声明
+  `service.beta.kubernetes.io/aws-load-balancer-internal: "true"` 与 `service.beta.kubernetes.io/aws-load-balancer-scheme: internal`
+  （in-tree 与 AWS Load Balancer Controller 都只会建 internal LB）；`alb.ingress.kubernetes.io/scheme` 与
+  `IngressClassParams.spec.scheme` 只能是 `internal`。这才是暴露控制；子网标签只是辅助（NAT 拓扑仍有走 IGW 的公有子网，
+  控制器仍可能发现它们）。策略只约束之后的 CREATE/UPDATE（正在删除的对象放行，finalizer 可正常移除）：
+  启用前已存在的 internet-facing LB 不会被回收，私有部署应从新集群开始，或先删掉存量公网 LB。
+  未覆盖 Gateway API 等其它 LB 来源（本平台不安装）。
+- `create_ingress_nginx=true`（stage2 默认）时 ingress-nginx 只建 internal NLB；不需要时传 `-var="create_ingress_nginx=false"`。
+- `install_karpenter=true` 时 Karpenter 节点自动放私有子网（也可单独用 `karpenter_private_subnets=true`）。
+- 不要启用 Step 6.5 的公网 NLB；控制面 / Portal / 预览一律用 `kubectl port-forward`（经同一条 SSM 转发链路）访问。
 
 替代方案：在 VPC 内的 SSM 托管主机（例如跳板本身，自行装 terraform/kubectl/helm 并授予部署所需 IAM 权限）
 上直接执行 stage2，不需要 `kube_api_server_override`。跳板默认只有 SSM 权限，不建议给它长期挂管理员权限。
@@ -351,7 +372,7 @@ Step 6 还须传 `-var="create_ingress_nginx=false"`；若 `install_karpenter=tr
 因此 guest 可以连到 VPC 内的 443（含 interface endpoint 与 EKS 私网 endpoint）。这些调用仍需 AWS / Kubernetes 凭证
 （guest 拿不到节点凭证），但如需更严，可为 endpoint 配 endpoint policy，或在宿主 guest 链中拦截 VPC CIDR。
 
-**SSM 访问节点**：私有部署下节点角色自动有 `AmazonSSMManagedInstanceCore`，NAT（或 ssm/ssmmessages/ec2messages
+**SSM 访问节点**：私有部署下节点角色自动有 `AmazonSSMManagedInstanceCore`，NAT（或 ssm/ssmmessages
 interface endpoint）提供到 SSM 的路径：
 
 ```bash

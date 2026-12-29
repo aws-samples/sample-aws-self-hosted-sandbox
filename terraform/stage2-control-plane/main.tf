@@ -326,6 +326,110 @@ locals {
     ? trimprefix(data.aws_eks_cluster.main.endpoint, "https://")
     : null
   )
+
+  # 私有部署:显式开启,或 phase3 关闭了公网 API endpoint 时自动开启。
+  private_deployment = (
+    var.private_deployment ||
+    !data.aws_eks_cluster.main.vpc_config[0].endpoint_public_access
+  )
+
+  # local-exec 里的 kubectl 不继承 provider 配置:为本集群生成一次性 kubeconfig,
+  # 不依赖调用者当前 context;设置了 kube_api_server_override 时同样改走本机转发 + 真实主机名 TLS 校验。
+  kubectl_prelude = join("\n", compact([
+    "set -euo pipefail",
+    "KUBECONFIG=\"$(mktemp)\"; export KUBECONFIG; trap 'rm -f \"$KUBECONFIG\"' EXIT",
+    "aws eks update-kubeconfig --name '${var.cluster_name}' --region '${var.region}' --kubeconfig \"$KUBECONFIG\" >/dev/null",
+    var.kube_api_server_override != "" ? "kubectl config set-cluster \"$(kubectl config current-context)\" --server='${var.kube_api_server_override}' --tls-server-name='${local.kube_tls_server_name}' >/dev/null" : "",
+  ]))
+}
+
+variable "private_deployment" {
+  type        = bool
+  default     = false
+  description = "私有部署(phase3 nodes_in_private_subnets=true)。开启后:ingress-nginx 只建 internal NLB,Karpenter 节点放私有子网,并安装 ValidatingAdmissionPolicy 拒绝非 internal 的 LoadBalancer Service / internet-facing ALB Ingress。phase3 关闭公网 API endpoint 时自动视为 true。"
+}
+
+# 私有部署:集群内强制只允许 internal 负载均衡(子网标签只是辅助,不是暴露控制)。
+# - Service type=LoadBalancer 必须同时声明 in-tree(aws-load-balancer-internal)与
+#   AWS Load Balancer Controller(aws-load-balancer-scheme)的 internal 注解,任一控制器处理都只建 internal LB;
+# - ALB Ingress 的 alb.ingress.kubernetes.io/scheme 与 IngressClassParams.spec.scheme 只能是 internal。
+# 正在删除(deletionTimestamp)的对象放行,避免控制器移除 finalizer 被拒导致删除卡住。
+# 只约束之后的 CREATE/UPDATE:启用前已存在的 internet-facing LB 不会被回收,需先清理(见 docs/deploy.md)。
+# 未覆盖:Gateway API(LoadBalancerConfiguration)等其它 LB 来源;本平台不安装这些组件。
+resource "kubernetes_manifest" "internal_lb_only_policy" {
+  count = local.private_deployment ? 1 : 0
+  manifest = {
+    apiVersion = "admissionregistration.k8s.io/v1"
+    kind       = "ValidatingAdmissionPolicy"
+    metadata   = { name = "sbx-internal-load-balancers-only" }
+    spec = {
+      failurePolicy = "Fail"
+      matchConstraints = {
+        resourceRules = [
+          {
+            apiGroups   = [""]
+            apiVersions = ["v1"]
+            operations  = ["CREATE", "UPDATE"]
+            resources   = ["services"]
+          },
+          {
+            apiGroups   = ["networking.k8s.io"]
+            apiVersions = ["v1"]
+            operations  = ["CREATE", "UPDATE"]
+            resources   = ["ingresses"]
+          },
+          {
+            apiGroups   = ["elbv2.k8s.aws"]
+            apiVersions = ["*"]
+            operations  = ["CREATE", "UPDATE"]
+            resources   = ["ingressclassparams"]
+          },
+        ]
+      }
+      variables = [
+        { name = "deleting", expression = "has(object.metadata.deletionTimestamp)" },
+        { name = "ann", expression = "has(object.metadata.annotations) ? object.metadata.annotations : {}" },
+      ]
+      validations = [
+        {
+          expression = join(" ", [
+            "variables.deleting || request.resource.resource != 'services' || object.spec.type != 'LoadBalancer' || (",
+            "'service.beta.kubernetes.io/aws-load-balancer-internal' in variables.ann && variables.ann['service.beta.kubernetes.io/aws-load-balancer-internal'] == 'true' &&",
+            "'service.beta.kubernetes.io/aws-load-balancer-scheme' in variables.ann && variables.ann['service.beta.kubernetes.io/aws-load-balancer-scheme'] == 'internal')",
+          ])
+          message = "private deployment: LoadBalancer Services must set service.beta.kubernetes.io/aws-load-balancer-internal=true and service.beta.kubernetes.io/aws-load-balancer-scheme=internal"
+        },
+        {
+          expression = join(" ", [
+            "variables.deleting || request.resource.resource != 'ingresses' ||",
+            "!('alb.ingress.kubernetes.io/scheme' in variables.ann) || variables.ann['alb.ingress.kubernetes.io/scheme'] == 'internal'",
+          ])
+          message = "private deployment: ALB Ingresses must use alb.ingress.kubernetes.io/scheme=internal"
+        },
+        {
+          expression = join(" ", [
+            "variables.deleting || request.resource.resource != 'ingressclassparams' ||",
+            "!has(object.spec) || !has(object.spec.scheme) || object.spec.scheme == 'internal'",
+          ])
+          message = "private deployment: IngressClassParams.spec.scheme must be internal"
+        },
+      ]
+    }
+  }
+}
+
+resource "kubernetes_manifest" "internal_lb_only_binding" {
+  count = local.private_deployment ? 1 : 0
+  manifest = {
+    apiVersion = "admissionregistration.k8s.io/v1"
+    kind       = "ValidatingAdmissionPolicyBinding"
+    metadata   = { name = "sbx-internal-load-balancers-only" }
+    spec = {
+      policyName        = "sbx-internal-load-balancers-only"
+      validationActions = ["Deny"]
+    }
+  }
+  depends_on = [kubernetes_manifest.internal_lb_only_policy]
 }
 
 provider "kubernetes" {
@@ -1425,6 +1529,19 @@ resource "helm_release" "ingress_nginx" {
     name  = "controller.nodeSelector.workload-tier"
     value = "system"
   }
+  # 私有部署:只建 internal NLB(默认部署不加这些 set,release 无变化)
+  dynamic "set" {
+    for_each = local.private_deployment ? {
+      "controller.service.annotations.service\\.beta\\.kubernetes\\.io/aws-load-balancer-internal" = "true"
+      "controller.service.annotations.service\\.beta\\.kubernetes\\.io/aws-load-balancer-scheme"   = "internal"
+    } : {}
+    content {
+      name  = set.key
+      value = set.value
+      type  = "string"
+    }
+  }
+  depends_on = [kubernetes_manifest.internal_lb_only_binding]
 }
 
 # ---------- 控制面 Ingress(生产外部访问) ----------
