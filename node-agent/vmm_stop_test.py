@@ -22,6 +22,9 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
+# helper status 的完整停止证明(Continuum combined review Medium 2):只有 stopped=true 不够。
+STOPPED_PROOF = {"active": False, "stopped": True, "cgroup_empty": True,
+                 "active_state": "inactive", "pid": 0}
 sys.path.insert(0, str(HERE))
 _TMP = tempfile.TemporaryDirectory()
 os.environ.update({"SBX_BASE": _TMP.name, "NODE_AGENT_AUTH_KEY": "k" * 48})
@@ -102,6 +105,16 @@ class ScriptStatusAndStop(unittest.TestCase):
         self.assertIs(st["stopped"], True)
         self.assertIs(st["cgroup_empty"], True)
         self.assertEqual(st["active_state"], "inactive")
+
+    def test_status_output_is_a_full_stop_proof_only_when_cgroup_is_empty(self) -> None:
+        # node-agent 校验证据字段,而不只是 stopped=true(combined review Medium 2)。
+        self.state.write_text(_state("failed", "failed"))
+        self._events(0)
+        self.assertTrue(agent._status_proves_stopped(self._status()))
+        self._events(1)                                    # failed + MainPID=0,但还有后代进程
+        st = self._status()
+        self.assertIs(st["cgroup_empty"], False)
+        self.assertFalse(agent._status_proves_stopped(st))
 
     def test_failed_with_empty_cgroup_is_stopped(self) -> None:
         self.state.write_text(_state("failed", "failed"))
@@ -211,6 +224,30 @@ class ScriptStatusAndStop(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse(self.jail.exists())
 
+    def test_contract_and_stop_strict_do_not_depend_on_firecracker(self) -> None:
+        # stop 能力与 launch 健康分开:Firecracker/jailer 缺失或过旧时 destroy 仍可停 VMM。
+        missing = {"FC_BIN": str(self.tmp / "missing" / "firecracker"),   # jail 名取 FC_BIN 的 basename
+                   "JAILER_BIN": str(self.tmp / "missing" / "jailer")}
+        self.assertNotEqual(self._run("check", **missing).returncode, 0)
+        out = self._run("contract", **missing)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue(agent._host_helper_strict_stop(json.loads(out.stdout)))
+        self.state.write_text(_state("active", "running", pid=77))
+        self._events(0)
+        after = self.tmp / "after"
+        after.write_text(_state("inactive"))
+        out = self._run("stop-strict", FAKE_AFTER_STOP=after, **missing)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(self.jail.exists())
+
+    def test_start_rejects_a_higher_requested_contract_before_any_change(self) -> None:
+        out = subprocess.run(
+            [str(HELPER), "start", "--id", "s1", "--contract", "3"],
+            env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("does not satisfy requested contract 3", out.stderr)
+        self.assertTrue(self.jail.is_dir())
+
     def test_stop_failure_keeps_jail(self) -> None:
         self.state.write_text(_state("active", "running", pid=77))
         out = self._run("stop", FAKE_STOP_RC=1)
@@ -236,12 +273,29 @@ class ConfirmStopped(unittest.TestCase):
             return agent._confirm_vmm_stopped("s1", timeout=0, **kw)
 
     def test_only_explicit_stopped_true_counts(self) -> None:
-        self.assertTrue(self._confirm(lambda *a, **k: {"stopped": True, "active": False}))
+        self.assertTrue(self._confirm(lambda *a, **k: dict(STOPPED_PROOF)))
         for status in ({"stopped": False, "active": False},           # deactivating
                        {"active": False},                              # 旧 helper:无 stopped 字段
                        {"stopped": "true"},                            # 非布尔
                        {}):
             self.assertFalse(self._confirm(lambda *a, status=status, **k: status), status)
+
+    def test_pr47_helper_stopped_true_without_cgroup_proof_is_unconfirmed(self) -> None:
+        # #47 helper(de7e892)对 failed + MainPID=0 + 仍有后代的 unit 输出的就是这一行。
+        pr47 = {"unit": "sbx-vmm-s1.service", "pid": 0, "active": False,
+                "stopped": True, "socket": ""}
+        self.assertFalse(self._confirm(lambda *a, **k: dict(pr47)))
+        for key, bad in (("cgroup_empty", False), ("cgroup_empty", "true"),
+                         ("active", True), ("active_state", "deactivating"),
+                         ("active_state", "unknown"), ("pid", 77), ("pid", "0"),
+                         ("pid", False), ("stopped", 1)):
+            status = {**STOPPED_PROOF, key: bad}
+            self.assertFalse(self._confirm(lambda *a, status=status, **k: status), status)
+        for key in STOPPED_PROOF:
+            status = {k: v for k, v in STOPPED_PROOF.items() if k != key}
+            self.assertFalse(self._confirm(lambda *a, status=status, **k: status), status)
+        self.assertTrue(self._confirm(
+            lambda *a, **k: {**STOPPED_PROOF, "active_state": "failed"}))
 
     def test_unavailable_status_is_unconfirmed(self) -> None:
         def boom(*a, **k):
@@ -249,7 +303,7 @@ class ConfirmStopped(unittest.TestCase):
         self.assertFalse(self._confirm(boom))
 
     def test_legacy_child_makes_it_unconfirmed_even_if_systemd_says_stopped(self) -> None:
-        stopped = lambda *a, **k: {"stopped": True}
+        stopped = lambda *a, **k: dict(STOPPED_PROOF)
         with patch.object(agent, "_legacy_vmm_pid", return_value=555):
             self.assertFalse(self._confirm(stopped))
         with patch.object(agent, "_pid_alive", return_value=True):
@@ -294,7 +348,7 @@ class ConfirmStopped(unittest.TestCase):
 
     def test_unscannable_proc_is_unconfirmed(self) -> None:
         with patch.object(agent, "_proc_scannable", return_value=False):
-            self.assertFalse(self._confirm(lambda *a, **k: {"stopped": True}))
+            self.assertFalse(self._confirm(lambda *a, **k: dict(STOPPED_PROOF)))
 
     def test_legacy_mode_scans_for_children(self) -> None:
         with patch.object(agent, "VMM_LAUNCH_MODE", "legacy"):
@@ -302,6 +356,185 @@ class ConfirmStopped(unittest.TestCase):
                 self.assertFalse(agent._confirm_vmm_stopped("s1", timeout=0))
             with patch.object(agent, "_legacy_vmm_pid", return_value=None):
                 self.assertTrue(agent._confirm_vmm_stopped("s1", timeout=0))
+
+
+PR47_CHECK = {"ok": True, "firecracker_version": "1.16.1"}
+CURRENT_CHECK = {"ok": True, "firecracker_version": "1.16.1",
+                 "contract": 2, "capabilities": ["strict-stop"]}
+PR47_STATUS = {"unit": "sbx-vmm-s1.service", "pid": 0, "active": False,
+               "stopped": True, "socket": ""}
+
+
+class Pr47Helper:
+    """按 #47 helper(de7e892)的分派规则模拟它:只认 check/start/stop/status/run-jailer,
+    start 遇到未知参数在改动前退出;它的 `stop` 只看 is-active 就删 jail(记为 mutation)。"""
+
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+        self.mutations: list[str] = []
+
+    def __call__(self, executable, args, *, timeout):
+        args = list(args)
+        self.calls.append(args)
+        verb = args[0]
+        if verb == "check":
+            return dict(PR47_CHECK)
+        if verb == "status":
+            return dict(PR47_STATUS)
+        if verb == "stop":
+            self.mutations.append("jail_removed")
+            return {"unit": "sbx-vmm-s1.service", "stopped": True}
+        if verb == "start":
+            known = {"--id", "--socket-name", "--memory-mib", "--uid", "--gid",
+                     "--jailer", "--bind-dir", "--bind-alias"}
+            for flag in args[1::2]:
+                if flag not in known:
+                    raise RuntimeError(f"sbx-vmm-runtime: unknown start argument: {flag}")
+            self.mutations.append("unit_started")
+            return {"unit": "sbx-vmm-s1.service", "pid": 1, "socket": "/s"}
+        raise RuntimeError("sbx-vmm-runtime: usage: {check|start|stop|status|run-jailer}")
+
+
+class HelperContract(unittest.TestCase):
+    """node-agent 必须能区分 #47 helper 和 strict-stop helper(combined review Medium 2)。"""
+
+    def setUp(self) -> None:
+        def reset() -> None:
+            agent._HELPER_CAPS_CACHE["ok_until"] = 0.0
+            agent._FC_COMPAT_CACHE["ok_until"] = 0.0
+        reset()
+        self.addCleanup(reset)
+        p = patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd")
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _host(self, check: dict):
+        calls = []
+
+        def fake(executable, args, *, timeout):
+            calls.append(list(args))
+            if args[0] == "check":
+                return dict(check)
+            if args[0] == "contract":
+                return {k: check[k] for k in ("contract", "capabilities") if k in check}
+            return {"unit": "sbx-vmm-s1.service", "stopped": True}
+        return calls, patch.object(agent, "_host_control", side_effect=fake)
+
+    def test_check_contract_parsing_is_strict(self) -> None:
+        self.assertTrue(agent._host_helper_strict_stop(CURRENT_CHECK))
+        self.assertTrue(agent._host_helper_strict_stop(
+            {**CURRENT_CHECK, "contract": 3, "capabilities": ["x", "strict-stop"]}))
+        for bad in (PR47_CHECK, {**CURRENT_CHECK, "contract": 1},
+                    {**CURRENT_CHECK, "contract": "2"}, {**CURRENT_CHECK, "contract": True},
+                    {**CURRENT_CHECK, "capabilities": []},
+                    {**CURRENT_CHECK, "capabilities": "strict-stop"},
+                    {**CURRENT_CHECK, "capabilities": [["strict-stop"]]}):
+            self.assertFalse(agent._host_helper_strict_stop(bad), bad)
+
+    def test_pr47_helper_blocks_launch_and_marks_node_incompatible(self) -> None:
+        calls, host = self._host(PR47_CHECK)
+        with host:
+            self.assertFalse(agent._firecracker_compatible())        # 心跳据此发布 draining
+            with self.assertRaisesRegex(RuntimeError, "strict-stop"):
+                agent._launch_vmm("s1", "api.sock", 256)
+        self.assertNotIn("start", [c[0] for c in calls])
+        calls, host = self._host(CURRENT_CHECK)
+        with host:
+            self.assertTrue(agent._firecracker_compatible())
+
+    def test_pr47_helper_is_not_ready(self) -> None:
+        now = __import__("time").monotonic()
+        for check, expected in ((PR47_CHECK, 503), (CURRENT_CHECK, 200)):
+            _, host = self._host(check)
+            with host, \
+                 patch.object(agent, "_HEARTBEAT_LAST_SUCCESS", now), \
+                 patch.object(agent, "_HEARTBEAT_LAST_ITERATION", now), \
+                 patch.object(agent.os.path, "exists", return_value=True), \
+                 patch.object(agent.os.path, "isfile", return_value=True), \
+                 patch.object(agent.os.path, "isdir", return_value=True), \
+                 patch.object(agent.os, "access", return_value=True):
+                code, body = agent.health_report(require_dependencies=True)
+            self.assertEqual(code, expected, body)
+            self.assertIs(body["checks"]["host_helper_strict_stop"], expected == 200)
+
+    def test_stop_uses_strict_verb_without_consulting_cached_check(self) -> None:
+        calls, host = self._host(CURRENT_CHECK)
+        with host:
+            agent._stop_vmm("s1", {"runtime_unit": "sbx-vmm-s1.service"})
+        self.assertEqual(calls, [["stop-strict", "--id", "s1"]])   # 没有先查(可能过期的)check
+
+    def test_warm_cache_after_helper_rollback_never_mutates_through_old_helper(self) -> None:
+        # 能力检查已缓存为通过,随后宿主 helper 被换回 #47 版本:stop 与 start 都必须被旧 helper
+        # 在改动之前拒绝,而不是执行它只看 is-active 的 stop。
+        future = __import__("time").monotonic() + 600
+        agent._HELPER_CAPS_CACHE["ok_until"] = future
+        agent._FC_COMPAT_CACHE["ok_until"] = future
+        old = Pr47Helper()
+        with patch.object(agent, "_host_control", side_effect=old), \
+             patch.object(agent, "VMM_USE_JAILER", True):
+            with self.assertRaisesRegex(RuntimeError, "usage"):
+                agent._stop_vmm("s1", {"runtime_unit": "sbx-vmm-s1.service"})
+            with self.assertRaisesRegex(RuntimeError, "unknown start argument: --contract"):
+                agent._launch_vmm("s1", "api.sock", 256)
+        self.assertEqual(old.mutations, [])
+        self.assertEqual([c[0] for c in old.calls], ["stop-strict", "start"])
+
+    def test_strict_stop_probe_is_independent_of_firecracker_health(self) -> None:
+        def broken_fc(executable, args, *, timeout):
+            if args[0] == "check":
+                raise RuntimeError("sbx-vmm-runtime: Firecracker binary is unavailable")
+            return {"contract": 2, "capabilities": ["strict-stop"]}
+        with patch.object(agent, "_host_control", side_effect=broken_fc):
+            self.assertFalse(agent._firecracker_compatible())   # 不接新 VM
+            self.assertTrue(agent._host_strict_stop_available())  # 但 stop 能力仍在
+        with patch.object(agent, "_host_control", side_effect=Pr47Helper()):
+            self.assertFalse(agent._host_strict_stop_available())   # 现查,不沿用上一次的通过
+
+    def test_only_the_internal_reclaim_checkpoint_exempts_the_suspend_preflight(self) -> None:
+        from datetime import datetime, timezone
+        now = datetime.now(timezone.utc)
+        with patch.object(agent, "op_suspend", return_value={}) as suspend, \
+             patch.object(agent, "_update_sandbox_recovery", return_value=(True, "")), \
+             patch.object(agent, "_instance_id", return_value="i-1"), \
+             patch.object(agent, "_state_volume_id", return_value="vol-1"), \
+             patch.object(agent, "_availability_zone", return_value="az"):
+            out = agent._checkpoint_one(
+                "s1", session_id="x", signal={}, termination_deadline=now,
+                checkpoint_deadline=now, expected_count=1,
+                monotonic_deadline=__import__("time").monotonic() + 60)
+        self.assertTrue(out["ok"], out)
+        self.assertIs(suspend.call_args.kwargs.get("reclaim_checkpoint"), True)
+
+    def test_heartbeat_after_helper_rollback_publishes_draining_despite_warm_cache(self) -> None:
+        future = __import__("time").monotonic() + 600
+        agent._HELPER_CAPS_CACHE["ok_until"] = future
+        agent._FC_COMPAT_CACHE["ok_until"] = future
+        captured = []
+
+        def fake_run(args, **kwargs):
+            captured.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def published_draining(helper) -> dict:
+            with patch.object(agent, "_host_control", side_effect=helper), \
+                 patch.object(agent, "_node_recovery_identity", return_value=("spot", "g", True)), \
+                 patch.object(agent, "_state_volume_id", return_value=""), \
+                 patch.object(agent, "_advertise_ip", return_value="10.0.0.1"), \
+                 patch.object(agent, "_free_mem_mib", return_value=1), \
+                 patch.object(agent, "_detect_pool", return_value="spot"), \
+                 patch.object(agent, "_instance_id", return_value="i-1"), \
+                 patch.object(agent, "_availability_zone", return_value="az"), \
+                 patch.object(agent.subprocess, "run", side_effect=fake_run):
+                agent._heartbeat_once()
+            argv = captured[-1]
+            values = json.loads(argv[argv.index("--expression-attribute-values") + 1])
+            return values[":draining"]
+
+        _, current = self._host(CURRENT_CHECK)
+        self.assertEqual(published_draining(current.kwargs["side_effect"]), {"BOOL": False})
+        # 缓存仍是"通过",helper 随后被换回 #47:下一次心跳就必须发布 draining。
+        self.assertTrue(agent._firecracker_compatible())          # 缓存视角(launch 准入另有 --contract)
+        self.assertEqual(published_draining(Pr47Helper()), {"BOOL": True})
 
 
 class DestroyKeepsStateWhenUnconfirmed(unittest.TestCase):
@@ -357,7 +590,7 @@ class DestroyKeepsStateWhenUnconfirmed(unittest.TestCase):
                                 "tap_idx": 41, "ip": "172.18.41.2", "dir": str(self.dir),
                                 "runtime_unit": ""}
         with (
-            patch.object(agent, "_runtime_status", return_value={"stopped": True}),
+            patch.object(agent, "_runtime_status", return_value=dict(STOPPED_PROOF)),
             patch.object(agent.os, "kill"),            # SIGTERM 发出了,但进程还在
             patch.object(agent, "_pid_alive", return_value=True),
             patch.object(agent, "_teardown_tap") as teardown,
@@ -380,16 +613,34 @@ class DestroyKeepsStateWhenUnconfirmed(unittest.TestCase):
         teardown.assert_not_called()
         self._assert_untouched()
 
+    def test_pr47_helper_is_never_asked_to_stop_and_state_is_kept(self) -> None:
+        # 半滚动宿主:#47 helper 报 stopped=true(没有 cgroup 证明)。node-agent 不跳过 stop、
+        # 发出的 stop-strict 被旧 helper 在改动前拒绝(它自己的 stop 只看 is-active 就删 jail),
+        # 结果是 409 并保留一切。
+        old = Pr47Helper()
+        with (
+            patch.object(agent, "_host_control", side_effect=old),
+            patch.object(agent, "_teardown_tap") as teardown,
+        ):
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_destroy({"id": self.sid})
+        self.assertEqual(old.mutations, [])
+        self.assertIn(["stop-strict", "--id", self.sid], old.calls)
+        teardown.assert_not_called()
+        self._assert_untouched()
+
     def test_explicit_stop_proceeds(self) -> None:
         first = {"stopped": False, "active": True, "unit": "sbx-vmm-s1.service", "pid": 7}
         calls = iter([first])
         with (
             patch.object(agent, "_runtime_status",
-                         side_effect=lambda *a, **k: next(calls, {"stopped": True, "active": False})),
-            patch.object(agent, "_host_control"),
+                         side_effect=lambda *a, **k: next(calls, dict(STOPPED_PROOF))),
+            patch.object(agent, "_host_control") as host_control,
             patch.object(agent, "_teardown_tap") as teardown,
         ):
             self.assertEqual(agent.op_destroy({"id": self.sid}), {"deleted": True})
+        host_control.assert_called_once_with(
+            agent.HOST_VMM_CTL, ["stop-strict", "--id", self.sid], timeout=30)
         teardown.assert_called_once_with("fctap41")
         self.assertFalse(self.dir.exists())
         self.assertNotIn(self.sid, agent._TAP_RESERVATIONS)
@@ -567,6 +818,82 @@ class TeardownRequiresPositiveStop(unittest.TestCase):
         self._assert_kept("su1")
         self.assertEqual(agent._VMS["su1"]["state"], "suspending")  # 没标成 suspended;也不是 running
 
+    def test_suspend_preflights_strict_stop_before_pausing_the_guest(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su6")
+        (d / "snap").mkdir(parents=True)
+        agent._reserve_tap("su6", self.IDX)
+        agent._VMS["su6"] = {"state": "running", "pid": 5656, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+        old = Pr47Helper()
+        with patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"), \
+                patch.object(agent, "_host_control", side_effect=old), \
+                patch.object(agent, "_vmm_writable_dir") as writable, \
+                patch.object(agent, "_fc") as fc:
+            with self.assertRaises(agent.VmmStopUnconfirmed):
+                agent.op_suspend({"id": "su6", "snapshot_local_path": str(d / "snap")})
+            # 普通 /vm/suspend 在检测到回收信号(dry-run / rebalance)后也照样预检
+            with patch.dict(agent._RECLAIM_STATE, {"detected": True}):
+                with self.assertRaises(agent.VmmStopUnconfirmed):
+                    agent.op_suspend({"id": "su6", "snapshot_local_path": str(d / "snap")})
+        writable.assert_not_called()                             # 预检先于建目录 / chown
+        fc.assert_not_called()                                   # 没有 pause / 打快照
+        self.assertEqual(old.mutations, [])
+        self.assertEqual(agent._VMS["su6"]["state"], "running")
+        self.assertNotIn("suspend_pending_stop", agent._VMS["su6"])
+        self.stop.assert_not_called()
+
+    def test_suspend_preflight_is_fresh_after_a_helper_rollback(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su8")
+        (d / "snap").mkdir(parents=True)
+        agent._reserve_tap("su8", self.IDX)
+        agent._VMS["su8"] = {"state": "running", "pid": 5858, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+
+        def current(executable, args, *, timeout):
+            return {"contract": 2, "capabilities": ["strict-stop"]}
+        with patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"):
+            with patch.object(agent, "_host_control", side_effect=current):
+                self.assertTrue(agent._host_strict_stop_available())   # 先有一次成功的探测
+            old = Pr47Helper()                                        # 然后 helper 回滚
+            with patch.object(agent, "_host_control", side_effect=old), \
+                    patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc") as fc:
+                with self.assertRaises(agent.VmmStopUnconfirmed):
+                    agent.op_suspend({"id": "su8", "snapshot_local_path": str(d / "snap")})
+        fc.assert_not_called()
+        self.assertEqual(old.calls, [["contract"]])
+        self.assertEqual(agent._VMS["su8"]["state"], "running")
+        self.assertNotIn("suspend_pending_stop", agent._VMS["su8"])
+
+    def test_suspend_during_spot_reclaim_skips_preflight_and_still_writes_snapshot(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su7")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("su7", self.IDX)
+        agent._VMS["su7"] = {"state": "running", "pid": 5757, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+        old = Pr47Helper()
+        with patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"), \
+                patch.object(agent, "_host_control", side_effect=old), \
+                patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc") as fc, \
+                patch.object(agent, "_write_snapshot_manifest") as manifest, \
+                patch.object(agent, "_record_snapshot_verification"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+            with self.assertRaises(agent.VmmStopUnconfirmed):     # 停止仍未确认(confirm=False)
+                # 只有内部回收 checkpoint 以关键字豁免预检(HTTP 请求体设不了)
+                agent.op_suspend({"id": "su7", "snapshot_local_path": str(d / "snap")},
+                                 reclaim_checkpoint=True)
+        self.assertGreater(fc.call_count, 0)                     # 照常 pause + 打快照
+        manifest.assert_called_once()                            # 持久快照已定稿
+        self.assertNotIn(["contract"], old.calls)                # 没有预检
+        self.assertEqual(old.mutations, [])
+        self.assertEqual(agent._VMS["su7"]["state"], "suspending")
+        self.assertEqual(agent._VMS["su7"]["suspend_pending_stop"], str(d / "snap"))
+        self.stop.assert_called_once()                           # 最终门槛仍走 stop(-strict)
+        self._assert_kept("su7")
+
     def test_suspend_retry_after_unconfirmed_stop_skips_snapshot_and_unblocks_resume(self) -> None:
         d = pathlib.Path(agent.SBX_BASE, "su2")
         (d / "snap").mkdir(parents=True)
@@ -658,7 +985,7 @@ class TeardownRequiresPositiveStop(unittest.TestCase):
             "ip": agent._tap_addresses(self.IDX)[1], "runtime_unit": "u",
             "suspend_pending_stop": str(d / "snap"), "suspend_pending_meta": ("full", 2.0)})
         agent._VMS.clear()
-        with patch.object(agent, "_runtime_status", return_value={"stopped": True}):
+        with patch.object(agent, "_runtime_status", return_value=dict(STOPPED_PROOF)):
             agent._recover_vms()
         self.assertEqual(agent._VMS["su5"]["state"], "suspending")
         # 重试 suspend:VMM 已退出 → 只做停止 / 确认 / 删 tap,不碰已死的 socket

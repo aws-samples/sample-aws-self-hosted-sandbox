@@ -67,7 +67,8 @@ class TestSpotReclaim(unittest.TestCase):
     def test_parallel_checkpoint_and_durable_progress(self) -> None:
         updates: list[tuple[str, dict]] = []
 
-        def fake_suspend(body: dict) -> dict:
+        def fake_suspend(body: dict, *, reclaim_checkpoint: bool = False) -> dict:
+            self.assertTrue(reclaim_checkpoint)   # 内部回收 checkpoint 才豁免 strict-stop 预检
             time.sleep(0.2)
             agent._VMS[body["id"]]["state"] = "suspended"
             return {
@@ -129,7 +130,8 @@ class TestSpotReclaim(unittest.TestCase):
     def test_failure_is_journaled_without_hiding_successes(self) -> None:
         updates: list[tuple[str, dict]] = []
 
-        def fake_suspend(body: dict) -> dict:
+        def fake_suspend(body: dict, *, reclaim_checkpoint: bool = False) -> dict:
+            self.assertTrue(reclaim_checkpoint)   # 内部回收 checkpoint 才豁免 strict-stop 预检
             if body["id"] == "sbx-2":
                 raise RuntimeError("synthetic EBS timeout")
             return {
@@ -301,7 +303,8 @@ class TestSpotReclaim(unittest.TestCase):
     ) -> None:
         updates: list[dict] = []
 
-        def fake_suspend(body: dict) -> dict:
+        def fake_suspend(body: dict, *, reclaim_checkpoint: bool = False) -> dict:
+            self.assertTrue(reclaim_checkpoint)   # 内部回收 checkpoint 才豁免 strict-stop 预检
             agent._VMS[body["id"]]["state"] = "suspended"
             return {
                 "snapshot_type": "diff",
