@@ -1093,10 +1093,10 @@ def _setup_tap(tap_idx: int, sid: str) -> tuple[str, str, str]:
     with _TAP_ADDR_LOCK:
         if _TAP_RESERVATIONS.get(sid, ("",))[0] != tap:
             raise RuntimeError(f"tap {tap} is not reserved for sandbox {sid}")
-        return _setup_tap_locked(tap_idx)
+        return _setup_tap_locked(tap_idx, _runtime_uid(sid))
 
 
-def _setup_tap_locked(tap_idx: int) -> tuple[str, str, str]:
+def _setup_tap_locked(tap_idx: int, vmm_uid: int) -> tuple[str, str, str]:
     tap      = f"fctap{tap_idx}"
     host_ip, guest_ip = _tap_addresses(tap_idx)
     host_if  = _host_iface()
@@ -1105,8 +1105,14 @@ def _setup_tap_locked(tap_idx: int) -> tuple[str, str, str]:
     # FC snapshot/load 打开设备时报 "Resource busy (os error 16)" → resume 失败。
     # 先删再建,保证设备干净。
     subprocess.run(["ip", "link", "del", tap], stderr=subprocess.DEVNULL)
-    subprocess.run(["ip", "tuntap", "add", tap, "mode", "tap"],
-                   stderr=subprocess.DEVNULL)
+    # tap 归属该沙盒的 VMM uid/gid(与 _launch_vmm 的 --uid/--gid 一致):降权运行的
+    # firecracker 才能 TUNSETIFF 打开它(新内核对无属主 tap 拒绝非特权 uid → EPERM),
+    # 其他沙盒的 uid 打不开。建失败(含残留同名设备没删掉)必须报错,不能沿用属主不明的旧设备。
+    add = subprocess.run(["ip", "tuntap", "add", tap, "mode", "tap",
+                          "user", str(vmm_uid), "group", str(vmm_uid)],
+                         capture_output=True, text=True)
+    if add.returncode != 0:
+        raise RuntimeError(f"ip tuntap add {tap} failed: {add.stderr.strip()}")
     # guest 不用 IPv6:关掉 tap 上的 IPv6,避免 guest 经 link-local 访问宿主监听在 :: 的服务。
     _disable_ipv6(tap)
     # 地址配置失败不能静默吞掉:否则 guest 起来但没有网络,只有 vsock 能用。

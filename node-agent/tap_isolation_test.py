@@ -201,6 +201,64 @@ def _write_runtime(sid: str, vm: dict, owned_dirs: list[str] | None = None) -> N
     agent._persist_runtime_metadata(sid, {**vm, "owned_dirs": owned_dirs or []})
 
 
+def _tuntap_argv(idx: int, sid: str) -> list[str]:
+    """跑一遍 _setup_tap(subprocess 打桩),取出它真正下发的 `ip tuntap add` argv。"""
+    calls = []
+
+    def fake_run(argv, *a, **k):
+        calls.append(argv)
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with (
+        patch.object(agent.subprocess, "run", side_effect=fake_run),
+        patch.object(agent, "_host_iface", return_value="eth0"),
+        patch.object(agent, "_disable_ipv6"),
+    ):
+        agent._setup_tap(idx, sid)
+    adds = [c for c in calls if isinstance(c, list) and c[:3] == ["ip", "tuntap", "add"]]
+    assert len(adds) == 1, calls
+    return adds[0]
+
+
+class TapOwner(_Base):
+    """tap 必须归该沙盒 VMM 的 uid/gid(降权 firecracker 才能打开,别的 uid 打不开)。"""
+
+    def test_tap_owned_by_sandbox_vmm_uid_and_gid(self) -> None:
+        agent._reserve_tap("sbx-a", IDX)
+        uid = str(agent._runtime_uid("sbx-a"))
+        self.assertEqual(_tuntap_argv(IDX, "sbx-a"),
+                         ["ip", "tuntap", "add", f"fctap{IDX}", "mode", "tap",
+                          "user", uid, "group", uid])
+
+    def test_owner_matches_launch_uid_and_differs_per_sandbox(self) -> None:
+        agent._reserve_tap("sbx-a", IDX)
+        agent._reserve_tap("sbx-b", IDX + 1)
+        a, b = _tuntap_argv(IDX, "sbx-a"), _tuntap_argv(IDX + 1, "sbx-b")
+        self.assertNotEqual(a[a.index("user") + 1], b[b.index("user") + 1])
+        # 与 _launch_vmm 传给 jailer 的 --uid/--gid 同源
+        uid = agent._runtime_uid("sbx-b")
+        self.assertEqual((b[b.index("user") + 1], b[b.index("group") + 1]), (str(uid), str(uid)))
+
+    def test_tuntap_add_failure_is_fatal(self) -> None:
+        agent._reserve_tap("sbx-a", IDX)
+        calls = []
+
+        def fake_run(argv, *a, **k):
+            calls.append(argv)
+            rc = 1 if isinstance(argv, list) and argv[:3] == ["ip", "tuntap", "add"] else 0
+            return MagicMock(returncode=rc, stdout="", stderr="File exists")
+
+        with (
+            patch.object(agent.subprocess, "run", side_effect=fake_run),
+            patch.object(agent, "_host_iface", return_value="eth0"),
+            patch.object(agent, "_disable_ipv6") as v6,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "tuntap add .*File exists"):
+                agent._setup_tap(IDX, "sbx-a")
+        v6.assert_not_called()
+        self.assertFalse(any(isinstance(c, list) and c[:3] == ["ip", "addr", "add"] for c in calls))
+
+
 class RestartRecovery(_Base):
     def tearDown(self) -> None:
         for name in os.listdir(agent.SBX_BASE):
@@ -272,7 +330,7 @@ class CreatePaths(_Base):
         with (
             patch.object(agent.subprocess, "run", side_effect=self._fake_run),
             patch.object(agent, "_setup_tap_locked",
-                         side_effect=lambda i: (f"fctap{i}", *agent._tap_addresses(i))),
+                         side_effect=lambda i, _uid: (f"fctap{i}", *agent._tap_addresses(i))),
             patch.object(agent, "_launch_vmm", side_effect=RuntimeError("vmm boom")),
             patch.object(agent, "_teardown_tap"),
         ):
@@ -735,7 +793,7 @@ class HandoffAndCleanup(_Base):
         with (
             patch.object(agent.subprocess, "run", side_effect=fake_run),
             patch.object(agent, "_setup_tap_locked",
-                         side_effect=lambda i: (f"fctap{i}", *agent._tap_addresses(i))),
+                         side_effect=lambda i, _uid: (f"fctap{i}", *agent._tap_addresses(i))),
             patch.object(agent, "_launch_vmm", side_effect=RuntimeError("vmm boom")),
             patch.object(agent, "_teardown_tap"),
             patch.object(agent, "_confirm_vmm_stopped", return_value=False),
@@ -905,6 +963,51 @@ class LinuxDeviceBinding(unittest.TestCase):
     def test_unknown_device_fails(self) -> None:
         with self.assertRaises(OSError):
             self._hello("fctap8999")
+
+
+_TUN_OPEN = """
+import fcntl, os, struct, sys
+uid = int(sys.argv[2])
+os.setgroups([]); os.setgid(uid); os.setuid(uid)
+fd = os.open("/dev/net/tun", os.O_RDWR)
+try:
+    # TUNSETIFF, IFF_TAP | IFF_NO_PI | IFF_VNET_HDR(firecracker 的打开方式)
+    fcntl.ioctl(fd, 0x400454ca, struct.pack("16sH22x", sys.argv[1].encode(), 0x0002 | 0x1000 | 0x4000))
+except OSError as e:
+    sys.exit(e.errno)
+"""
+
+
+@unittest.skipUnless(_can_netns() and os.path.exists("/dev/net/tun"),
+                     "needs Linux root + iproute2 + /dev/net/tun")
+class LinuxTapOwner(_Base):
+    """真实内核:按 _setup_tap 下发的 argv 在独立 netns 里建 tap,
+    该沙盒的 VMM uid 能 TUNSETIFF 打开,别的 uid 得 EPERM。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.ns = f"sbxtap{uuid.uuid4().hex[:4]}"
+        subprocess.run(["ip", "netns", "add", self.ns], check=True, capture_output=True)
+        self.addCleanup(subprocess.run, ["ip", "netns", "del", self.ns], capture_output=True)
+
+    def _open_as(self, tap: str, uid: int) -> int:
+        return subprocess.run(
+            ["ip", "netns", "exec", self.ns, sys.executable, "-c", _TUN_OPEN, tap, str(uid)],
+            capture_output=True, timeout=10,
+        ).returncode
+
+    def test_only_sandbox_vmm_uid_can_open_its_tap(self) -> None:
+        import errno
+        agent._reserve_tap("sbx-a", IDX)
+        agent._reserve_tap("sbx-b", IDX + 1)
+        argv = _tuntap_argv(IDX, "sbx-a")
+        subprocess.run(["ip", "netns", "exec", self.ns, *argv], check=True, capture_output=True)
+        tap, uid, other = argv[3], agent._runtime_uid("sbx-a"), agent._runtime_uid("sbx-b")
+        owner = subprocess.run(["ip", "netns", "exec", self.ns, "cat", f"/sys/class/net/{tap}/owner"],
+                               check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(owner, str(uid))
+        self.assertEqual(self._open_as(tap, uid), 0)
+        self.assertEqual(self._open_as(tap, other), errno.EPERM)
 
 
 if __name__ == "__main__":

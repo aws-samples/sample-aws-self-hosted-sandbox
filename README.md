@@ -581,7 +581,7 @@ python3 node-agent/vmm_stop_test.py
 python3 node-agent/proxy_response_test.py
 # 期望(Python 3.12)：控制面 139/139 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
 #      + observability 44/44 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20
-#      + tap 隔离 54(非 Linux root 跳过 4) + VMM 停止确认 47/47 + node-agent 反代响应 26/26 PASS
+#      + tap 隔离 58(非 Linux root 跳过 5) + VMM 停止确认 47/47 + node-agent 反代响应 26/26 PASS
 ```
 
 ---

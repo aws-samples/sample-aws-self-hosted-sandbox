@@ -442,7 +442,7 @@ class TeardownRequiresPositiveStop(unittest.TestCase):
             patch.object(agent, "_stop_vmm"),
             patch.object(agent, "_kernel_tap_addrs", return_value=[]),
             patch.object(agent, "_setup_tap_locked",
-                         side_effect=lambda i: (f"fctap{i}", *agent._tap_addresses(i))),
+                         side_effect=lambda i, _uid: (f"fctap{i}", *agent._tap_addresses(i))),
             patch.object(agent, "_persist_runtime_metadata"),
         ]
         self.confirm, self.teardown, self.stop = [p.start() for p in patches[:3]]
