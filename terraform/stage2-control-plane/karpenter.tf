@@ -157,18 +157,27 @@ variable "install_karpenter" {
 variable "karpenter_chart_version" {
   type        = string
   default     = null
-  description = "Karpenter Helm chart 版本,install_karpenter=true 时必须显式传入(没有默认值,防止已有安装被隐式升级;控制器升级不会升级已有 CRD,见下方 karpenter-crd)。须与 phase3 kubernetes_version 兼容:k8s 1.35 需 Karpenter >= 1.9,1.36 需 >= 1.13,1.37 需 >= 1.15;旧的 1.3.3 最高只支持 k8s 1.32。新部署(k8s 1.37)用 1.15.3。https://karpenter.sh/docs/upgrading/compatibility/"
+  description = "Karpenter Helm chart 的精确版本(形如 1.15.3),install_karpenter=true 时必须显式传入;留空/null/范围写法(如 ~> 1.15)都会在 plan 阶段报错。须与 phase3 kubernetes_version 兼容:k8s 1.35 需 Karpenter >= 1.9,1.36 需 >= 1.13,1.37 需 >= 1.15;旧的 1.3.3 最高只支持 k8s 1.32。本变更面向新部署(k8s 1.37 + Karpenter 1.15.3);已有集群不要用它原地升级 Kubernetes/Karpenter。https://karpenter.sh/docs/upgrading/compatibility/"
+  validation {
+    condition     = var.karpenter_chart_version == null || can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.karpenter_chart_version))
+    error_message = "karpenter_chart_version 必须是精确版本,形如 1.15.3(不接受空串、范围或前缀)。"
+  }
 }
 
-# Karpenter CRD 单独用 karpenter-crd chart 安装/升级:helm 只在首次安装时创建 chart 内的 CRD,
-# 控制器 chart 升级不会更新已有 CRD。必须先于控制器 release,且版本与控制器一致。
-# 已有 CRD 来自旧的 karpenter chart 安装时,先让 karpenter-crd 接管(见 docs/deploy.md「Karpenter 升级顺序」):
-#   for crd in nodepools.karpenter.sh nodeclaims.karpenter.sh ec2nodeclasses.karpenter.k8s.aws nodeoverlays.karpenter.sh; do
-#     kubectl label crd $crd app.kubernetes.io/managed-by=Helm --overwrite
-#     kubectl annotate crd $crd meta.helm.sh/release-name=karpenter-crd meta.helm.sh/release-namespace=karpenter --overwrite
-#   done
+variable "retain_karpenter_crds" {
+  type        = bool
+  default     = false
+  description = "install_karpenter=false 时仍把 karpenter-crd release 留在 Terraform 里(不卸载它)。CRD 本身带 helm.sh/resource-policy: keep,即使 release 被卸载也不会被删除;这个开关让关闭 install_karpenter 时 CRD release 与控制器的开关解耦,什么都不动。"
+}
+
+# Karpenter CRD 单独用 karpenter-crd chart 安装:helm 只在首次安装时创建 chart 内的 CRD。
+# 新部署用它管理 CRD,必须先于控制器 release,版本与控制器一致。
+# 所有 CRD 经 post-renderer 加 helm.sh/resource-policy: keep:卸载 release(含 install_karpenter 改为 false、
+# terraform destroy)不会删除 CRD,也就不会连带删除集群里的 NodePool/NodeClaim/EC2NodeClass 对象。
+# (terraform destroy 整个集群时 CRD 随集群一起消失,无需单独清理。)
+# 本变更面向新部署;已有安装请勿用它原地接管/升级(升级指南见后续 issue)。
 resource "helm_release" "karpenter_crd" {
-  count            = var.install_karpenter ? 1 : 0
+  count            = var.install_karpenter || var.retain_karpenter_crds ? 1 : 0
   name             = "karpenter-crd"
   repository       = "oci://public.ecr.aws/karpenter"
   chart            = "karpenter-crd"
@@ -176,10 +185,14 @@ resource "helm_release" "karpenter_crd" {
   namespace        = "karpenter"
   create_namespace = true
 
+  postrender {
+    binary_path = "${path.module}/scripts/helm-postrender-keep-crds.sh"
+  }
+
   lifecycle {
     precondition {
-      condition     = var.karpenter_chart_version != null
-      error_message = "install_karpenter=true 必须显式传入 karpenter_chart_version(没有默认值,避免隐式升级已有安装)。新部署 k8s 1.37 用 1.15.3;已有安装传入当前版本,并按 docs/deploy.md 的 Karpenter 升级顺序升级。"
+      condition     = var.karpenter_chart_version != null && can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.karpenter_chart_version))
+      error_message = "安装 Karpenter(或 retain_karpenter_crds=true)必须显式传入精确的 karpenter_chart_version,形如 1.15.3(不接受空串/范围)。新部署 k8s 1.37 用 1.15.3。"
     }
   }
 }
@@ -197,8 +210,8 @@ resource "helm_release" "karpenter" {
 
   lifecycle {
     precondition {
-      condition     = var.karpenter_chart_version != null
-      error_message = "install_karpenter=true 必须显式传入 karpenter_chart_version。"
+      condition     = var.karpenter_chart_version != null && can(regex("^[0-9]+\\.[0-9]+\\.[0-9]+$", var.karpenter_chart_version))
+      error_message = "install_karpenter=true 必须显式传入精确的 karpenter_chart_version,形如 1.15.3(不接受空串/范围)。"
     }
   }
 

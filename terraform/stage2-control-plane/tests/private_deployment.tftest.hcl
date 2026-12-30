@@ -233,3 +233,158 @@ run "karpenter_crd_installed_before_controller" {
     error_message = "CRD 应由 karpenter-crd chart 管理,控制器 chart 跳过 CRD"
   }
 }
+
+run "reject_blank_karpenter_chart_version" {
+  command = plan
+
+  variables {
+    karpenter_chart_version = ""
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  expect_failures = [var.karpenter_chart_version]
+}
+
+run "reject_range_karpenter_chart_version" {
+  command = plan
+
+  variables {
+    karpenter_chart_version = "~> 1.15"
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  expect_failures = [var.karpenter_chart_version]
+}
+
+run "reject_minor_only_karpenter_chart_version" {
+  command = plan
+
+  variables {
+    karpenter_chart_version = "1.15"
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  expect_failures = [var.karpenter_chart_version]
+}
+
+run "reject_v_prefixed_karpenter_chart_version" {
+  command = plan
+
+  variables {
+    karpenter_chart_version = "v1.15.3"
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  expect_failures = [var.karpenter_chart_version]
+}
+
+# 关闭 install_karpenter 时 CRD 不被卸载:retain_karpenter_crds 让 CRD release 与控制器开关解耦;
+# CRD release 总是带 post-renderer(helm.sh/resource-policy: keep),所以即使被卸载 CRD 也会保留
+run "crds_survive_controller_removal" {
+  command = plan
+
+  variables {
+    install_karpenter     = false
+    retain_karpenter_crds = true
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  assert {
+    condition     = length(helm_release.karpenter) == 0 && length(helm_release.karpenter_crd) == 1
+    error_message = "install_karpenter=false + retain_karpenter_crds=true 应只留 CRD release、不留控制器"
+  }
+}
+
+run "crd_release_uses_keep_postrender" {
+  command = plan
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  assert {
+    condition     = length(helm_release.karpenter_crd[0].postrender) == 1 && endswith(helm_release.karpenter_crd[0].postrender[0].binary_path, "scripts/helm-postrender-keep-crds.sh")
+    error_message = "karpenter-crd release 必须经 helm-postrender-keep-crds.sh 给 CRD 加 helm.sh/resource-policy: keep"
+  }
+}
+
+run "no_karpenter_resources_by_default" {
+  command = plan
+
+  variables {
+    install_karpenter = false
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  assert {
+    condition     = length(helm_release.karpenter) == 0 && length(helm_release.karpenter_crd) == 0
+    error_message = "默认(install_karpenter=false)不应安装 Karpenter 任何组件"
+  }
+}

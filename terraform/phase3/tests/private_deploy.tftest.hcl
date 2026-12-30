@@ -203,7 +203,7 @@ run "reject_both_endpoints_off" {
   expect_failures = [data.aws_partition.deploy_guard]
 }
 
-# kubernetes_version 必须显式传入:未传(null)或格式错误都在 plan 阶段失败,避免已有集群被隐式升级
+# kubernetes_version 必须显式传入:未传(null)或格式错误都在 plan 阶段失败,不接受空串/补丁号/范围写法
 run "reject_missing_kubernetes_version" {
   command = plan
   variables {
@@ -218,6 +218,33 @@ run "reject_malformed_kubernetes_version" {
   variables {
     endpoint_public_access_cidrs = ["203.0.113.1/32"]
     kubernetes_version           = "v1.37"
+  }
+  expect_failures = [var.kubernetes_version]
+}
+
+run "reject_blank_kubernetes_version" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["203.0.113.1/32"]
+    kubernetes_version           = ""
+  }
+  expect_failures = [var.kubernetes_version]
+}
+
+run "reject_patch_or_range_kubernetes_version" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["203.0.113.1/32"]
+    kubernetes_version           = "1.37.1"
+  }
+  expect_failures = [var.kubernetes_version]
+}
+
+run "reject_range_kubernetes_version" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["203.0.113.1/32"]
+    kubernetes_version           = "~> 1.37"
   }
   expect_failures = [var.kubernetes_version]
 }

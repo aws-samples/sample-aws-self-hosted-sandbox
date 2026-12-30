@@ -12,13 +12,16 @@
 #
 # 用法:
 #   terraform init
-#   terraform apply -var='endpoint_public_access_cidrs=["'$(curl -s https://checkip.amazonaws.com)'/32"]'
+#   terraform apply -var=kubernetes_version=1.37 -var=rootfs_s3_uri=s3://<bucket>/rootfs/<arch>/min-rootfs.tar.gz \
+#     -var='endpoint_public_access_cidrs=["'$(curl -s https://checkip.amazonaws.com)'/32"]'
+#   (kubernetes_version 必填、无默认值;新部署用当前 standard support 版本,已有集群不要用本模块原地升级)
 #   aws eks update-kubeconfig --name claude-sbx --region us-east-1
 #   kubectl get nodes
 #
 # 私有部署(无公网 API endpoint、节点无公网 IP、仅 SSM 访问):
-#   terraform apply -var=endpoint_public_access=false -var=nodes_in_private_subnets=true \
-#     -var=enable_nat_gateway=true -var=create_ssm_jump_host=true -var=rootfs_s3_uri=...
+#   terraform apply -var=kubernetes_version=1.37 -var=endpoint_public_access=false \
+#     -var=nodes_in_private_subnets=true -var=enable_nat_gateway=true -var=create_ssm_jump_host=true \
+#     -var=rootfs_s3_uri=s3://<bucket>/rootfs/<arch>/min-rootfs.tar.gz
 #   见 docs/deploy.md「Step 2-P: 私有部署」。
 #
 # 销毁:terraform destroy
@@ -59,10 +62,10 @@ variable "cluster_name" {
 variable "kubernetes_version" {
   type        = string
   default     = null
-  description = "EKS 集群与所有托管节点组的 Kubernetes 版本,必须显式传入(没有默认值,防止已有集群被隐式升级)。新部署用当前 standard support 的版本(撰写时 1.37;查询:aws eks describe-cluster-versions --region us-east-1)。已有集群必须传入它当前运行的版本,并只能逐个小版本升级(如 1.31 -> 1.32 -> ...),不要一次跨多个小版本。Karpenter(stage2,可选)须使用与之兼容的版本,见 karpenter_chart_version。"
+  description = "EKS 集群与所有托管节点组的 Kubernetes 版本(major.minor,形如 1.37),必须显式传入、没有默认值。本变更面向新部署:用当前 standard support 的版本(撰写时 1.37;查询:aws eks describe-cluster-versions --region us-east-1)。已有集群不要用本模块原地升级 Kubernetes(EKS 只能逐个小版本升级,升级指南见后续 issue)。Karpenter(stage2,可选)须使用与之兼容的版本,见 karpenter_chart_version。"
   validation {
-    condition     = var.kubernetes_version != null && can(regex("^1\\.[0-9]+$", var.kubernetes_version))
-    error_message = "必须显式传入 kubernetes_version,形如 1.37:新部署用当前 standard support 版本;已有集群传入它当前运行的版本(不要隐式升级,且只能逐个小版本升级)。"
+    condition     = var.kubernetes_version != null && can(regex("^[0-9]+\\.[0-9]+$", var.kubernetes_version))
+    error_message = "必须显式传入精确的 kubernetes_version(major.minor,形如 1.37,不接受空串/补丁号/范围):本变更面向新部署,用当前 standard support 版本;已有集群不要用它原地升级(只能逐个小版本升级,见后续升级指南 issue)。"
   }
 }
 

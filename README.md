@@ -456,10 +456,10 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 
 上面的快速开始是 POC 拓扑：公网 EKS API endpoint（按 `endpoint_public_access_cidrs` 收窄）、节点在公有子网带公网 IP。
 共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为（`endpoint_public_access_cidrs` 仍须显式传入，
-过宽的网段如 `0.0.0.0/0` 只触发 warning，不拒绝）。phase3 的 Kubernetes 版本现由必填变量 `kubernetes_version` 控制（无默认值，绝不隐式升级已有集群；
-新部署用 1.37，原硬编码的 1.31 在 us-east-1 已不受支持）；已有集群必须传入当前运行的版本，且只能逐个小版本升级，
-本变更不替已有集群完成升级。可选的 Karpenter 现在需要显式 `karpenter_chart_version`，CRD 改由 `karpenter-crd` chart 管理
-（升级顺序见 [docs/deploy.md](docs/deploy.md)）。
+过宽的网段如 `0.0.0.0/0` 只触发 warning，不拒绝）。本变更面向新部署：phase3 的 Kubernetes 版本现由必填变量 `kubernetes_version` 控制（无默认值；新部署用 1.37，
+原硬编码的 1.31 在 us-east-1 已不受支持）。已有集群不要用本变更原地升级 Kubernetes 或 Karpenter，
+原地升级指南由后续 issue 跟踪。可选的 Karpenter 现在需要显式的精确版本 `karpenter_chart_version`，
+CRD 由 `karpenter-crd` chart 管理且卸载时保留（详见 [docs/deploy.md](docs/deploy.md)）。
 
 > ⚠️ 私有部署只用于新建集群：已有集群把 `nodes_in_private_subnets` 改为 true 会替换全部节点组，
 > 运行中的沙盒中断、节点本地数据丢失。

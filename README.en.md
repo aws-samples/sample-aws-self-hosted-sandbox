@@ -217,8 +217,8 @@ MY_IP=$(curl -s https://checkip.amazonaws.com)
 # Choose one:
 NODE_ARCH=arm64; SANDBOX_INSTANCE_TYPE=c6g.metal
 # NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge
-# Required, no default: current standard-support version for new deployments; an existing cluster must
-# pass the version it runs today and upgrade one minor at a time (never an implicit upgrade).
+# Required, no default: the current standard-support version. This change targets new deployments;
+# do not use it to upgrade an existing cluster in place.
 KUBERNETES_VERSION=1.37
 terraform init && terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
@@ -443,11 +443,11 @@ The quick start above is the POC topology: a public EKS API endpoint (narrowed b
 production accounts, phase3 supports a private topology. All new variables default to the old
 behaviour (`endpoint_public_access_cidrs` must still be passed explicitly; an overly wide list such as
 `0.0.0.0/0` only produces a warning, it is not rejected). phase3 now takes the Kubernetes version from
-`kubernetes_version`, which is required and has no default so an existing cluster is never upgraded
-implicitly (new deployments: 1.37; the previously hard-coded 1.31 is no longer supported in us-east-1).
-Existing clusters must pass the version they run today and can only upgrade one minor version at a
-time; this change does not do that for them. Optional Karpenter now needs an explicit
-`karpenter_chart_version` and installs its CRDs through the `karpenter-crd` chart (upgrade order in
+`kubernetes_version`, which is required and has no default (new deployments: 1.37; the previously
+hard-coded 1.31 is no longer supported in us-east-1). This change targets new deployments: do not use
+it to upgrade Kubernetes or Karpenter in place on an existing cluster; an in-place upgrade guide is
+tracked in a follow-up issue. Optional Karpenter now needs an explicit exact `karpenter_chart_version`,
+and its CRDs are managed by the `karpenter-crd` chart and kept on uninstall (see
 [docs/deploy.md](docs/deploy.md)).
 
 > ⚠️ Use the private topology for new clusters only: switching `nodes_in_private_subnets` to true on
