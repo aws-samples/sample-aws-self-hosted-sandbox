@@ -172,9 +172,10 @@ variable "retain_karpenter_crds" {
 
 # Karpenter CRD 单独用 karpenter-crd chart 安装:helm 只在首次安装时创建 chart 内的 CRD。
 # 新部署用它管理 CRD,必须先于控制器 release,版本与控制器一致。
-# 所有 CRD 经 post-renderer 加 helm.sh/resource-policy: keep:卸载 release(含 install_karpenter 改为 false、
-# terraform destroy)不会删除 CRD,也就不会连带删除集群里的 NodePool/NodeClaim/EC2NodeClass 对象。
-# (terraform destroy 整个集群时 CRD 随集群一起消失,无需单独清理。)
+# 通过 chart 自带的 additionalAnnotations 值给每个 CRD 加 helm.sh/resource-policy: keep:卸载 release
+# (含 install_karpenter 改为 false、terraform destroy)不会删除 CRD,也就不会连带删除集群里的
+# NodePool/NodeClaim/EC2NodeClass 对象。(terraform destroy 整个集群时 CRD 随集群一起消失,无需单独清理。)
+# 用 chart 的值而不是 post-renderer,不再自己解析 YAML;tests/karpenter-crd-keep.test.sh 会渲染真实 chart 并逐个 CRD 校验。
 # 本变更面向新部署;已有安装请勿用它原地接管/升级(升级指南见后续 issue)。
 resource "helm_release" "karpenter_crd" {
   count            = var.install_karpenter || var.retain_karpenter_crds ? 1 : 0
@@ -185,9 +186,10 @@ resource "helm_release" "karpenter_crd" {
   namespace        = "karpenter"
   create_namespace = true
 
-  postrender {
-    binary_path = "${path.module}/scripts/helm-postrender-keep-crds.py"
-  }
+  # karpenter-crd chart 的 additionalAnnotations 会渲染进每个 CRD 的 metadata.annotations
+  values = [yamlencode({
+    additionalAnnotations = { "helm.sh/resource-policy" = "keep" }
+  })]
 
   lifecycle {
     precondition {

@@ -319,7 +319,7 @@ run "reject_v_prefixed_karpenter_chart_version" {
 }
 
 # 关闭 install_karpenter 时 CRD 不被卸载:retain_karpenter_crds 让 CRD release 与控制器开关解耦;
-# CRD release 总是带 post-renderer(helm.sh/resource-policy: keep),所以即使被卸载 CRD 也会保留
+# CRD release 总是通过 chart 值给 CRD 加 helm.sh/resource-policy: keep,所以即使被卸载 CRD 也会保留
 run "crds_survive_controller_removal" {
   command = plan
 
@@ -345,7 +345,7 @@ run "crds_survive_controller_removal" {
   }
 }
 
-run "crd_release_uses_keep_postrender" {
+run "crd_release_keeps_crds" {
   command = plan
 
   override_data {
@@ -360,8 +360,12 @@ run "crd_release_uses_keep_postrender" {
   }
 
   assert {
-    condition     = length(helm_release.karpenter_crd[0].postrender) == 1 && endswith(helm_release.karpenter_crd[0].postrender[0].binary_path, "scripts/helm-postrender-keep-crds.py")
-    error_message = "karpenter-crd release 必须经 helm-postrender-keep-crds.py 给 CRD 加 helm.sh/resource-policy: keep"
+    condition = (
+      length(helm_release.karpenter_crd[0].values) == 1 &&
+      yamldecode(helm_release.karpenter_crd[0].values[0]).additionalAnnotations["helm.sh/resource-policy"] == "keep" &&
+      length(helm_release.karpenter_crd[0].postrender) == 0
+    )
+    error_message = "karpenter-crd release 必须经 chart 值 additionalAnnotations 给每个 CRD 加 helm.sh/resource-policy: keep(tests/karpenter-crd-keep.test.sh 校验真实 chart 渲染结果)"
   }
 }
 
