@@ -361,12 +361,12 @@ stage2 里的 `local-exec`（Karpenter NodePool、P2 可观测性）不再使用
   （in-tree 与 AWS Load Balancer Controller 都只会建 internal LB），且 `spec.loadBalancerSourceRanges` 必填、只能是 VPC CIDR
   （省略时 in-tree NLB 会给节点 SG 加 `0.0.0.0/0` 的 NodePort 入站规则），不得用注解覆盖源网段或安全组；
   ALB Ingress（class `alb` 或带 `alb.ingress.kubernetes.io/` 注解）必须 internal、`inbound-cidrs` 只含 VPC CIDR、不得覆盖
-  `security-groups`；`IngressClassParams` 必须 internal 且 `inboundCIDRs` 只含 VPC CIDR。这才是暴露控制；子网标签只是辅助（NAT 拓扑仍有走 IGW 的公有子网，
+  `security-groups` / `security-group-prefix-lists`；`IngressClassParams` 必须 internal 且 `inboundCIDRs` 只含 VPC CIDR。这才是暴露控制；子网标签只是辅助（NAT 拓扑仍有走 IGW 的公有子网，
   控制器仍可能发现它们）。策略只约束之后的 CREATE/UPDATE（正在删除的对象放行，finalizer 可正常移除）：
   启用前已存在的 internet-facing LB 不会被回收，私有部署应从新集群开始，或先删掉存量公网 LB。
   未覆盖 Gateway API、IngressClass 名不是 `alb` 且无 ALB 注解的 Ingress 等其它 LB 来源（本平台不安装 AWS Load Balancer Controller / Gateway API）。
 - 私有模式下**默认不装 ingress-nginx**（即使 `create_ingress_nginx=true`）；确需时传 `-var="private_ingress_nginx=true"`，
-  只建 internal NLB，`loadBalancerSourceRanges` 固定为 VPC CIDR。
+  只建 internal NLB，`loadBalancerSourceRanges` 固定为 VPC CIDR。私有模式下 `expose_control_plane=true` 要求同时开 `private_ingress_nginx=true`，否则 plan 报错。
 - `install_karpenter=true` 时，Karpenter 子网按 phase3 的节点拓扑（上述集群 tag）选择：私有节点 → 私有子网（`internal-elb` 标签），
   否则沿用公有子网。只关闭公网 API、节点仍在公有子网（无 NAT）时不会把 Karpenter 节点放进无出网的私有子网；
   显式 `karpenter_private_subnets=true` 但集群不是私有节点拓扑时 plan 报错。

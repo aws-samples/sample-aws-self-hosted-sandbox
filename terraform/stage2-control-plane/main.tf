@@ -450,7 +450,8 @@ resource "kubernetes_manifest" "internal_lb_only_policy" {
             "'service.beta.kubernetes.io/load-balancer-source-ranges',",
             "'service.beta.kubernetes.io/aws-load-balancer-security-groups',",
             "'service.beta.kubernetes.io/aws-load-balancer-extra-security-groups',",
-            "'service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules'])",
+            "'service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules',",
+            "'service.beta.kubernetes.io/aws-load-balancer-security-group-prefix-lists'])",
           ])
           message = "private deployment: Services must not override load balancer source ranges or security groups via annotations"
         },
@@ -459,6 +460,7 @@ resource "kubernetes_manifest" "internal_lb_only_policy" {
             "variables.deleting || !variables.isALBIngress || (",
             "(!('alb.ingress.kubernetes.io/scheme' in variables.ann) || variables.ann['alb.ingress.kubernetes.io/scheme'] == 'internal') &&",
             "!('alb.ingress.kubernetes.io/security-groups' in variables.ann) &&",
+            "!('alb.ingress.kubernetes.io/security-group-prefix-lists' in variables.ann) &&",
             "'alb.ingress.kubernetes.io/inbound-cidrs' in variables.ann &&",
             "variables.ann['alb.ingress.kubernetes.io/inbound-cidrs'].split(',').all(c, c.trim() in variables.allowed))",
           ])
@@ -1620,6 +1622,13 @@ variable "expose_control_plane" {
 
 resource "kubernetes_ingress_v1" "control_plane" {
   count = var.expose_control_plane ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = !local.private_deployment || (var.create_ingress_nginx && var.private_ingress_nginx)
+      error_message = "私有部署下默认不装 ingress-nginx;expose_control_plane=true 需要同时设 private_ingress_nginx=true(且 create_ingress_nginx=true,只会建 internal NLB),或改用 kubectl port-forward。"
+    }
+  }
 
   metadata {
     name      = "sandbox-control-plane"

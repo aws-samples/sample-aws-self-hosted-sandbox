@@ -170,3 +170,24 @@ run "reject_karpenter_private_without_private_nodes" {
 
   expect_failures = [null_resource.karpenter_nodepools]
 }
+
+run "reject_expose_control_plane_without_private_nginx" {
+  command = plan
+
+  variables {
+    expose_control_plane = true
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = { "sandbox.memorion.ai/node-subnets" = "private" }
+      vpc_config            = [{ endpoint_public_access = false, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  expect_failures = [kubernetes_ingress_v1.control_plane]
+}
