@@ -22,10 +22,12 @@ JAILER_EXEC_NAME="${FC_BIN##*/}"
 CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
 STOP_WAIT_S="${STOP_WAIT_S:-15}"
 # helper 与 node-agent 之间的契约版本 / 能力(Continuum combined review Medium 2):
-# node-agent 只在 check 报告 contract>=2 且含 strict-stop 时才就绪、接受新 VM、调用 stop。
 #   strict-stop:status 的 stopped=true 必须同时满足 inactive/failed、MainPID=0、cgroup 已证明为空
 #                (并返回 cgroup_empty/active_state/pid 证据字段);stop 只在同样的证明之后删除 jail。
-# 旧 helper(#47 及更早)的 check 不带这些字段,因此会被识别为不兼容。
+# 契约不只靠 check 的自报(node-agent 的缓存可能跨过 helper 回滚),还绑定在旧 helper 会在任何改动前
+# 拒绝的调用形式上:node-agent 只调用 `stop-strict`(旧 helper:usage 错误),`start` 总带
+# `--contract N`(旧 helper:unknown start argument)。`contract` 只报契约、不检查 Firecracker,
+# 所以 Firecracker/jailer 损坏或过旧时 stop/destroy 仍可用。
 HELPER_CONTRACT=2
 HELPER_CAPABILITIES='["strict-stop"]'
 
@@ -206,6 +208,7 @@ start_vmm() {
   local jailed="1"
   local bind_dirs=()
   local bind_aliases=()
+  local contract="0"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --id) sid="${2:-}"; shift 2 ;;
@@ -216,9 +219,13 @@ start_vmm() {
       --jailer) jailed="${2:-}"; shift 2 ;;
       --bind-dir) bind_dirs+=("${2:-}"); shift 2 ;;
       --bind-alias) bind_aliases+=("${2:-}"); shift 2 ;;
+      --contract) contract="${2:-}"; shift 2 ;;
       *) die "unknown start argument: $1" ;;
     esac
   done
+  # 调用方要求的契约高于本 helper:在任何改动之前拒绝。
+  [[ "$contract" =~ ^[0-9]+$ ]] && (( 10#$contract <= HELPER_CONTRACT )) \
+    || die "helper contract $HELPER_CONTRACT does not satisfy requested contract ${contract:-?}"
 
   valid_id "$sid" || die "invalid sandbox id"
   [[ "$socket_name" == "api.sock" || "$socket_name" == "api-resume.sock" ]] \
@@ -428,11 +435,14 @@ case "${1:-}" in
     printf '{"ok":true,"firecracker_version":"%s","contract":%s,"capabilities":%s}\n' \
       "$(binary_version "$FC_BIN")" "$HELPER_CONTRACT" "$HELPER_CAPABILITIES"
     ;;
+  contract)
+    printf '{"contract":%s,"capabilities":%s}\n' "$HELPER_CONTRACT" "$HELPER_CAPABILITIES"
+    ;;
   start)
     shift
     start_vmm "$@"
     ;;
-  stop)
+  stop|stop-strict)
     shift
     [[ "${1:-}" == "--id" ]] || die "stop requires --id"
     stop_vmm "${2:-}"
@@ -447,6 +457,6 @@ case "${1:-}" in
     run_jailer "$@"
     ;;
   *)
-    die "usage: $0 {check|start|stop|status|run-jailer} ..."
+    die "usage: $0 {check|contract|start|stop|stop-strict|status|run-jailer} ..."
     ;;
 esac

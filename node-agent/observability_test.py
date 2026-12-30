@@ -1251,7 +1251,7 @@ class TestNodeAgentObservability(unittest.TestCase):
         )
         host_control.assert_called_once_with(
             self.main.HOST_VMM_CTL,
-            ["stop", "--id", sandbox_id],
+            ["stop-strict", "--id", sandbox_id],
             timeout=30,
         )
         teardown_tap.assert_called_once_with("fctap41")

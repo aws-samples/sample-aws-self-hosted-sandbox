@@ -77,9 +77,14 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     （仍有后代进程也报 `stopped=true`），其 `stop` 也只看 `is-active` 就删 jail。因此新 node-agent 要求
     helper `check` 报告 `"contract": 2`（或更高）且 `capabilities` 含 `"strict-stop"`，否则不就绪
     （`/readyz` 的 `checks.host_helper_strict_stop=false`）、心跳以 `draining=true` 发布、拒绝启动/恢复 VMM、
-    **也不调用旧 helper 的 `stop`**（destroy/suspend 返回 409 `vmm_stop_unconfirmed` 并保留所有文件，滚动宿主后重试；
-    这也包括 Spot 回收时的挂起疏散，所以新 node-agent 绝不能先于 helper 落到节点上）；
-    并且逐项校验 `status` 的停止证据（`stopped=true`、`cgroup_empty=true`、`active=false`、
+    **也不会让旧 helper 执行 `stop`**：node-agent 只调用 `stop-strict`，`start` 总带 `--contract 2`，旧 helper
+    不认识它们，会在任何改动之前报错退出（即使 node-agent 缓存的能力检查跨过了 helper 回滚也一样）。
+    结果是 destroy/suspend 返回 409 `vmm_stop_unconfirmed` 并保留所有文件，滚动宿主后重试；suspend 会在暂停 guest
+    之前先用 `sbx-vmm-runtime contract` 预检，旧 helper 上不会把 guest 留在暂停态（预检成功结果缓存 60s，helper 在此窗口内回滚时
+    仍可能先暂停 guest 再返回 409）。这也包括 Spot 回收时的挂起疏散，
+    所以新 node-agent 绝不能先于 helper 落到节点上。`contract` 和 `stop-strict` 不检查 Firecracker/jailer，
+    所以 Firecracker 过旧或损坏（但 helper 是新版）时 destroy/stop 仍可用。
+    node-agent 还逐项校验 `status` 的停止证据（`stopped=true`、`cgroup_empty=true`、`active=false`、
     `active_state` 为 `inactive`/`failed`、`pid=0`），不再只看 `stopped`。
     升级 node-agent 前，在**每一台 sandbox 节点和 recovery 节点**上确认 helper 契约（任何一台不符都先替换该节点）：
 
@@ -88,6 +93,8 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
       --parameters 'commands=["sudo /usr/local/sbin/sbx-vmm-runtime check"]'
     # 期望（版本号可更高）：{"ok":true,"firecracker_version":"1.16.1","contract":2,"capabilities":["strict-stop"]}
     # 输出里没有 contract / strict-stop 即旧 helper：替换/疏散该节点，不要在它上面运行新 node-agent。
+    # 不依赖 Firecracker 的契约查询：sudo /usr/local/sbin/sbx-vmm-runtime contract
+    #   期望：{"contract":2,"capabilities":["strict-stop"]}（旧 helper 报 usage 错误）
     ```
 
     升级后再确认每个 node-agent 的 `/readyz` 返回 200 且 `checks.host_helper_strict_stop` 为 `true`。
@@ -486,7 +493,7 @@ legacy(systemd 之前)遗留的 Firecracker 子进程,扫不了也算未确认�
 非 CRD 模式下,DELETE 清理因其它错误拿不到确认(如钉住的节点连不上)时返回 503 `sandbox cleanup is not confirmed; retry later`,沙盒与记录原样保留,稍后重试 DELETE。
 **升级顺序**:先升级宿主上的 `sbx-vmm-runtime`(新增 `stopped` / `cgroup_empty` 字段,`check` 报告 `contract: 2` 与
 `strict-stop` 能力),再升级 node-agent;反过来 node-agent 读不到完整的停止证据会把所有 destroy 当作未确认(409),
-且不会调用缺 `strict-stop` 的旧 helper 的 `stop`。sandbox 与 recovery 节点都要按上文「首次从旧 Pod-cgroup 版本升级」一条核对 helper 契约。state 卷移交(recovery unmount)时,本节点内存中的预留与隔离状态一并清空,隔离标记随卷走,目标节点 mount 后重建。state 卷同卷重入 mount 幂等(迁回重试时已 resume 的沙盒不再阻塞)。
+旧 helper 会拒绝 node-agent 使用的 `stop-strict` / `start --contract`,不会执行它只看 `is-active` 的 `stop`。sandbox 与 recovery 节点都要按上文「首次从旧 Pod-cgroup 版本升级」一条核对 helper 契约。state 卷移交(recovery unmount)时,本节点内存中的预留与隔离状态一并清空,隔离标记随卷走,目标节点 mount 后重建。state 卷同卷重入 mount 幂等(迁回重试时已 resume 的沙盒不再阻塞)。
 入站反代与 WebSocket 隧道用 `SO_BINDTODEVICE` 绑定沙盒自己的 tap;SSH 兜底(exec 与 JuiceFS suspend flush)经
 `ProxyCommand=guest_relay.py` 走同样的设备绑定连接,不按 IP 路由。
 

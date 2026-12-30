@@ -307,8 +307,8 @@ def _firecracker_compatible() -> bool:
 
 
 def _require_compatible_firecracker() -> None:
-    """启动/恢复 VMM 前的准入:不兼容宿主上拒绝新工作负载。destroy/stop 不受 Firecracker 版本影响,
-    但缺 strict-stop 的旧 helper 不会被调用 stop(见 _require_strict_stop_helper)。"""
+    """启动/恢复 VMM 前的准入:不兼容宿主上拒绝新工作负载;destroy/stop 不受 Firecracker 版本影响。
+    这里的结果有缓存,真正的门槛绑定在调用形式上(start 带 --contract,stop 用 stop-strict)。"""
     if not _firecracker_compatible():
         if not _host_helper_compatible():
             raise RuntimeError(
@@ -322,13 +322,28 @@ def _require_compatible_firecracker() -> None:
         )
 
 
-def _require_strict_stop_helper() -> None:
-    """调用宿主 stop 前的门槛:旧 helper 的 stop 只看 is-active 就删 jail,可能删掉仍有
-    后代进程的 VMM 的文件,所以不调用它(停止未确认 → 调用方隔离 / 类型化 409)。"""
-    if not _host_helper_compatible():
-        raise RuntimeError(
-            f"host helper {HOST_VMM_CTL} lacks strict-stop; refusing to call stop"
-        )
+# 旧 helper 的 stop 只看 is-active 就删 jail,可能删掉仍有后代进程的 VMM 的文件。node-agent 只调用
+# stop-strict:旧 helper 不认识这个动作,在任何改动之前以 usage 错误退出(停止未确认 → 隔离 / 409)。
+# 不依赖缓存的能力检查,helper 回滚后也不会把 stop 发给旧 helper。
+HOST_STRICT_STOP_VERB = "stop-strict"
+_STRICT_STOP_CACHE: dict[str, float] = {"ok_until": 0.0}
+
+
+def _host_strict_stop_available() -> bool:
+    """suspend 等会先改动 guest 的操作的预检:helper `contract` 是否声明 strict-stop
+    (不检查 Firecracker/jailer,launch 健康与 stop 能力分开;成功结果缓存 60s,
+    最终门槛仍是 stop-strict 本身)。非 host-systemd 模式不经 helper。"""
+    if VMM_LAUNCH_MODE != "host-systemd":
+        return True
+    if time.monotonic() < _STRICT_STOP_CACHE["ok_until"]:
+        return True
+    try:
+        ok = _host_helper_strict_stop(_host_control(HOST_VMM_CTL, ["contract"], timeout=3))
+    except Exception:
+        ok = False
+    if ok:
+        _STRICT_STOP_CACHE["ok_until"] = time.monotonic() + 60
+    return ok
 
 
 def _status_proves_stopped(status: dict) -> bool:
@@ -1669,6 +1684,8 @@ def _launch_vmm(
             "--uid", str(uid),
             "--gid", str(uid),
             "--jailer", "1" if VMM_USE_JAILER else "0",
+            # 旧 helper 遇到未知参数在任何改动前退出:缓存的能力检查跨过 helper 回滚也不会误启动。
+            "--contract", str(HOST_HELPER_MIN_CONTRACT),
         ]
         for path in _runtime_bind_dirs(sid, bind_dirs):
             args.extend(["--bind-dir", path])
@@ -1786,13 +1803,11 @@ def _stop_vmm_best_effort(sandbox_id: str, vm: dict) -> None:
 
 def _stop_vmm(sandbox_id: str, vm: dict) -> None:
     """Stop a host-owned service or the legacy child process."""
-    if vm.get("runtime_unit"):
-        _require_strict_stop_helper()   # 先过门槛:拒绝 stop 时 VMM 可能仍在跑,不释放 vCPU 记账
     _release_vcpus(sandbox_id)
     if vm.get("runtime_unit"):
         _host_control(
             HOST_VMM_CTL,
-            ["stop", "--id", _validated_vmm_id(sandbox_id)],
+            [HOST_STRICT_STOP_VERB, "--id", _validated_vmm_id(sandbox_id)],
             timeout=30,
         )
         return
@@ -1804,10 +1819,9 @@ def _stop_vmm(sandbox_id: str, vm: dict) -> None:
         return
     runtime = _runtime_status(sandbox_id)
     if runtime.get("active") or runtime.get("stopped") is False:  # 含 deactivating / cgroup 未空
-        _require_strict_stop_helper()
         _host_control(
             HOST_VMM_CTL,
-            ["stop", "--id", _validated_vmm_id(sandbox_id)],
+            [HOST_STRICT_STOP_VERB, "--id", _validated_vmm_id(sandbox_id)],
             timeout=30,
         )
 
@@ -3115,6 +3129,12 @@ def op_suspend(body: dict) -> dict:
 
     _vmm_writable_dir(sid, snap_dir)
     sock = vm["sock"]
+    # 预检:helper 不支持 strict-stop 时,pause / 打快照之后也停不掉 VMM(stop-strict 会被拒绝),
+    # 只会把 guest 留在暂停态再返回 409。在改动 guest 之前就拒绝;"只差停止"的重试不受影响。
+    if (vm.get("suspend_pending_stop") != snap_dir and vm.get("runtime_unit")
+            and not _host_strict_stop_available()):
+        log_event("error", "suspend_helper_lacks_strict_stop", sandbox_id=sid)
+        raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
 
     # 方案 B：JuiceFS 模式下，暂停前先 flush 脏页到 S3
     # writeback 缓存里的脏页只有 flush 后才安全。
