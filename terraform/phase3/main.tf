@@ -10,21 +10,30 @@
 #
 # ⚠️ 计费:EKS 控制平面 + 沙盒节点按小时计费。用完务必 destroy。
 #
-# 用法:
+# 用法(新部署;变量值先在 shell 里设好,apply 与 destroy 必须传同一组变量):
+#   ROOTFS_S3_URI="s3://<bucket>/rootfs/<arch>/min-rootfs.tar.gz"   # 见 docs/deploy.md Step 1.5
+#   MY_CIDR="$(curl -s https://checkip.amazonaws.com)/32"
 #   terraform init
-#   terraform apply -var=kubernetes_version=1.37 -var=rootfs_s3_uri=s3://<bucket>/rootfs/<arch>/min-rootfs.tar.gz \
-#     -var='endpoint_public_access_cidrs=["'$(curl -s https://checkip.amazonaws.com)'/32"]'
-#   (kubernetes_version 必填、无默认值;新部署用当前 standard support 版本,已有集群不要用本模块原地升级)
+#   terraform apply \
+#     -var="kubernetes_version=1.37" -var="rootfs_s3_uri=${ROOTFS_S3_URI}" \
+#     -var="endpoint_public_access_cidrs=[\"${MY_CIDR}\"]"
 #   aws eks update-kubeconfig --name claude-sbx --region us-east-1
 #   kubectl get nodes
+#   (kubernetes_version 必填、无默认值;新部署用当前 standard support 版本,已有集群不要用本模块原地升级)
 #
 # 私有部署(无公网 API endpoint、节点无公网 IP、仅 SSM 访问):
-#   terraform apply -var=kubernetes_version=1.37 -var=endpoint_public_access=false \
-#     -var=nodes_in_private_subnets=true -var=enable_nat_gateway=true -var=create_ssm_jump_host=true \
-#     -var=rootfs_s3_uri=s3://<bucket>/rootfs/<arch>/min-rootfs.tar.gz
+#   terraform apply \
+#     -var="kubernetes_version=1.37" -var="rootfs_s3_uri=${ROOTFS_S3_URI}" \
+#     -var="endpoint_public_access=false" -var="nodes_in_private_subnets=true" \
+#     -var="enable_nat_gateway=true" -var="create_ssm_jump_host=true"
 #   见 docs/deploy.md「Step 2-P: 私有部署」。
 #
-# 销毁:terraform destroy
+# 销毁:传与 apply 相同的变量(其余部署变量如 node_arch、sandbox_instance_type 也要与 apply 一致)
+#   terraform destroy \
+#     -var="kubernetes_version=1.37" -var="rootfs_s3_uri=${ROOTFS_S3_URI}" \
+#     -var="endpoint_public_access_cidrs=[\"${MY_CIDR}\"]"
+#   私有部署:把最后一行换成 apply 时的 -var="endpoint_public_access=false" -var="nodes_in_private_subnets=true" \
+#     -var="enable_nat_gateway=true" -var="create_ssm_jump_host=true"
 
 terraform {
   required_version = ">= 1.5"

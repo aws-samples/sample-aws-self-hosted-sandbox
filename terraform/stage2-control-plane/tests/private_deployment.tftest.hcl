@@ -360,8 +360,8 @@ run "crd_release_uses_keep_postrender" {
   }
 
   assert {
-    condition     = length(helm_release.karpenter_crd[0].postrender) == 1 && endswith(helm_release.karpenter_crd[0].postrender[0].binary_path, "scripts/helm-postrender-keep-crds.sh")
-    error_message = "karpenter-crd release 必须经 helm-postrender-keep-crds.sh 给 CRD 加 helm.sh/resource-policy: keep"
+    condition     = length(helm_release.karpenter_crd[0].postrender) == 1 && endswith(helm_release.karpenter_crd[0].postrender[0].binary_path, "scripts/helm-postrender-keep-crds.py")
+    error_message = "karpenter-crd release 必须经 helm-postrender-keep-crds.py 给 CRD 加 helm.sh/resource-policy: keep"
   }
 }
 

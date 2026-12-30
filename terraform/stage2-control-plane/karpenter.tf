@@ -186,7 +186,7 @@ resource "helm_release" "karpenter_crd" {
   create_namespace = true
 
   postrender {
-    binary_path = "${path.module}/scripts/helm-postrender-keep-crds.sh"
+    binary_path = "${path.module}/scripts/helm-postrender-keep-crds.py"
   }
 
   lifecycle {

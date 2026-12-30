@@ -310,7 +310,8 @@ EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery st
 > 空串/范围写法会在 plan 阶段报错）。k8s 1.37 需要 Karpenter ≥ 1.15（兼容矩阵：1.35 需 ≥ 1.9，1.36 需 ≥ 1.13；旧的 1.3.3 最高只支持 k8s 1.32）。
 > CRD 由独立的 `karpenter-crd` chart（同版本）先于控制器安装，控制器 `skip_crds`；这些 CRD 经 post-renderer 带上
 > `helm.sh/resource-policy: keep`，所以卸载 release（含把 `install_karpenter` 改回 `false`）**不会**删除 CRD 及其对象；
-> 想让 CRD release 继续留在 Terraform 里可设 `retain_karpenter_crds=true`。控制器策略补了新版需要的只读权限
+> 想让 CRD release 继续留在 Terraform 里可设 `retain_karpenter_crds=true`。post-renderer（`scripts/helm-postrender-keep-crds.py`）
+> 只依赖执行 Terraform 的机器上有 `python3`，无法确定地加上 keep 注解时会让 apply 失败，而不是装出一个没有保护的 CRD。控制器策略补了新版需要的只读权限
 > （`ec2:DescribeCapacityReservations`、`ec2:DescribeInstanceStatus`、`iam:ListInstanceProfiles`）。
 
 | 变量（phase3） | 默认 | 私有部署 | 说明 |
