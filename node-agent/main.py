@@ -249,6 +249,24 @@ def _version_at_least(actual, minimum: str) -> bool:
 
 
 _FC_COMPAT_CACHE: dict[str, float] = {"ok_until": 0.0}
+# 宿主 helper(sbx-vmm-runtime)契约:check 必须报告 contract >= 此值且含 strict-stop。
+# #47 及更早的 helper 也能通过 Firecracker 版本检查,但它们的 stopped=true 不证明 cgroup 为空,
+# stop 也只看 is-active 就删 jail(combined review Medium 2)。
+HOST_HELPER_MIN_CONTRACT = 2
+HOST_HELPER_REQUIRED_CAPS = frozenset({"strict-stop"})
+_HELPER_CAPS_CACHE: dict[str, float] = {"ok_until": 0.0}
+
+
+def _host_helper_strict_stop(check: dict) -> bool:
+    """helper check 输出是否声明了严格停止契约(类型严格:bool 不算整数)。"""
+    contract = check.get("contract")
+    caps = check.get("capabilities")
+    return (
+        isinstance(contract, int) and not isinstance(contract, bool)
+        and contract >= HOST_HELPER_MIN_CONTRACT
+        and isinstance(caps, list)
+        and HOST_HELPER_REQUIRED_CAPS.issubset(c for c in caps if isinstance(c, str))
+    )
 
 
 def _firecracker_version() -> str:
@@ -261,8 +279,25 @@ def _firecracker_version() -> str:
     return _local_firecracker_version()
 
 
+def _host_helper_compatible() -> bool:
+    """host-systemd 下宿主 helper 是否满足严格停止契约(成功结果缓存 60s);subprocess 模式不用 helper。"""
+    if VMM_LAUNCH_MODE != "host-systemd":
+        return True
+    if time.monotonic() < _HELPER_CAPS_CACHE["ok_until"]:
+        return True
+    try:
+        ok = _host_helper_strict_stop(_host_control(HOST_VMM_CTL, ["check"], timeout=3))
+    except Exception:
+        ok = False
+    if ok:
+        _HELPER_CAPS_CACHE["ok_until"] = time.monotonic() + 60
+    return ok
+
+
 def _firecracker_compatible() -> bool:
-    """宿主 Firecracker 是否满足 FC_MIN_VERSION(成功结果缓存 60s)。"""
+    """宿主 Firecracker 是否满足 FC_MIN_VERSION 且 helper 满足严格停止契约(成功结果缓存 60s)。"""
+    if not _host_helper_compatible():
+        return False
     if time.monotonic() < _FC_COMPAT_CACHE["ok_until"]:
         return True
     ok = _version_at_least(_firecracker_version(), FC_MIN_VERSION)
@@ -272,12 +307,42 @@ def _firecracker_compatible() -> bool:
 
 
 def _require_compatible_firecracker() -> None:
-    """启动/恢复 VMM 前的准入:不兼容宿主上拒绝新工作负载;destroy/stop 不受影响。"""
+    """启动/恢复 VMM 前的准入:不兼容宿主上拒绝新工作负载。destroy/stop 不受 Firecracker 版本影响,
+    但缺 strict-stop 的旧 helper 不会被调用 stop(见 _require_strict_stop_helper)。"""
     if not _firecracker_compatible():
+        if not _host_helper_compatible():
+            raise RuntimeError(
+                f"host helper {HOST_VMM_CTL} does not report contract "
+                f">= {HOST_HELPER_MIN_CONTRACT} with strict-stop; "
+                "roll the host runtime before scheduling VMs on this node"
+            )
         raise RuntimeError(
             f"host Firecracker is older than v{FC_MIN_VERSION} or unverified; "
             "roll the host runtime before scheduling VMs on this node"
         )
+
+
+def _require_strict_stop_helper() -> None:
+    """调用宿主 stop 前的门槛:旧 helper 的 stop 只看 is-active 就删 jail,可能删掉仍有
+    后代进程的 VMM 的文件,所以不调用它(停止未确认 → 调用方隔离 / 类型化 409)。"""
+    if not _host_helper_compatible():
+        raise RuntimeError(
+            f"host helper {HOST_VMM_CTL} lacks strict-stop; refusing to call stop"
+        )
+
+
+def _status_proves_stopped(status: dict) -> bool:
+    """helper status 是否给出完整的停止证明,而不只是 stopped=true:
+    unit inactive/failed、active=false、MainPID 明确为 0、cgroup_empty=true。
+    旧 helper(无 cgroup_empty / active_state)一律不算。"""
+    pid = status.get("pid")
+    return (
+        status.get("stopped") is True
+        and status.get("cgroup_empty") is True
+        and status.get("active") is False
+        and status.get("active_state") in ("inactive", "failed")
+        and isinstance(pid, int) and not isinstance(pid, bool) and pid == 0
+    )
 
 
 def _local_firecracker_version() -> str:
@@ -945,7 +1010,8 @@ def _confirm_vmm_stopped(sid: str, timeout: float = 5.0,
                          pids: tuple[int, ...] = ()) -> bool:
     """确认 sid 没有存活的 VMM,必须是"明确已停",任何不明状态都当未确认:
       · host-systemd:unit 必须明确 stopped(inactive/failed、MainPID=0、cgroup 为空,
-        由 sbx-vmm-runtime status 判定;deactivating / 状态读不到 / 缺 stopped 字段都算未确认);
+        由 sbx-vmm-runtime status 判定,并逐项校验证据字段,见 _status_proves_stopped;
+        deactivating / 状态读不到 / 缺 stopped 或 cgroup_empty 字段(旧 helper)都算未确认);
       · 两种模式都还要确认没有遗留的 legacy 子进程:按 api socket 扫 /proc(扫不了 = 未确认),
         并检查已知 pid(pids)。
     """
@@ -956,7 +1022,7 @@ def _confirm_vmm_stopped(sid: str, timeout: float = 5.0,
         try:
             stopped = True
             if VMM_LAUNCH_MODE == "host-systemd":
-                stopped = _runtime_status(sid, strict=True).get("stopped") is True
+                stopped = _status_proves_stopped(_runtime_status(sid, strict=True))
             if stopped:
                 if not _proc_scannable():
                     stopped = False
@@ -1720,6 +1786,8 @@ def _stop_vmm_best_effort(sandbox_id: str, vm: dict) -> None:
 
 def _stop_vmm(sandbox_id: str, vm: dict) -> None:
     """Stop a host-owned service or the legacy child process."""
+    if vm.get("runtime_unit"):
+        _require_strict_stop_helper()   # 先过门槛:拒绝 stop 时 VMM 可能仍在跑,不释放 vCPU 记账
     _release_vcpus(sandbox_id)
     if vm.get("runtime_unit"):
         _host_control(
@@ -1736,6 +1804,7 @@ def _stop_vmm(sandbox_id: str, vm: dict) -> None:
         return
     runtime = _runtime_status(sandbox_id)
     if runtime.get("active") or runtime.get("stopped") is False:  # 含 deactivating / cgroup 未空
+        _require_strict_stop_helper()
         _host_control(
             HOST_VMM_CTL,
             ["stop", "--id", _validated_vmm_id(sandbox_id)],
@@ -2645,7 +2714,7 @@ def _op_destroy_locked(sid: str) -> dict:
         except Exception as exc:
             raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE) from exc
         # 只有"明确已停"才可以跳过 stop:deactivating / 状态不明 / cgroup 非空都要再发一次 stop。
-        if runtime.get("stopped") is not True:
+        if not _status_proves_stopped(runtime):
             metadata = _load_runtime_metadata(sid)
             vm = {
                 "state": "running",
@@ -4093,9 +4162,14 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
                 checks["host_runtime"] = bool(host_runtime.get("ok"))
                 checks["firecracker_version"] = str(
                     host_runtime.get("firecracker_version", ""))
+                checks["host_helper_contract"] = host_runtime.get("contract")
+                # #47 及更早的 helper 能通过版本检查但不证明 cgroup 为空 → 不就绪。
+                checks["host_helper_strict_stop"] = _host_helper_strict_stop(host_runtime)
             except Exception:
                 checks["host_runtime"] = False
+                checks["host_helper_strict_stop"] = False
         else:
+            checks["host_helper_strict_stop"] = True
             checks["host_nsenter"] = True
             checks["host_runtime"] = not VMM_USE_JAILER
             checks["firecracker_version"] = (
@@ -4122,6 +4196,7 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
             checks["firecracker"],
             checks["host_nsenter"],
             checks["host_runtime"],
+            checks["host_helper_strict_stop"],
             checks["firecracker_version_ok"],
             checks["node_agent_auth"],
             checks["state_path"],
@@ -4514,7 +4589,8 @@ def _heartbeat_once() -> None:
         ":vol": {"S": state_volume_id},
         ":role": {"S": _effective_recovery_role(configured_role)},
         ":recovery_group": {"S": recovery_group},
-        # 不兼容的 Firecracker(< FC_MIN_VERSION)按 draining 发布,控制面不再往这里放置。
+        # 不兼容的 Firecracker(< FC_MIN_VERSION)或缺 strict-stop 的旧 helper 按 draining 发布,
+        # 控制面不再往这里放置。
         ":draining": {"BOOL": draining or not _firecracker_compatible()},
         ":phase": {"S": reclaim_phase},
         ":session": {"S": reclaim_session_id},

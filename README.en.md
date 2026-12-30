@@ -130,7 +130,10 @@ The current implementation also has two important boundaries:
   node-agent also requires Firecracker ≥ `v1.16.0` (resume depends on `vsock_override`): when
   upgrading an existing deployment, roll the hosts first (new Firecracker and new `sbx-vmm-runtime`),
   or the new node-agent will not become ready, will refuse to start or resume VMMs, and will report itself
-  as draining. Before upgrading, also drain or recreate sandboxes that were claimed from the warm pool or
+  as draining. The host helper's `check` must also report `contract` ≥ 2 with the `strict-stop` capability,
+  so upgrading Firecracker alone is not enough. With an older helper, in addition to the above, node-agent
+  will not call its `stop` (destroy/suspend return 409 `vmm_stop_unconfirmed` and keep all files).
+  Before upgrading, also drain or recreate sandboxes that were claimed from the warm pool or
   whose vsock setup failed at creation; they cannot be resumed after the upgrade (see item 14 of the notes
   in [docs/deploy.md](docs/deploy.md)).
 - Same-AZ recovery now includes EBS takeover, OD standby restore, repatriation to an empty Spot node,

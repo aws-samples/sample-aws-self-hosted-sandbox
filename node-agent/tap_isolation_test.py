@@ -30,6 +30,9 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 _HERE = Path(__file__).resolve().parent
+# helper status 的完整停止证明(Continuum combined review Medium 2):只有 stopped=true 不够。
+STOPPED_PROOF = {"active": False, "stopped": True, "cgroup_empty": True,
+                 "active_state": "inactive", "pid": 0}
 sys.path.insert(0, str(_HERE))
 _TMP = tempfile.TemporaryDirectory()
 os.environ.update({"SBX_BASE": _TMP.name})
@@ -839,7 +842,7 @@ class HandoffAndCleanup(_Base):
 
     def test_confirm_vmm_stopped(self) -> None:
         with patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"):
-            with patch.object(agent, "_runtime_status", return_value={"active": False, "stopped": True}):
+            with patch.object(agent, "_runtime_status", return_value=dict(STOPPED_PROOF)):
                 self.assertTrue(agent._confirm_vmm_stopped("x", timeout=0))
             with patch.object(agent, "_runtime_status", return_value={"active": False}):  # 无明确 stopped
                 self.assertFalse(agent._confirm_vmm_stopped("x", timeout=0))

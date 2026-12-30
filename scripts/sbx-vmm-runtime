@@ -21,6 +21,13 @@ VMM_SLICE_MEMORY_MAX="${VMM_SLICE_MEMORY_MAX:-88%}"
 JAILER_EXEC_NAME="${FC_BIN##*/}"
 CGROUP_ROOT="${CGROUP_ROOT:-/sys/fs/cgroup}"
 STOP_WAIT_S="${STOP_WAIT_S:-15}"
+# helper 与 node-agent 之间的契约版本 / 能力(Continuum combined review Medium 2):
+# node-agent 只在 check 报告 contract>=2 且含 strict-stop 时才就绪、接受新 VM、调用 stop。
+#   strict-stop:status 的 stopped=true 必须同时满足 inactive/failed、MainPID=0、cgroup 已证明为空
+#                (并返回 cgroup_empty/active_state/pid 证据字段);stop 只在同样的证明之后删除 jail。
+# 旧 helper(#47 及更早)的 check 不带这些字段,因此会被识别为不兼容。
+HELPER_CONTRACT=2
+HELPER_CAPABILITIES='["strict-stop"]'
 
 die() {
   echo "sbx-vmm-runtime: $*" >&2
@@ -418,7 +425,8 @@ status_vmm() {
 case "${1:-}" in
   check)
     check_runtime
-    printf '{"ok":true,"firecracker_version":"%s"}\n' "$(binary_version "$FC_BIN")"
+    printf '{"ok":true,"firecracker_version":"%s","contract":%s,"capabilities":%s}\n' \
+      "$(binary_version "$FC_BIN")" "$HELPER_CONTRACT" "$HELPER_CAPABILITIES"
     ;;
   start)
     shift

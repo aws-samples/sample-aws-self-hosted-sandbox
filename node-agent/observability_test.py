@@ -17,6 +17,9 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
+# helper status 的完整停止证明(Continuum combined review Medium 2):只有 stopped=true 不够。
+STOPPED_PROOF = {"active": False, "stopped": True, "cgroup_empty": True,
+                 "active_state": "inactive", "pid": 0}
 sys.path.insert(0, str(HERE))
 
 
@@ -231,8 +234,10 @@ class TestNodeAgentObservability(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(
             json.loads(completed.stdout),
-            {"ok": True, "firecracker_version": "1.16.1"},
+            {"ok": True, "firecracker_version": "1.16.1",
+             "contract": 2, "capabilities": ["strict-stop"]},
         )
+        self.assertTrue(self.main._host_helper_strict_stop(json.loads(completed.stdout)))
 
     def test_readiness_requires_firecracker_with_vsock_override(self):
         self.main._HEARTBEAT_LAST_SUCCESS = time.monotonic()
@@ -864,7 +869,7 @@ class TestNodeAgentObservability(unittest.TestCase):
 
         with patch.object(self.main, "VMM_LAUNCH_MODE", "host-systemd"), \
              patch.object(self.main, "_runtime_status",
-                          return_value={"active": False, "stopped": True}), \
+                          return_value=dict(STOPPED_PROOF)), \
              patch.object(self.main, "_launch_vmm",
                           return_value=(99, str(sandbox / "api.sock"), "u")), \
              patch.object(self.main, "_wait_sock", return_value=True), \
@@ -900,7 +905,7 @@ class TestNodeAgentObservability(unittest.TestCase):
             self.main._VMS["f8000002"] = {"state": "running"}
             try:
                 with patch.object(self.main, "_runtime_status",
-                                  return_value={"active": False, "stopped": True}):
+                                  return_value=dict(STOPPED_PROOF)):
                     with self.assertRaisesRegex(RuntimeError, "tracked"):
                         self.main._clear_stale_vsock_socket("f8000002")
             finally:
@@ -908,7 +913,7 @@ class TestNodeAgentObservability(unittest.TestCase):
             self.assertTrue(stale.exists())
             # explicit stopped: only v.sock is removed.
             with patch.object(self.main, "_runtime_status",
-                              return_value={"active": False, "stopped": True}):
+                              return_value=dict(STOPPED_PROOF)):
                 self.main._clear_stale_vsock_socket("f8000002")
         self.assertFalse(stale.exists())
         self.assertTrue(other.exists())
@@ -1049,7 +1054,7 @@ class TestNodeAgentObservability(unittest.TestCase):
         def worker():
             entered.set()
             with patch.object(self.main, "_runtime_status",
-                              return_value={"active": False, "stopped": True}):
+                              return_value=dict(STOPPED_PROOF)):
                 self.main._clear_stale_vsock_socket("f8000003")
             finished.set()
 
@@ -1230,9 +1235,10 @@ class TestNodeAgentObservability(unittest.TestCase):
                         "/srv/jailer/firecracker/untracked-host/"
                         "root/run/api.sock"
                     ),
-                }, {"active": False, "stopped": True},
-                   {"active": False, "stopped": True}],  # 第二次:destroy 确认;第三次:删 tap 前复核
+                }, dict(STOPPED_PROOF),
+                   dict(STOPPED_PROOF)],  # 第二次:destroy 确认;第三次:删 tap 前复核
             ) as runtime_status,
+            patch.object(self.main, "_host_helper_compatible", return_value=True),
             patch.object(self.main, "_host_control") as host_control,
             patch.object(self.main, "_teardown_tap") as teardown_tap,
         ):
