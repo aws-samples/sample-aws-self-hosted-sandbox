@@ -286,12 +286,217 @@ variable "node_arch" {
 
 # ---------- Providers ----------
 
-provider "aws" { region = var.region }
+provider "aws" {
+  region = var.region
+  default_tags {
+    tags = var.default_tags
+  }
+}
+
+variable "default_tags" {
+  type        = map(string)
+  default     = {}
+  description = "附加到本栈所有支持 tag 的 AWS 资源上的默认标签(provider default_tags)。资源自身同名 tag 优先。"
+}
+
+# 私有 EKS endpoint(phase3 endpoint_public_access=false)时,从 VPC 外运行 stage2 需先用
+# SSM 端口转发把本机端口接到私网 endpoint:443,再把这里设为 https://127.0.0.1:<本机端口>。
+# TLS 仍按集群真实主机名校验(tls_server_name),CA 仍取自集群。留空 = 直连集群 endpoint(默认)。
+variable "kube_api_server_override" {
+  type        = string
+  default     = ""
+  description = "覆盖 kubernetes/helm provider 的 API server 地址(如 https://127.0.0.1:8443,配合 SSM 端口转发访问私有 EKS endpoint)。留空则使用集群 endpoint。"
+  validation {
+    condition     = var.kube_api_server_override == "" || can(regex("^https://(127\\.0\\.0\\.1|localhost)(:[0-9]+)?$", var.kube_api_server_override))
+    error_message = "kube_api_server_override 只允许 https://127.0.0.1[:port] 或 https://localhost[:port](本机 SSM 端口转发)。"
+  }
+}
 
 data "aws_eks_cluster" "main" { name = var.cluster_name }
 
+locals {
+  kube_host = (
+    var.kube_api_server_override != ""
+    ? var.kube_api_server_override
+    : data.aws_eks_cluster.main.endpoint
+  )
+  # 走本机转发时按真实 endpoint 主机名做 TLS SNI/证书校验;直连时不设置。
+  kube_tls_server_name = (
+    var.kube_api_server_override != ""
+    ? trimprefix(data.aws_eks_cluster.main.endpoint, "https://")
+    : null
+  )
+
+  # phase3 节点拓扑以集群 tag 为准(phase3 nodes_in_private_subnets=true 时写入),与 state backend 无关。
+  private_nodes = try(data.aws_eks_cluster.main.tags["sandbox.memorion.ai/node-subnets"], "") == "private"
+
+  # 私有部署(LB 暴露控制):显式开启、phase3 私有节点,或 phase3 关闭了公网 API endpoint 时自动开启。
+  private_deployment = (
+    var.private_deployment ||
+    local.private_nodes ||
+    !data.aws_eks_cluster.main.vpc_config[0].endpoint_public_access
+  )
+
+  # local-exec 里的 kubectl 不继承 provider 配置:为本集群生成一次性 kubeconfig,
+  # 不依赖调用者当前 context;设置了 kube_api_server_override 时同样改走本机转发 + 真实主机名 TLS 校验。
+  kubectl_prelude = join("\n", compact([
+    "set -euo pipefail",
+    "KUBECONFIG=\"$(mktemp)\"; export KUBECONFIG; trap 'rm -f \"$KUBECONFIG\"' EXIT",
+    "aws eks update-kubeconfig --name '${var.cluster_name}' --region '${var.region}' --kubeconfig \"$KUBECONFIG\" >/dev/null",
+    var.kube_api_server_override != "" ? "kubectl config set-cluster \"$(kubectl config current-context)\" --server='${var.kube_api_server_override}' --tls-server-name='${local.kube_tls_server_name}' >/dev/null" : "",
+  ]))
+}
+
+variable "private_deployment" {
+  type        = bool
+  default     = false
+  description = "私有部署的 LB 暴露控制。开启后:默认不装 ingress-nginx(访问走 SSM 端口转发 + kubectl port-forward),并安装 ValidatingAdmissionPolicy 只允许 internal、源网段限于 VPC CIDR 的负载均衡。phase3 nodes_in_private_subnets=true(集群 tag)或关闭公网 API endpoint 时自动开启。"
+}
+
+variable "private_ingress_nginx" {
+  type        = bool
+  default     = false
+  description = "私有部署下仍安装 ingress-nginx(opt-in)。此时只建 internal NLB,loadBalancerSourceRanges 固定为 VPC CIDR(不会给节点 SG 加 0.0.0.0/0 NodePort 规则)。非私有部署忽略。"
+}
+
+# 私有部署时 LB 源网段只允许集群 VPC 的 CIDR(含附加 CIDR;data.aws_vpc.cluster 见下文)
+locals {
+  lb_allowed_cidrs = local.private_deployment ? distinct(concat(
+    [data.aws_vpc.cluster.cidr_block],
+    [for a in data.aws_vpc.cluster.cidr_block_associations : a.cidr_block],
+  )) : []
+  # CEL 列表字面量,如 ['10.0.0.0/16']
+  lb_allowed_cidrs_cel = "[${join(", ", [for c in local.lb_allowed_cidrs : "'${c}'"])}]"
+}
+
+# 私有部署:集群内强制只允许 internal、只对 VPC 开放的负载均衡(子网标签只是辅助,不是暴露控制)。
+# - Service type=LoadBalancer:必须同时声明 in-tree(aws-load-balancer-internal)与 AWS Load Balancer
+#   Controller(aws-load-balancer-scheme)的 internal 注解;spec.loadBalancerSourceRanges 必填且只能是 VPC CIDR
+#   (省略时 in-tree NLB 会给节点 SG 加 0.0.0.0/0 的 NodePort 入站规则);禁止用注解覆盖源网段或安全组。
+# - ALB Ingress(class alb 或带 alb.ingress.kubernetes.io/ 注解):scheme 只能 internal,inbound-cidrs 必填且只能是
+#   VPC CIDR(LBC 默认对 0.0.0.0/0 开放 ALB SG),禁止 security-groups 覆盖。
+# - IngressClassParams:scheme 只能 internal,inboundCIDRs 必填且只能是 VPC CIDR。
+# 正在删除(deletionTimestamp)的对象放行,避免控制器移除 finalizer 被拒导致删除卡住。
+# 只约束之后的 CREATE/UPDATE:启用前已存在的 LB 不会被回收,需先清理(见 docs/deploy.md)。
+# 未覆盖:Gateway API(LoadBalancerConfiguration)、IngressClass 名不为 alb 且无注解的 ALB Ingress 等;
+# 本平台不安装 AWS Load Balancer Controller / Gateway API。
+resource "kubernetes_manifest" "internal_lb_only_policy" {
+  count = local.private_deployment ? 1 : 0
+  manifest = {
+    apiVersion = "admissionregistration.k8s.io/v1"
+    kind       = "ValidatingAdmissionPolicy"
+    metadata   = { name = "sbx-internal-load-balancers-only" }
+    spec = {
+      failurePolicy = "Fail"
+      matchConstraints = {
+        resourceRules = [
+          {
+            apiGroups   = [""]
+            apiVersions = ["v1"]
+            operations  = ["CREATE", "UPDATE"]
+            resources   = ["services"]
+          },
+          {
+            apiGroups   = ["networking.k8s.io"]
+            apiVersions = ["v1"]
+            operations  = ["CREATE", "UPDATE"]
+            resources   = ["ingresses"]
+          },
+          {
+            apiGroups   = ["elbv2.k8s.aws"]
+            apiVersions = ["*"]
+            operations  = ["CREATE", "UPDATE"]
+            resources   = ["ingressclassparams"]
+          },
+        ]
+      }
+      variables = [
+        { name = "deleting", expression = "has(object.metadata.deletionTimestamp)" },
+        { name = "ann", expression = "has(object.metadata.annotations) ? object.metadata.annotations : {}" },
+        { name = "allowed", expression = local.lb_allowed_cidrs_cel },
+        { name = "isService", expression = "request.resource.resource == 'services'" },
+        { name = "isLB", expression = "variables.isService && has(object.spec.type) && object.spec.type == 'LoadBalancer'" },
+        {
+          name = "isALBIngress"
+          expression = join(" ", [
+            "request.resource.resource == 'ingresses' && (",
+            "(has(object.spec.ingressClassName) && object.spec.ingressClassName == 'alb') ||",
+            "('kubernetes.io/ingress.class' in variables.ann && variables.ann['kubernetes.io/ingress.class'] == 'alb') ||",
+            "variables.ann.exists(k, k.startsWith('alb.ingress.kubernetes.io/')))",
+          ])
+        },
+        { name = "isICP", expression = "request.resource.resource == 'ingressclassparams'" },
+      ]
+      validations = [
+        {
+          expression = join(" ", [
+            "variables.deleting || !variables.isLB || (",
+            "'service.beta.kubernetes.io/aws-load-balancer-internal' in variables.ann && variables.ann['service.beta.kubernetes.io/aws-load-balancer-internal'] == 'true' &&",
+            "'service.beta.kubernetes.io/aws-load-balancer-scheme' in variables.ann && variables.ann['service.beta.kubernetes.io/aws-load-balancer-scheme'] == 'internal')",
+          ])
+          message = "private deployment: LoadBalancer Services must set service.beta.kubernetes.io/aws-load-balancer-internal=true and service.beta.kubernetes.io/aws-load-balancer-scheme=internal"
+        },
+        {
+          expression = join(" ", [
+            "variables.deleting || !variables.isLB || (",
+            "has(object.spec.loadBalancerSourceRanges) && size(object.spec.loadBalancerSourceRanges) > 0 &&",
+            "object.spec.loadBalancerSourceRanges.all(c, c in variables.allowed))",
+          ])
+          message = "private deployment: LoadBalancer Services must set spec.loadBalancerSourceRanges to the VPC CIDR only (${join(",", local.lb_allowed_cidrs)})"
+        },
+        {
+          expression = join(" ", [
+            "variables.deleting || !variables.isService || !variables.ann.exists(k, k in [",
+            "'service.beta.kubernetes.io/load-balancer-source-ranges',",
+            "'service.beta.kubernetes.io/aws-load-balancer-security-groups',",
+            "'service.beta.kubernetes.io/aws-load-balancer-extra-security-groups',",
+            "'service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules',",
+            "'service.beta.kubernetes.io/aws-load-balancer-security-group-prefix-lists'])",
+          ])
+          message = "private deployment: Services must not override load balancer source ranges or security groups via annotations"
+        },
+        {
+          expression = join(" ", [
+            "variables.deleting || !variables.isALBIngress || (",
+            "(!('alb.ingress.kubernetes.io/scheme' in variables.ann) || variables.ann['alb.ingress.kubernetes.io/scheme'] == 'internal') &&",
+            "!('alb.ingress.kubernetes.io/security-groups' in variables.ann) &&",
+            "!('alb.ingress.kubernetes.io/security-group-prefix-lists' in variables.ann) &&",
+            "'alb.ingress.kubernetes.io/inbound-cidrs' in variables.ann &&",
+            "variables.ann['alb.ingress.kubernetes.io/inbound-cidrs'].split(',').all(c, c.trim() in variables.allowed))",
+          ])
+          message = "private deployment: ALB Ingresses must be internal, set alb.ingress.kubernetes.io/inbound-cidrs to the VPC CIDR only and not override security groups"
+        },
+        {
+          expression = join(" ", [
+            "variables.deleting || !variables.isICP || (has(object.spec) &&",
+            "(!has(object.spec.scheme) || object.spec.scheme == 'internal') &&",
+            "has(object.spec.inboundCIDRs) && size(object.spec.inboundCIDRs) > 0 &&",
+            "object.spec.inboundCIDRs.all(c, c in variables.allowed))",
+          ])
+          message = "private deployment: IngressClassParams must use scheme internal and inboundCIDRs limited to the VPC CIDR"
+        },
+      ]
+    }
+  }
+}
+
+resource "kubernetes_manifest" "internal_lb_only_binding" {
+  count = local.private_deployment ? 1 : 0
+  manifest = {
+    apiVersion = "admissionregistration.k8s.io/v1"
+    kind       = "ValidatingAdmissionPolicyBinding"
+    metadata   = { name = "sbx-internal-load-balancers-only" }
+    spec = {
+      policyName        = "sbx-internal-load-balancers-only"
+      validationActions = ["Deny"]
+    }
+  }
+  depends_on = [kubernetes_manifest.internal_lb_only_policy]
+}
+
 provider "kubernetes" {
-  host                   = data.aws_eks_cluster.main.endpoint
+  host                   = local.kube_host
+  tls_server_name        = local.kube_tls_server_name
   cluster_ca_certificate = base64decode(data.aws_eks_cluster.main.certificate_authority[0].data)
   exec {
     api_version = "client.authentication.k8s.io/v1beta1"
@@ -302,7 +507,8 @@ provider "kubernetes" {
 
 provider "helm" {
   kubernetes {
-    host                   = data.aws_eks_cluster.main.endpoint
+    host                   = local.kube_host
+    tls_server_name        = local.kube_tls_server_name
     cluster_ca_certificate = base64decode(data.aws_eks_cluster.main.certificate_authority[0].data)
     exec {
       api_version = "client.authentication.k8s.io/v1beta1"
@@ -1366,8 +1572,10 @@ variable "create_ingress_nginx" {
   default = true
 }
 
+# 私有部署下默认不装 ingress-nginx(访问走 SSM 端口转发 + kubectl port-forward);
+# private_ingress_nginx=true 时才装,且只建 internal、源网段限于 VPC CIDR 的 NLB。
 resource "helm_release" "ingress_nginx" {
-  count            = var.create_ingress_nginx ? 1 : 0
+  count            = var.create_ingress_nginx && (!local.private_deployment || var.private_ingress_nginx) ? 1 : 0
   name             = "ingress-nginx"
   repository       = "https://kubernetes.github.io/ingress-nginx"
   chart            = "ingress-nginx"
@@ -1385,6 +1593,20 @@ resource "helm_release" "ingress_nginx" {
     name  = "controller.nodeSelector.workload-tier"
     value = "system"
   }
+  # 私有部署:只建 internal NLB,源网段限于 VPC CIDR(默认部署不加这些 set,release 无变化)
+  dynamic "set" {
+    for_each = local.private_deployment ? {
+      "controller.service.annotations.service\\.beta\\.kubernetes\\.io/aws-load-balancer-internal" = "true"
+      "controller.service.annotations.service\\.beta\\.kubernetes\\.io/aws-load-balancer-scheme"   = "internal"
+      "controller.service.loadBalancerSourceRanges"                                                = "{${join(",", local.lb_allowed_cidrs)}}"
+    } : {}
+    content {
+      name  = set.key
+      value = set.value
+      type  = "string"
+    }
+  }
+  depends_on = [kubernetes_manifest.internal_lb_only_binding]
 }
 
 # ---------- 控制面 Ingress(生产外部访问) ----------
@@ -1400,6 +1622,13 @@ variable "expose_control_plane" {
 
 resource "kubernetes_ingress_v1" "control_plane" {
   count = var.expose_control_plane ? 1 : 0
+
+  lifecycle {
+    precondition {
+      condition     = !local.private_deployment || (var.create_ingress_nginx && var.private_ingress_nginx)
+      error_message = "私有部署下默认不装 ingress-nginx;expose_control_plane=true 需要同时设 private_ingress_nginx=true(且 create_ingress_nginx=true,只会建 internal NLB),或改用 kubectl port-forward。"
+    }
+  }
 
   metadata {
     name      = "sandbox-control-plane"

@@ -326,7 +326,9 @@ resource "null_resource" "managed_grafana_configuration" {
   }
 
   provisioner "local-exec" {
-    command = "${path.module}/../../scripts/configure-managed-grafana.sh"
+    # 脚本内的 kubectl 绑定到本集群的一次性 kubeconfig(见 local.kubectl_prelude)
+    interpreter = ["/bin/bash", "-c"]
+    command     = "${local.kubectl_prelude}\n\"${path.module}/../../scripts/configure-managed-grafana.sh\""
     environment = {
       AMG_WORKSPACE_ID = var.managed_grafana_workspace_id
       AMP_ENDPOINT     = aws_prometheus_workspace.sandbox[0].prometheus_endpoint

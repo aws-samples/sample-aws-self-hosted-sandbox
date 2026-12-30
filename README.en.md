@@ -217,8 +217,12 @@ MY_IP=$(curl -s https://checkip.amazonaws.com)
 # Choose one:
 NODE_ARCH=arm64; SANDBOX_INSTANCE_TYPE=c6g.metal
 # NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge
+# Required, no default: the current standard-support version. This change targets new deployments;
+# do not use it to upgrade an existing cluster in place.
+KUBERNETES_VERSION=1.37
 terraform init && terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="endpoint_public_access_cidrs=[\"${MY_IP}/32\"]"
 aws eks update-kubeconfig --name claude-sbx --region us-east-1
@@ -406,6 +410,7 @@ fi
 
 MY_IP=$(curl -s https://checkip.amazonaws.com)
 cd ../phase3 && terraform destroy -auto-approve \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="endpoint_public_access_cidrs=[\"${MY_IP}/32\"]"
 # If VPC deletion stalls (>5min), the EKS-managed eks-cluster-sg is usually the culprit; delete it:
 #   SG=$(aws ec2 describe-security-groups --region us-east-1 \
@@ -430,6 +435,75 @@ done
 # Remove only the rootfs object uploaded by this run; do not empty a shared historical bucket.
 # aws s3 rm "s3://${S3_BUCKET}/${ROOTFS_KEY}" --region us-east-1
 ```
+
+### Private Deployment (no public exposure)
+
+The quick start above is the POC topology: a public EKS API endpoint (narrowed by
+`endpoint_public_access_cidrs`) and nodes in public subnets with public IPs. For shared or
+production accounts, phase3 supports a private topology. All new variables default to the old
+behaviour (`endpoint_public_access_cidrs` must still be passed explicitly; an overly wide list such as
+`0.0.0.0/0` only produces a warning, it is not rejected). phase3 now takes the Kubernetes version from
+`kubernetes_version`, which is required and has no default (new deployments: 1.37; the previously
+hard-coded 1.31 is no longer supported in us-east-1). This change targets new deployments: do not use
+it to upgrade Kubernetes or Karpenter in place on an existing cluster; an in-place upgrade guide is
+tracked in a follow-up issue. Optional Karpenter now needs an explicit exact `karpenter_chart_version`,
+and its CRDs are managed by the `karpenter-crd` chart and kept on uninstall (see
+[docs/deploy.md](docs/deploy.md)).
+
+> ⚠️ Use the private topology for new clusters only: switching `nodes_in_private_subnets` to true on
+> an existing cluster replaces every node group, interrupting running sandboxes and losing
+> node-local data.
+
+Prerequisites: complete the quick start's Step 1 (DynamoDB) and the rootfs build
+([docs/deploy.md](docs/deploy.md) Step 0.5 and Step 1.5), install the
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html),
+then replace Step 2 with:
+
+```bash
+export AWS_REGION=us-east-1
+# Reuse NODE_ARCH / SANDBOX_INSTANCE_TYPE from Step 0.5 (the rootfs in Step 1.5 was built for it)
+: "${NODE_ARCH:?set in Step 0.5}" "${SANDBOX_INSTANCE_TYPE:?set in Step 0.5}"
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="my-sandbox-snapshots-${ACCT}"                    # bucket used in Step 1.5
+ROOTFS_KEY="rootfs/${NODE_ARCH}/min-rootfs.tar.gz"       # key uploaded in Step 1.5
+cd terraform/phase3
+terraform init
+terraform apply \
+  -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION:-1.37}" \
+  -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
+  -var="endpoint_public_access=false" \
+  -var="nodes_in_private_subnets=true" \
+  -var="enable_nat_gateway=true" \
+  -var="create_ssm_jump_host=true"
+# optional: -var="enable_vpc_endpoints=true" -var='default_tags={Project="x"}'
+
+# Terminal 1 (keep open): SSM port forward 127.0.0.1:8443 -> private EKS endpoint:443
+eval "$(terraform output -raw ssm_port_forward_command)"
+# Terminal 2 (in terraform/phase3): point kubectl at the tunnel, TLS still verified on the real hostname
+EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
+aws eks update-kubeconfig --name claude-sbx --region us-east-1
+kubectl config set-cluster "$(kubectl config current-context)" \
+  --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
+# stage2 (Step 6): add -var="kube_api_server_override=https://127.0.0.1:8443";
+# stage2 auto-detects private mode from private nodes (cluster tag set by phase3) or a disabled
+# public endpoint.
+```
+
+- Nodes (system, sandbox, recovery standby) get no public IP and automatically receive
+  `AmazonSSMManagedInstanceCore`; use `aws ssm start-session` / `AWS-RunShellScript`.
+- Private mode requires `enable_nat_gateway=true`: egress goes through one NAT gateway and its
+  egress-only Elastic IP (no inbound exposure), because bootstrap downloads Firecracker from GitHub
+  and packages via dnf. `enable_vpc_endpoints=true` is an add-on that keeps AWS API traffic inside
+  the VPC; an endpoints-only (no NAT) mode is not supported.
+- stage2 in private mode installs a ValidatingAdmissionPolicy that rejects LoadBalancer Services
+  unless they are annotated internal (both `aws-load-balancer-internal=true` and
+  `aws-load-balancer-scheme=internal`) and set VPC-only `loadBalancerSourceRanges`, and rejects ALB
+  Ingresses/IngressClassParams that are internet-facing or not limited to the VPC CIDR (it does not
+  reclaim load balancers that existed before it was installed). ingress-nginx is not installed in
+  private mode unless `private_ingress_nginx=true` (then: internal NLB, VPC-only source ranges).
+  Use `kubectl port-forward` for the control plane, Portal and previews.
+- Full variable table and cleanup notes: [docs/deploy.md](docs/deploy.md), "Step 2-P".
 
 ### Operations Prompt
 

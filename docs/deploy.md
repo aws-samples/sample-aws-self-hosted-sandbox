@@ -128,6 +128,9 @@ export AWS_REGION=us-east-1
 export NODE_ARCH=arm64
 export SANDBOX_INSTANCE_TYPE=c6g.metal
 export SANDBOX_AZ_INDEX=0
+# 新部署用当前 standard support 版本（aws eks describe-cluster-versions --region us-east-1）。
+# 本变更面向新部署；已有集群不要用它原地升级 Kubernetes（见下方 Step 2-P 的说明）。
+export KUBERNETES_VERSION=1.37
 export SYSTEM_INSTANCE_TYPE=m7g.large
 export SYSTEM_NODE_COUNT=2
 
@@ -240,6 +243,7 @@ BUCKET="my-sandbox-snapshots-${ACCT}"
 
 terraform init && terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
   -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \
@@ -269,6 +273,153 @@ aws autoscaling describe-scaling-activities --region "$AWS_REGION" \
 >
 > 直接进入 Step 5（构建镜像）→ Step 6（部署控制面）。POC 用 kubectl port-forward 访问控制面，
 > 无需 ingress-nginx；沙盒节点即 phase3 的托管节点组，无需 Karpenter。
+
+---
+
+## Step 2-P: 私有部署（Private deployment，可选，替代 Step 2）
+
+默认的 Step 2 是 POC 拓扑：EKS 公网 API endpoint（按 `endpoint_public_access_cidrs` 收窄）、
+节点在公有子网并带公网 IP、无 NAT。共享账号 / 生产或任何"不允许公网暴露"的环境改用私有部署：
+EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery standby）放私有子网、无公网 IP，
+**必须**经单个 NAT Gateway 出网（占 1 个只出不进的 EIP，无入站暴露；VPC endpoints 只是附加项，
+不支持无 NAT 的纯 endpoints 模式），只能通过 **SSM Session Manager** 访问。
+所有新变量默认值都保持原行为（`endpoint_public_access_cidrs` 仍是必须显式传入的变量，任何列表都被接受）；
+除新增的必填变量 `kubernetes_version`（见下方）外，其余默认行为不变。
+
+> ⚠️ **只用于新建集群**：已有集群把 `nodes_in_private_subnets` 从 false 改为 true 会更换节点组子网，
+> Terraform 将**替换全部 system / sandbox / standby 节点组**，运行中的沙盒中断、节点本地数据丢失。
+> 确需迁移时先 suspend/快照并疏散沙盒，或直接新建私有集群。
+>
+> 组合校验写在 `data.aws_partition.deploy_guard` 的 precondition 里，`module.eks` 与跳板都引用它，
+> 因此 `terraform apply -target=module.eks` 也会执行（不使用跨变量 validation，不提高 Terraform 版本要求）：两个 endpoint 不能同时关闭；
+> 公网 endpoint 开启时必须显式传入 `endpoint_public_access_cidrs`（与原来的必填变量一致）；私有节点必须开 NAT；
+> 私有节点与跳板必须开私网 endpoint（否则 API 流量经 NAT EIP 走公网 endpoint，被 CIDR 白名单拦截）；跳板需要私有节点。
+>
+> **过宽的公网 allowlist 只警告、不拒绝**：公网 endpoint 开启时，`endpoint_public_access_cidrs` 沿用原有行为接受任何列表；
+> 若为空或含宽于 /8 的网段（如 `0.0.0.0/0`，等于对全网开放 API，仍受 IAM 鉴权），`check.wide_public_allowlist`
+> 会在 plan/apply 输出 warning。建议改成实际出口 IP（`/32`），或用私有部署关闭公网 endpoint。
+>
+> **本变更面向新部署**：phase3 新增必填变量 `kubernetes_version`（major.minor，如 `1.37`；无默认值，空串/补丁号/范围写法都会在 plan 阶段报错），
+> 统一用于 EKS 控制面与所有托管节点组。原先硬编码的 1.31 在 us-east-1 已是不再受支持的版本
+> （`aws eks describe-cluster-versions --region us-east-1` 可查），新集群无法创建，所以新部署请传当前 standard support 的版本
+> （撰写时 `1.37`，见 Step 0.5 的 `KUBERNETES_VERSION`）。
+> **已有集群不要用本变更原地升级 Kubernetes 或 Karpenter**：EKS 只能逐个小版本升级，Karpenter 版本与 CRD 也要随之协调，
+> 这套原地升级流程不在本变更范围内，由后续 issue「In-place upgrade guide for existing clusters」跟踪。
+>
+> **Karpenter（stage2，可选，新部署）**：`install_karpenter=true` 时必须显式传精确的 `karpenter_chart_version`（形如 `1.15.3`，
+> 空串/范围写法会在 plan 阶段报错）。k8s 1.37 需要 Karpenter ≥ 1.15（兼容矩阵：1.35 需 ≥ 1.9，1.36 需 ≥ 1.13；旧的 1.3.3 最高只支持 k8s 1.32）。
+> CRD 由独立的 `karpenter-crd` chart（同版本）先于控制器安装，控制器 `skip_crds`；这些 CRD 经 chart 自带的 `additionalAnnotations` 值带上
+> `helm.sh/resource-policy: keep`，所以卸载 release（含把 `install_karpenter` 改回 `false`）**不会**删除 CRD 及其对象；
+> 想让 CRD release 继续留在 Terraform 里可设 `retain_karpenter_crds=true`。这个值由 `tests/karpenter-crd-keep.test.sh` 渲染真实 chart 并用 YAML 解析器逐个 CRD 校验（含 `capacitybuffers.autoscaling.x-k8s.io`）。控制器策略补了新版需要的只读权限
+> （`ec2:DescribeCapacityReservations`、`ec2:DescribeInstanceStatus`、`iam:ListInstanceProfiles`）。
+
+| 变量（phase3） | 默认 | 私有部署 | 说明 |
+|---|---|---|---|
+| `endpoint_public_access` | `true` | `false` | 关闭 EKS 公网 API endpoint |
+| `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false；私有节点 / 跳板模式必须为 true |
+| `endpoint_public_access_cidrs` | 无（必填） | 不传 | 仅公网 endpoint 开启时必须显式传入；宽于 /8 或空列表只触发 warning |
+| `kubernetes_version` | 无（必填） | 同（新部署 `1.37`） | EKS 与节点组的 Kubernetes 版本（major.minor）；面向新部署，已有集群不要原地升级 |
+| `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；自动给节点角色挂 `AmazonSSMManagedInstanceCore`；公有子网去掉 `kubernetes.io/role/elb` 标签（只是辅助，真正的 LB 暴露控制在 stage2 的 admission policy，见下） |
+| `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个只出不进的 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
+| `enable_vpc_endpoints` | `false` | 可选 | NAT 之外的附加项：S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443，只建在服务实际提供的 AZ）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |
+| `vpc_interface_endpoint_services` | ecr.api, ecr.dkr, sts, eks, eks-auth, ssm, ssmmessages, ec2, logs, autoscaling | — | 服务短名列表。`ec2messages` 默认不建（新版 SSM agent 走 ssmmessages；2024 年后开放的 Region 不提供），旧 agent 需要时自行加入 |
+| `vpc_interface_endpoint_az_indices` | `[0,1,2]` | 测试可 `[0]` | interface endpoint 放在哪些 AZ |
+| `node_ssm_access` | `false` | 自动 | 公有子网部署也想用 SSM 时设 true |
+| `create_ssm_jump_host` | `false` | `true` | 私有子网里一台 `t4g.nano` SSM 跳板：无公网 IP、无入站规则、只有 SSM 权限，允许访问 EKS 私网 endpoint 443 |
+| `ssm_jump_host_instance_type` | `t4g.nano` | 默认即可 | SSM 跳板实例类型（Graviton，AL2023 arm64） |
+| `default_tags` | `{}` | 建议 | provider default_tags（stage1 / stage2 同名变量），例如 `{Project="x",Owner="y"}` |
+
+```bash
+cd terraform/phase3
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="my-sandbox-snapshots-${ACCT}"
+
+terraform init && terraform apply -auto-approve \
+  -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
+  -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
+  -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \
+  -var="system_node_count=${SYSTEM_NODE_COUNT}" \
+  -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
+  -var="rootfs_images=web" \
+  -var="endpoint_public_access=false" \
+  -var="nodes_in_private_subnets=true" \
+  -var="enable_nat_gateway=true" \
+  -var="create_ssm_jump_host=true"
+#   可选：-var="enable_vpc_endpoints=true" -var='vpc_interface_endpoint_az_indices=[0]'
+```
+
+**访问私有 API endpoint（本机，经 SSM 端口转发）**：需要本机安装
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)。
+
+```bash
+# 终端 1：常驻端口转发（127.0.0.1:8443 → 私网 endpoint:443）
+eval "$(terraform output -raw ssm_port_forward_command)"
+
+# 终端 2：kubeconfig 指向本机转发端口，TLS 仍按集群真实主机名校验
+EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
+aws eks update-kubeconfig --name claude-sbx --region us-east-1
+CTX=$(kubectl config current-context)
+kubectl config set-cluster "$CTX" --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
+kubectl get nodes -o wide   # 节点 EXTERNAL-IP 应为 <none>
+```
+
+**stage2 从 VPC 外运行**：保持终端 1 的转发，Step 6 的 `terraform apply` / `destroy` 额外传
+`-var="kube_api_server_override=https://127.0.0.1:8443"`（只接受 `https://127.0.0.1|localhost[:port]`）。
+kubernetes / helm provider 改连本机端口，`tls_server_name` 自动取集群 endpoint 主机名，CA 仍取自集群。
+stage2 里的 `local-exec`（Karpenter NodePool、P2 可观测性）不再使用调用者当前的 kubectl context：
+每次执行都用 `aws eks update-kubeconfig --kubeconfig <临时文件>` 为本集群生成一次性 kubeconfig，
+设置了 `kube_api_server_override` 时同样改走本机转发并按真实主机名校验 TLS。
+
+**stage2 私有模式**（自动开启：phase3 `nodes_in_private_subnets=true` 会给集群打 tag
+`sandbox.memorion.ai/node-subnets=private`，stage2 读取它；公网 endpoint 关闭时也自动开启；其他情况可显式
+`-var="private_deployment=true"`）：
+- 安装 ValidatingAdmissionPolicy `sbx-internal-load-balancers-only`：`type: LoadBalancer` 的 Service 必须同时声明
+  `service.beta.kubernetes.io/aws-load-balancer-internal: "true"` 与 `service.beta.kubernetes.io/aws-load-balancer-scheme: internal`
+  （in-tree 与 AWS Load Balancer Controller 都只会建 internal LB），且 `spec.loadBalancerSourceRanges` 必填、只能是 VPC CIDR
+  （省略时 in-tree NLB 会给节点 SG 加 `0.0.0.0/0` 的 NodePort 入站规则），不得用注解覆盖源网段或安全组；
+  ALB Ingress（class `alb` 或带 `alb.ingress.kubernetes.io/` 注解）必须 internal、`inbound-cidrs` 只含 VPC CIDR、不得覆盖
+  `security-groups` / `security-group-prefix-lists`；`IngressClassParams` 必须 internal 且 `inboundCIDRs` 只含 VPC CIDR。这才是暴露控制；子网标签只是辅助（NAT 拓扑仍有走 IGW 的公有子网，
+  控制器仍可能发现它们）。策略只约束之后的 CREATE/UPDATE（正在删除的对象放行，finalizer 可正常移除）：
+  启用前已存在的 internet-facing LB 不会被回收，私有部署应从新集群开始，或先删掉存量公网 LB。
+  未覆盖 Gateway API、IngressClass 名不是 `alb` 且无 ALB 注解的 Ingress 等其它 LB 来源（本平台不安装 AWS Load Balancer Controller / Gateway API）。
+- 私有模式下**默认不装 ingress-nginx**（即使 `create_ingress_nginx=true`）；确需时传 `-var="private_ingress_nginx=true"`，
+  只建 internal NLB，`loadBalancerSourceRanges` 固定为 VPC CIDR。私有模式下 `expose_control_plane=true` 要求同时开 `private_ingress_nginx=true`，否则 plan 报错。
+- `install_karpenter=true` 时，Karpenter 子网按 phase3 的节点拓扑（上述集群 tag）选择：私有节点 → 私有子网（`internal-elb` 标签），
+  否则沿用公有子网。只关闭公网 API、节点仍在公有子网（无 NAT）时不会把 Karpenter 节点放进无出网的私有子网；
+  显式 `karpenter_private_subnets=true` 但集群不是私有节点拓扑时 plan 报错。
+- 不要启用 Step 6.5 的公网 NLB；控制面 / Portal / 预览一律用 `kubectl port-forward`（经同一条 SSM 转发链路）访问。
+
+替代方案：在 VPC 内的 SSM 托管主机（例如跳板本身，自行装 terraform/kubectl/helm 并授予部署所需 IAM 权限）
+上直接执行 stage2，不需要 `kube_api_server_override`。跳板默认只有 SSM 权限，不建议给它长期挂管理员权限。
+
+> **在 VPC 内运行 phase3 / stage2 且 `enable_vpc_endpoints=true` 时的 OIDC 说明**：`eks` interface endpoint 开了私有 DNS，
+> 只覆盖 EKS API（`eks.<region>.amazonaws.com`），**不**提供集群 OIDC issuer（`oidc.eks.<region>.amazonaws.com`）。
+> phase3 的 EKS 模块用 `tls_certificate` 数据源读取 issuer 证书来建 IRSA OIDC provider，stage2 / IRSA 也会访问 issuer
+> 的 discovery 文档；在 VPC 内执行时这些请求经 NAT 出网（私有部署必须开 NAT，因此可用）。若自行去掉 NAT 或用
+> 出口防火墙，需放行 `oidc.eks.<region>.amazonaws.com:443`。
+
+**guest 出网说明**：沙盒 guest 经宿主 NAT 出网，`SBX-GUEST-FWD` 只拦截 IMDS、Pod Identity、其他 guest 与 8002，
+因此 guest 可以连到 VPC 内的 443（含 interface endpoint 与 EKS 私网 endpoint）。这些调用仍需 AWS / Kubernetes 凭证
+（guest 拿不到节点凭证），但如需更严，可为 endpoint 配 endpoint policy，或在宿主 guest 链中拦截 VPC CIDR。
+
+**SSM 访问节点**：私有部署下节点角色自动有 `AmazonSSMManagedInstanceCore`，NAT（或 ssm/ssmmessages
+interface endpoint）提供到 SSM 的路径：
+
+```bash
+aws ssm start-session --target <instance-id>
+aws ssm send-command --document-name AWS-RunShellScript --instance-ids <instance-id> \
+  --parameters 'commands=["sudo systemctl status kubelet --no-pager"]'
+```
+
+**回归测试**（只 plan、不建资源，需要 Terraform ≥ 1.11）：`cd terraform/phase3 && terraform test`（需可读的 AWS 凭证，
+data source 会访问 AWS API）覆盖默认拓扑不变、私有拓扑无公网 IP/入站、各项组合校验；
+`cd terraform/stage2-control-plane && terraform test`（全部 provider mock）覆盖私有模式自动识别、ingress-nginx 默认不装、
+LB 源网段只含 VPC CIDR、Karpenter 子网跟随 phase3 节点拓扑。
+
+清理时 phase3 `terraform destroy` 传与 apply 相同的私有部署变量（无需 `endpoint_public_access_cidrs`）；
+stage2 destroy 同样需要端口转发和 `kube_api_server_override`。
 
 ---
 
@@ -953,12 +1104,16 @@ MY_IP=$(curl -s https://checkip.amazonaws.com)
 ACCT=$(aws sts get-caller-identity --query Account --output text)
 cd ../phase3 && terraform destroy -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
   -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \
   -var="system_node_count=${SYSTEM_NODE_COUNT}" \
   -var="rootfs_s3_uri=s3://my-sandbox-snapshots-${ACCT}/${ROOTFS_KEY}" \
   -var="endpoint_public_access_cidrs=[\"${MY_IP}/32\"]"
+# 私有部署（Step 2-P）：把最后一行换成与 apply 相同的
+#   -var="endpoint_public_access=false" -var="nodes_in_private_subnets=true" \
+#   -var="enable_nat_gateway=true" -var="create_ssm_jump_host=true" [-var="enable_vpc_endpoints=true" ...]
 # VPC 删除卡住 >5min → 删 eks-cluster-sg：
 #   SG=$(aws ec2 describe-security-groups --region us-east-1 \
 #     --filters "Name=group-name,Values=eks-cluster-sg-claude-sbx-*" \

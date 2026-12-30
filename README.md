@@ -452,6 +452,63 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 确认就绪后，请读取并执行 docs/deploy.md 中的所有步骤。
 ```
 
+### 私有部署（无公网暴露）
+
+上面的快速开始是 POC 拓扑：公网 EKS API endpoint（按 `endpoint_public_access_cidrs` 收窄）、节点在公有子网带公网 IP。
+共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为（`endpoint_public_access_cidrs` 仍须显式传入，
+过宽的网段如 `0.0.0.0/0` 只触发 warning，不拒绝）。本变更面向新部署：phase3 的 Kubernetes 版本现由必填变量 `kubernetes_version` 控制（无默认值；新部署用 1.37，
+原硬编码的 1.31 在 us-east-1 已不受支持）。已有集群不要用本变更原地升级 Kubernetes 或 Karpenter，
+原地升级指南由后续 issue 跟踪。可选的 Karpenter 现在需要显式的精确版本 `karpenter_chart_version`，
+CRD 由 `karpenter-crd` chart 管理且卸载时保留（详见 [docs/deploy.md](docs/deploy.md)）。
+
+> ⚠️ 私有部署只用于新建集群：已有集群把 `nodes_in_private_subnets` 改为 true 会替换全部节点组，
+> 运行中的沙盒中断、节点本地数据丢失。
+
+前置：先完成 Step 1（DynamoDB）和 rootfs 构建（[docs/deploy.md](docs/deploy.md) Step 0.5、Step 1.5），
+本机安装 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)，
+然后用下面的命令替代 Step 2：
+
+```bash
+export AWS_REGION=us-east-1
+# 沿用 Step 0.5 的 NODE_ARCH / SANDBOX_INSTANCE_TYPE（Step 1.5 的 rootfs 按它构建）
+: "${NODE_ARCH:?在 Step 0.5 设置}" "${SANDBOX_INSTANCE_TYPE:?在 Step 0.5 设置}"
+ACCT=$(aws sts get-caller-identity --query Account --output text)
+BUCKET="my-sandbox-snapshots-${ACCT}"                    # Step 1.5 使用的桶
+ROOTFS_KEY="rootfs/${NODE_ARCH}/min-rootfs.tar.gz"       # Step 1.5 上传的 key
+cd terraform/phase3
+terraform init
+terraform apply \
+  -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION:-1.37}" \
+  -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
+  -var="endpoint_public_access=false" \
+  -var="nodes_in_private_subnets=true" \
+  -var="enable_nat_gateway=true" \
+  -var="create_ssm_jump_host=true"
+# 可选：-var="enable_vpc_endpoints=true" -var='default_tags={Project="x"}'
+
+# 终端 1（常驻）：SSM 端口转发 127.0.0.1:8443 -> EKS 私网 endpoint:443
+eval "$(terraform output -raw ssm_port_forward_command)"
+# 终端 2（在 terraform/phase3 下）：kubectl 指向转发端口，TLS 仍按真实主机名校验
+EKS_HOST=$(terraform output -raw cluster_endpoint | sed 's#^https://##')
+aws eks update-kubeconfig --name claude-sbx --region us-east-1
+kubectl config set-cluster "$(kubectl config current-context)" \
+  --server=https://127.0.0.1:8443 --tls-server-name="$EKS_HOST"
+# stage2（Step 6）：加 -var="kube_api_server_override=https://127.0.0.1:8443"；
+# 私有节点（phase3 写入集群 tag）或公网 endpoint 关闭时，stage2 自动识别私有模式。
+```
+
+- 节点（system、sandbox、recovery standby）无公网 IP，自动挂 `AmazonSSMManagedInstanceCore`；
+  用 `aws ssm start-session` / `AWS-RunShellScript` 访问。
+- 私有部署**必须** `enable_nat_gateway=true`：出网经单个 NAT Gateway 及其只出不进的 EIP（无入站暴露），
+  因为 bootstrap 要从 GitHub 下载 Firecracker、用 dnf 装包。`enable_vpc_endpoints=true` 只是附加项，
+  让 AWS API 流量不出 VPC；不支持无 NAT 的纯 endpoints 模式。
+- 私有模式下 stage2 安装 ValidatingAdmissionPolicy：LoadBalancer Service 必须同时声明
+  `aws-load-balancer-internal=true` 与 `aws-load-balancer-scheme=internal`，internet-facing 或入站网段未限定为 VPC CIDR 的 ALB Ingress / IngressClassParams 被拒绝
+  （不会回收策略安装前已存在的 LB）；LoadBalancer 的 `loadBalancerSourceRanges` 必须只含 VPC CIDR。
+  私有模式默认不装 ingress-nginx，`private_ingress_nginx=true` 时才装（internal NLB，源网段限于 VPC CIDR）。控制面、Portal 和预览用 `kubectl port-forward` 访问。
+- 完整变量表和清理说明：[docs/deploy.md](docs/deploy.md)「Step 2-P」。
+
 ---
 
 ### 后期运维提示词
