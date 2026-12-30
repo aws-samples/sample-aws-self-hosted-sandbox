@@ -279,11 +279,12 @@ def _firecracker_version() -> str:
     return _local_firecracker_version()
 
 
-def _host_helper_compatible() -> bool:
-    """host-systemd 下宿主 helper 是否满足严格停止契约(成功结果缓存 60s);subprocess 模式不用 helper。"""
+def _host_helper_compatible(fresh: bool = False) -> bool:
+    """host-systemd 下宿主 helper 是否满足严格停止契约(成功结果缓存 60s,fresh=True 时现查);
+    subprocess 模式不用 helper。"""
     if VMM_LAUNCH_MODE != "host-systemd":
         return True
-    if time.monotonic() < _HELPER_CAPS_CACHE["ok_until"]:
+    if not fresh and time.monotonic() < _HELPER_CAPS_CACHE["ok_until"]:
         return True
     try:
         ok = _host_helper_strict_stop(_host_control(HOST_VMM_CTL, ["check"], timeout=3))
@@ -294,11 +295,12 @@ def _host_helper_compatible() -> bool:
     return ok
 
 
-def _firecracker_compatible() -> bool:
-    """宿主 Firecracker 是否满足 FC_MIN_VERSION 且 helper 满足严格停止契约(成功结果缓存 60s)。"""
-    if not _host_helper_compatible():
+def _firecracker_compatible(fresh: bool = False) -> bool:
+    """宿主 Firecracker 是否满足 FC_MIN_VERSION 且 helper 满足严格停止契约(成功结果缓存 60s)。
+    fresh=True(心跳用)绕过缓存:helper 回滚后下一次心跳就以 draining 发布。"""
+    if not _host_helper_compatible(fresh=fresh):
         return False
-    if time.monotonic() < _FC_COMPAT_CACHE["ok_until"]:
+    if not fresh and time.monotonic() < _FC_COMPAT_CACHE["ok_until"]:
         return True
     ok = _version_at_least(_firecracker_version(), FC_MIN_VERSION)
     if ok:
@@ -326,24 +328,19 @@ def _require_compatible_firecracker() -> None:
 # stop-strict:旧 helper 不认识这个动作,在任何改动之前以 usage 错误退出(停止未确认 → 隔离 / 409)。
 # 不依赖缓存的能力检查,helper 回滚后也不会把 stop 发给旧 helper。
 HOST_STRICT_STOP_VERB = "stop-strict"
-_STRICT_STOP_CACHE: dict[str, float] = {"ok_until": 0.0}
 
 
 def _host_strict_stop_available() -> bool:
     """suspend 等会先改动 guest 的操作的预检:helper `contract` 是否声明 strict-stop
-    (不检查 Firecracker/jailer,launch 健康与 stop 能力分开;成功结果缓存 60s,
-    最终门槛仍是 stop-strict 本身)。非 host-systemd 模式不经 helper。"""
+    (不检查 Firecracker/jailer,launch 健康与 stop 能力分开)。每次都现查、不缓存
+    (只是打印一行 JSON),helper 回滚后立即生效;最终门槛仍是 stop-strict 本身。
+    非 host-systemd 模式不经 helper。"""
     if VMM_LAUNCH_MODE != "host-systemd":
         return True
-    if time.monotonic() < _STRICT_STOP_CACHE["ok_until"]:
-        return True
     try:
-        ok = _host_helper_strict_stop(_host_control(HOST_VMM_CTL, ["contract"], timeout=3))
+        return _host_helper_strict_stop(_host_control(HOST_VMM_CTL, ["contract"], timeout=3))
     except Exception:
-        ok = False
-    if ok:
-        _STRICT_STOP_CACHE["ok_until"] = time.monotonic() + 60
-    return ok
+        return False
 
 
 def _status_proves_stopped(status: dict) -> bool:
@@ -3117,7 +3114,9 @@ def _create_from_template_with_tap(sid: str, tdir: str, tap_idx: int, meta: dict
             "guest_net_reconfigured": net_ok}
 
 
-def op_suspend(body: dict) -> dict:
+def op_suspend(body: dict, *, reclaim_checkpoint: bool = False) -> dict:
+    """reclaim_checkpoint 只由内部 Spot 回收 checkpoint(_checkpoint_one)以关键字传入,
+    HTTP 请求体无法设置它。"""
     sid       = _sandbox_id(body.get("id"))
     snap_dir  = _owned_snapshot_dir(body, sid)
     s3_prefix = _s3_prefix_for(sid, body.get("s3_prefix", ""))
@@ -3127,17 +3126,19 @@ def op_suspend(body: dict) -> dict:
     if not vm:
         raise KeyError(sid)
 
-    _vmm_writable_dir(sid, snap_dir)
-    sock = vm["sock"]
-    # 预检:helper 不支持 strict-stop 时,pause / 打快照之后也停不掉 VMM(stop-strict 会被拒绝),
-    # 只会把 guest 留在暂停态再返回 409。在改动 guest 之前就拒绝;"只差停止"的重试不受影响。
-    # 检测到回收信号后不预检(协调方决定):节点即将消失,让持久快照照常落到 EBS 供人工恢复;
-    # stop-strict 仍是最终门槛,停止未确认的处理(409、保留文件、suspending、疏散记 checkpoint_failed)不变。
+    # 预检(每次现查):helper 不支持 strict-stop 时,pause / 打快照之后也停不掉 VMM(stop-strict
+    # 会被拒绝),只会把 guest 留在暂停态再返回 409。在任何改动(含建目录 / chown)之前就拒绝;
+    # "只差停止"的重试不受影响。唯一例外是内部 Spot 回收 checkpoint(协调方决定):节点即将消失,
+    # 让持久快照照常落到 EBS 供人工恢复;stop-strict 仍是最终门槛,停止未确认的处理
+    # (409、保留文件、suspending、疏散记 checkpoint_failed)不变。普通 /vm/suspend 始终预检。
     if (vm.get("suspend_pending_stop") != snap_dir and vm.get("runtime_unit")
-            and not _RECLAIM_STATE.get("detected")
+            and not reclaim_checkpoint
             and not _host_strict_stop_available()):
         log_event("error", "suspend_helper_lacks_strict_stop", sandbox_id=sid)
         raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
+
+    _vmm_writable_dir(sid, snap_dir)
+    sock = vm["sock"]
 
     # 方案 B：JuiceFS 模式下，暂停前先 flush 脏页到 S3
     # writeback 缓存里的脏页只有 flush 后才安全。
@@ -4614,7 +4615,7 @@ def _heartbeat_once() -> None:
         ":recovery_group": {"S": recovery_group},
         # 不兼容的 Firecracker(< FC_MIN_VERSION)或缺 strict-stop 的旧 helper 按 draining 发布,
         # 控制面不再往这里放置。
-        ":draining": {"BOOL": draining or not _firecracker_compatible()},
+        ":draining": {"BOOL": draining or not _firecracker_compatible(fresh=True)},
         ":phase": {"S": reclaim_phase},
         ":session": {"S": reclaim_session_id},
         ":vcpu_free": {"N": str(_vcpu_usage()["vcpu_free"])},
@@ -5491,7 +5492,7 @@ def _checkpoint_one(
                 # asynchronous and must not consume the 120-second window.
                 "upload_s3": False,
                 "s3_prefix": "",
-            })
+            }, reclaim_checkpoint=True)
         elapsed = time.monotonic() - started
         completed_at = _now_iso()
         fields = {
