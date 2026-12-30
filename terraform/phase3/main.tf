@@ -58,11 +58,11 @@ variable "cluster_name" {
 
 variable "kubernetes_version" {
   type        = string
-  default     = "1.37"
-  description = "EKS 集群与所有托管节点组的 Kubernetes 版本(standard support)。查询当前支持的版本:aws eks describe-cluster-versions --region us-east-1。已有集群只能逐个小版本升级(如 1.31 -> 1.32 -> ...),本变量默认值升级不会替已有集群完成这一过程。Karpenter(stage2,可选)须使用与之兼容的版本,见 karpenter_chart_version。"
+  default     = null
+  description = "EKS 集群与所有托管节点组的 Kubernetes 版本,必须显式传入(没有默认值,防止已有集群被隐式升级)。新部署用当前 standard support 的版本(撰写时 1.37;查询:aws eks describe-cluster-versions --region us-east-1)。已有集群必须传入它当前运行的版本,并只能逐个小版本升级(如 1.31 -> 1.32 -> ...),不要一次跨多个小版本。Karpenter(stage2,可选)须使用与之兼容的版本,见 karpenter_chart_version。"
   validation {
-    condition     = can(regex("^1\\.[0-9]+$", var.kubernetes_version))
-    error_message = "kubernetes_version 必须形如 1.37。"
+    condition     = var.kubernetes_version != null && can(regex("^1\\.[0-9]+$", var.kubernetes_version))
+    error_message = "必须显式传入 kubernetes_version,形如 1.37:新部署用当前 standard support 版本;已有集群传入它当前运行的版本(不要隐式升级,且只能逐个小版本升级)。"
   }
 }
 
@@ -342,14 +342,23 @@ data "aws_partition" "deploy_guard" {
 }
 
 # 公网 API allowlist 过宽只警告、不拒绝(兼容原有行为):check 块失败只产生 warning,不阻断 plan/apply。
+locals {
+  # null(未传)按空列表处理,避免 check 里对 null 求 length;未传由 deploy_guard 拒绝
+  public_allowlist = var.endpoint_public_access_cidrs == null ? [] : var.endpoint_public_access_cidrs
+}
+
 check "wide_public_allowlist" {
   assert {
-    condition = !var.endpoint_public_access || var.endpoint_public_access_cidrs == null || (
-      length(var.endpoint_public_access_cidrs) > 0 &&
-      alltrue([
-        for c in var.endpoint_public_access_cidrs :
-        try(tonumber(split("/", c)[1]) >= 8, false)
-      ])
+    condition = (
+      !var.endpoint_public_access ||
+      var.endpoint_public_access_cidrs == null ||
+      (
+        length(local.public_allowlist) > 0 &&
+        alltrue([
+          for c in local.public_allowlist :
+          try(tonumber(split("/", c)[1]) >= 8, false)
+        ])
+      )
     )
     error_message = "endpoint_public_access_cidrs 为空或含宽于 /8 的网段(如 0.0.0.0/0):EKS 公网 API endpoint 将对大范围/全网开放(仍受 IAM 鉴权)。建议收窄到自己的出口 IP(/32),或设 endpoint_public_access=false 使用私有部署。"
   }

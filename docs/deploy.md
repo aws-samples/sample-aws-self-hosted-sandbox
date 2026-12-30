@@ -128,6 +128,9 @@ export AWS_REGION=us-east-1
 export NODE_ARCH=arm64
 export SANDBOX_INSTANCE_TYPE=c6g.metal
 export SANDBOX_AZ_INDEX=0
+# 新部署用当前 standard support 版本（aws eks describe-cluster-versions --region us-east-1）。
+# 已有集群必须填它当前运行的版本，且只能逐个小版本升级——不要隐式升级。
+export KUBERNETES_VERSION=1.37
 export SYSTEM_INSTANCE_TYPE=m7g.large
 export SYSTEM_NODE_COUNT=2
 
@@ -240,6 +243,7 @@ BUCKET="my-sandbox-snapshots-${ACCT}"
 
 terraform init && terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
   -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \
@@ -280,7 +284,7 @@ EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery st
 **必须**经单个 NAT Gateway 出网（占 1 个只出不进的 EIP，无入站暴露；VPC endpoints 只是附加项，
 不支持无 NAT 的纯 endpoints 模式），只能通过 **SSM Session Manager** 访问。
 所有新变量默认值都保持原行为（`endpoint_public_access_cidrs` 仍是必须显式传入的变量，任何列表都被接受）；
-除 Kubernetes 版本升级外（见下方 `kubernetes_version`），现有部署 `terraform plan` 无资源、无 output 变化。
+除新增的必填变量 `kubernetes_version`（见下方）外，现有部署传入其当前版本后 `terraform plan` 无资源、无 output 变化。
 
 > ⚠️ **只用于新建集群**：已有集群把 `nodes_in_private_subnets` 从 false 改为 true 会更换节点组子网，
 > Terraform 将**替换全部 system / sandbox / standby 节点组**，运行中的沙盒中断、节点本地数据丢失。
@@ -295,18 +299,36 @@ EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery st
 > 若为空或含宽于 /8 的网段（如 `0.0.0.0/0`，等于对全网开放 API，仍受 IAM 鉴权），`check.wide_public_allowlist`
 > 会在 plan/apply 输出 warning。建议改成实际出口 IP（`/32`），或用私有部署关闭公网 endpoint。
 >
-> **Kubernetes 版本**：phase3 新增 `kubernetes_version`（默认 `1.37`，统一用于 EKS 控制面与所有托管节点组）。原先硬编码的
-> 1.31 在 us-east-1 已是不再受支持的版本（`aws eks describe-cluster-versions --region us-east-1` 可查），新集群无法创建。
-> **已有集群只能逐个小版本升级**（1.31 → 1.32 → … → 1.37），本变更不替已有集群做这件事：已有集群请显式传
-> `-var="kubernetes_version=<当前版本>"` 保持不动，再自行逐版本升级。stage2 的 Karpenter（可选）chart 同步升到 `1.15.3`
-> （变量 `karpenter_chart_version`；旧的 1.3.3 最高只支持 k8s 1.32，1.37 需要 Karpenter ≥ 1.15），并补了新版需要的只读 IAM 权限。
+> **Kubernetes 版本（必填，无默认值）**：phase3 新增 `kubernetes_version`，统一用于 EKS 控制面与所有托管节点组，
+> 缺省/格式错误会在 plan 阶段报错——这是为了绝不隐式升级已有集群。原先硬编码的 1.31 在 us-east-1 已是不再受支持的版本
+> （`aws eks describe-cluster-versions --region us-east-1` 可查），新集群无法创建，所以新部署请传当前 standard support 的版本
+> （撰写时 `1.37`，见 Step 0.5 的 `KUBERNETES_VERSION`）。**已有集群必须传入它当前运行的版本，且只能逐个小版本升级**
+> （1.31 → 1.32 → … → 1.37），本变更不替已有集群做这件事。
+>
+> **Karpenter（stage2，可选）**：`install_karpenter=true` 时必须显式传 `karpenter_chart_version`（无默认值，同样为了不隐式升级）。
+> 新部署 k8s 1.37 用 `1.15.3`（兼容矩阵：k8s 1.35 需 Karpenter ≥ 1.9，1.36 需 ≥ 1.13，1.37 需 ≥ 1.15；旧的 1.3.3 最高只支持 k8s 1.32）。
+> 控制器 chart 升级**不会**升级已有 CRD，所以 stage2 现在用独立的 `karpenter-crd` chart（同版本）先于控制器安装，控制器 `skip_crds`。
+> 控制器策略补了新版需要的只读权限（`ec2:DescribeCapacityReservations`、`ec2:DescribeInstanceStatus`、`iam:ListInstanceProfiles`）。
+>
+> **已有 Karpenter 安装的升级顺序**（与 EKS 逐小版本升级交错进行，Karpenter 版本必须始终兼容当前 k8s 版本）：
+> 1. 查兼容矩阵，确定下一个 k8s 小版本所需的 Karpenter 版本；需要时先升 Karpenter，再升 k8s（或先升 k8s 到仍兼容的版本）。
+> 2. 让 `karpenter-crd` 接管已有 CRD（旧安装由 karpenter chart 创建，helm 不会自动接管）：
+>    ```bash
+>    for crd in nodepools.karpenter.sh nodeclaims.karpenter.sh ec2nodeclasses.karpenter.k8s.aws nodeoverlays.karpenter.sh; do
+>      kubectl get crd $crd >/dev/null 2>&1 || continue
+>      kubectl label crd $crd app.kubernetes.io/managed-by=Helm --overwrite
+>      kubectl annotate crd $crd meta.helm.sh/release-name=karpenter-crd meta.helm.sh/release-namespace=karpenter --overwrite
+>    done
+>    ```
+> 3. stage2 `terraform apply -var="karpenter_chart_version=<目标版本>"`：先升 `karpenter-crd`（更新 CRD），再升控制器。
+> 4. 确认 `kubectl get nodepool,ec2nodeclass` 正常、控制器 Pod Ready 后，再升级下一个 k8s 小版本。
 
 | 变量（phase3） | 默认 | 私有部署 | 说明 |
 |---|---|---|---|
 | `endpoint_public_access` | `true` | `false` | 关闭 EKS 公网 API endpoint |
 | `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false；私有节点 / 跳板模式必须为 true |
 | `endpoint_public_access_cidrs` | 无（必填） | 不传 | 仅公网 endpoint 开启时必须显式传入；宽于 /8 或空列表只触发 warning |
-| `kubernetes_version` | `1.37` | 同 | EKS 与节点组的 Kubernetes 版本；已有集群只能逐小版本升级 |
+| `kubernetes_version` | 无（必填） | 同（新部署 `1.37`） | EKS 与节点组的 Kubernetes 版本；已有集群传当前版本，只能逐小版本升级 |
 | `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；自动给节点角色挂 `AmazonSSMManagedInstanceCore`；公有子网去掉 `kubernetes.io/role/elb` 标签（只是辅助，真正的 LB 暴露控制在 stage2 的 admission policy，见下） |
 | `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个只出不进的 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
 | `enable_vpc_endpoints` | `false` | 可选 | NAT 之外的附加项：S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443，只建在服务实际提供的 AZ）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |
@@ -324,6 +346,7 @@ BUCKET="my-sandbox-snapshots-${ACCT}"
 
 terraform init && terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
   -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \
@@ -1091,6 +1114,7 @@ MY_IP=$(curl -s https://checkip.amazonaws.com)
 ACCT=$(aws sts get-caller-identity --query Account --output text)
 cd ../phase3 && terraform destroy -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
   -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \

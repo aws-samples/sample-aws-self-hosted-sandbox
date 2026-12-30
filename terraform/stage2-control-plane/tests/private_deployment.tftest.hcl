@@ -8,11 +8,12 @@ mock_provider "null" {}
 mock_provider "random" {}
 
 variables {
-  litellm_master_key  = "test-master-key"
-  sandbox_image       = "example/sandbox:test"
-  control_plane_image = "example/control-plane:test"
-  node_agent_image    = "example/node-agent:test"
-  install_karpenter   = true
+  litellm_master_key      = "test-master-key"
+  sandbox_image           = "example/sandbox:test"
+  control_plane_image     = "example/control-plane:test"
+  node_agent_image        = "example/node-agent:test"
+  install_karpenter       = true
+  karpenter_chart_version = "1.15.3"
 }
 
 override_data {
@@ -190,4 +191,45 @@ run "reject_expose_control_plane_without_private_nginx" {
   }
 
   expect_failures = [kubernetes_ingress_v1.control_plane]
+}
+
+run "reject_karpenter_install_without_chart_version" {
+  command = plan
+
+  variables {
+    karpenter_chart_version = null
+  }
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  expect_failures = [helm_release.karpenter_crd]
+}
+
+run "karpenter_crd_installed_before_controller" {
+  command = plan
+
+  override_data {
+    target = data.aws_eks_cluster.main
+    values = {
+      endpoint              = "https://ABC.gr7.us-east-1.eks.amazonaws.com"
+      certificate_authority = [{ data = "dGVzdA==" }]
+      identity              = [{ oidc = [{ issuer = "https://oidc.eks.us-east-1.amazonaws.com/id/ABC" }] }]
+      tags                  = {}
+      vpc_config            = [{ endpoint_public_access = true, endpoint_private_access = true, vpc_id = "vpc-test" }]
+    }
+  }
+
+  assert {
+    condition     = helm_release.karpenter_crd[0].chart == "karpenter-crd" && helm_release.karpenter_crd[0].version == "1.15.3" && helm_release.karpenter[0].skip_crds
+    error_message = "CRD 应由 karpenter-crd chart 管理,控制器 chart 跳过 CRD"
+  }
 }

@@ -45,7 +45,7 @@ resource "aws_iam_role_policy" "karpenter_controller_inline" {
           "ec2:DescribeKeyPairs", "ec2:CreateFleet",
           "ec2:RunInstances", "ec2:TerminateInstances",
           "ec2:CreateTags", "ec2:DeleteTags",
-          "ec2:DescribeCapacityReservations",
+          "ec2:DescribeCapacityReservations", "ec2:DescribeInstanceStatus",
         ]
         Resource = ["*"]
       },
@@ -156,8 +156,32 @@ variable "install_karpenter" {
 
 variable "karpenter_chart_version" {
   type        = string
-  default     = "1.15.3"
-  description = "Karpenter Helm chart 版本。须与 phase3 kubernetes_version 兼容(兼容矩阵:k8s 1.35 需 Karpenter >= 1.9,1.36 需 >= 1.13,1.37 需 >= 1.15;旧的 1.3.3 最高只支持 k8s 1.32)。https://karpenter.sh/docs/upgrading/compatibility/"
+  default     = null
+  description = "Karpenter Helm chart 版本,install_karpenter=true 时必须显式传入(没有默认值,防止已有安装被隐式升级;控制器升级不会升级已有 CRD,见下方 karpenter-crd)。须与 phase3 kubernetes_version 兼容:k8s 1.35 需 Karpenter >= 1.9,1.36 需 >= 1.13,1.37 需 >= 1.15;旧的 1.3.3 最高只支持 k8s 1.32。新部署(k8s 1.37)用 1.15.3。https://karpenter.sh/docs/upgrading/compatibility/"
+}
+
+# Karpenter CRD 单独用 karpenter-crd chart 安装/升级:helm 只在首次安装时创建 chart 内的 CRD,
+# 控制器 chart 升级不会更新已有 CRD。必须先于控制器 release,且版本与控制器一致。
+# 已有 CRD 来自旧的 karpenter chart 安装时,先让 karpenter-crd 接管(见 docs/deploy.md「Karpenter 升级顺序」):
+#   for crd in nodepools.karpenter.sh nodeclaims.karpenter.sh ec2nodeclasses.karpenter.k8s.aws nodeoverlays.karpenter.sh; do
+#     kubectl label crd $crd app.kubernetes.io/managed-by=Helm --overwrite
+#     kubectl annotate crd $crd meta.helm.sh/release-name=karpenter-crd meta.helm.sh/release-namespace=karpenter --overwrite
+#   done
+resource "helm_release" "karpenter_crd" {
+  count            = var.install_karpenter ? 1 : 0
+  name             = "karpenter-crd"
+  repository       = "oci://public.ecr.aws/karpenter"
+  chart            = "karpenter-crd"
+  version          = var.karpenter_chart_version
+  namespace        = "karpenter"
+  create_namespace = true
+
+  lifecycle {
+    precondition {
+      condition     = var.karpenter_chart_version != null
+      error_message = "install_karpenter=true 必须显式传入 karpenter_chart_version(没有默认值,避免隐式升级已有安装)。新部署 k8s 1.37 用 1.15.3;已有安装传入当前版本,并按 docs/deploy.md 的 Karpenter 升级顺序升级。"
+    }
+  }
 }
 
 resource "helm_release" "karpenter" {
@@ -168,6 +192,15 @@ resource "helm_release" "karpenter" {
   version          = var.karpenter_chart_version
   namespace        = "karpenter"
   create_namespace = true
+  skip_crds        = true # CRD 由 helm_release.karpenter_crd 管理
+  depends_on       = [helm_release.karpenter_crd]
+
+  lifecycle {
+    precondition {
+      condition     = var.karpenter_chart_version != null
+      error_message = "install_karpenter=true 必须显式传入 karpenter_chart_version。"
+    }
+  }
 
   set {
     name  = "settings.clusterName"

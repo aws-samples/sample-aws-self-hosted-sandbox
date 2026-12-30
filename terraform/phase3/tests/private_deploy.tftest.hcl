@@ -3,7 +3,8 @@
 # 覆盖:默认拓扑不变、私有拓扑无公网暴露、组合校验(含 -target 场景所依赖的 deploy_guard)。
 
 variables {
-  rootfs_s3_uri = "s3://example-bucket/rootfs/amd64/min-rootfs.tar.gz"
+  rootfs_s3_uri      = "s3://example-bucket/rootfs/amd64/min-rootfs.tar.gz"
+  kubernetes_version = "1.37"
 }
 
 run "default_node_subnets_public" {
@@ -200,4 +201,23 @@ run "reject_both_endpoints_off" {
     endpoint_private_access = false
   }
   expect_failures = [data.aws_partition.deploy_guard]
+}
+
+# kubernetes_version 必须显式传入:未传(null)或格式错误都在 plan 阶段失败,避免已有集群被隐式升级
+run "reject_missing_kubernetes_version" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["203.0.113.1/32"]
+    kubernetes_version           = null
+  }
+  expect_failures = [var.kubernetes_version]
+}
+
+run "reject_malformed_kubernetes_version" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["203.0.113.1/32"]
+    kubernetes_version           = "v1.37"
+  }
+  expect_failures = [var.kubernetes_version]
 }

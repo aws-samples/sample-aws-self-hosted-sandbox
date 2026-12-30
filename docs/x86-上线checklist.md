@@ -50,6 +50,7 @@ MY_IP=$(curl -s https://checkip.amazonaws.com)
 terraform init -upgrade
 terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION:?新部署填当前 standard support 版本(如 1.37)；已有集群填其当前版本}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="sandbox_az_index=${SANDBOX_AZ_INDEX}" \
   -var="system_instance_type=${SYSTEM_INSTANCE_TYPE}" \

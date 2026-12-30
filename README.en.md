@@ -217,8 +217,12 @@ MY_IP=$(curl -s https://checkip.amazonaws.com)
 # Choose one:
 NODE_ARCH=arm64; SANDBOX_INSTANCE_TYPE=c6g.metal
 # NODE_ARCH=amd64; SANDBOX_INSTANCE_TYPE=i7i.8xlarge
+# Required, no default: current standard-support version for new deployments; an existing cluster must
+# pass the version it runs today and upgrade one minor at a time (never an implicit upgrade).
+KUBERNETES_VERSION=1.37
 terraform init && terraform apply -auto-approve \
   -var="node_arch=${NODE_ARCH}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
   -var="endpoint_public_access_cidrs=[\"${MY_IP}/32\"]"
 aws eks update-kubeconfig --name claude-sbx --region us-east-1
@@ -406,6 +410,7 @@ fi
 
 MY_IP=$(curl -s https://checkip.amazonaws.com)
 cd ../phase3 && terraform destroy -auto-approve \
+  -var="kubernetes_version=${KUBERNETES_VERSION}" \
   -var="endpoint_public_access_cidrs=[\"${MY_IP}/32\"]"
 # If VPC deletion stalls (>5min), the EKS-managed eks-cluster-sg is usually the culprit; delete it:
 #   SG=$(aws ec2 describe-security-groups --region us-east-1 \
@@ -438,9 +443,12 @@ The quick start above is the POC topology: a public EKS API endpoint (narrowed b
 production accounts, phase3 supports a private topology. All new variables default to the old
 behaviour (`endpoint_public_access_cidrs` must still be passed explicitly; an overly wide list such as
 `0.0.0.0/0` only produces a warning, it is not rejected). phase3 now takes the Kubernetes version from
-`kubernetes_version` (default 1.37; the previously hard-coded 1.31 is no longer supported in us-east-1).
-Existing clusters can only upgrade one minor version at a time and this change does not do that for
-them: pass their current version explicitly to leave them untouched.
+`kubernetes_version`, which is required and has no default so an existing cluster is never upgraded
+implicitly (new deployments: 1.37; the previously hard-coded 1.31 is no longer supported in us-east-1).
+Existing clusters must pass the version they run today and can only upgrade one minor version at a
+time; this change does not do that for them. Optional Karpenter now needs an explicit
+`karpenter_chart_version` and installs its CRDs through the `karpenter-crd` chart (upgrade order in
+[docs/deploy.md](docs/deploy.md)).
 
 > ⚠️ Use the private topology for new clusters only: switching `nodes_in_private_subnets` to true on
 > an existing cluster replaces every node group, interrupting running sandboxes and losing
@@ -462,6 +470,7 @@ cd terraform/phase3
 terraform init
 terraform apply \
   -var="node_arch=${NODE_ARCH}" -var="sandbox_instance_type=${SANDBOX_INSTANCE_TYPE}" \
+  -var="kubernetes_version=${KUBERNETES_VERSION:-1.37}" \
   -var="rootfs_s3_uri=s3://${BUCKET}/${ROOTFS_KEY}" \
   -var="endpoint_public_access=false" \
   -var="nodes_in_private_subnets=true" \
