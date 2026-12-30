@@ -45,6 +45,7 @@ resource "aws_iam_role_policy" "karpenter_controller_inline" {
           "ec2:DescribeKeyPairs", "ec2:CreateFleet",
           "ec2:RunInstances", "ec2:TerminateInstances",
           "ec2:CreateTags", "ec2:DeleteTags",
+          "ec2:DescribeCapacityReservations",
         ]
         Resource = ["*"]
       },
@@ -53,6 +54,7 @@ resource "aws_iam_role_policy" "karpenter_controller_inline" {
         Action = [
           "iam:PassRole",
           "iam:GetInstanceProfile",
+          "iam:ListInstanceProfiles",
           "iam:CreateInstanceProfile",
           "iam:DeleteInstanceProfile",
           "iam:AddRoleToInstanceProfile",
@@ -152,12 +154,18 @@ variable "install_karpenter" {
   # 已验证可用命令：python3 -c "..." && helm upgrade --install karpenter oci://...
 }
 
+variable "karpenter_chart_version" {
+  type        = string
+  default     = "1.15.3"
+  description = "Karpenter Helm chart 版本。须与 phase3 kubernetes_version 兼容(兼容矩阵:k8s 1.35 需 Karpenter >= 1.9,1.36 需 >= 1.13,1.37 需 >= 1.15;旧的 1.3.3 最高只支持 k8s 1.32)。https://karpenter.sh/docs/upgrading/compatibility/"
+}
+
 resource "helm_release" "karpenter" {
   count            = var.install_karpenter ? 1 : 0
   name             = "karpenter"
   repository       = "oci://public.ecr.aws/karpenter"
   chart            = "karpenter"
-  version          = "1.3.3" # 与手动安装版本一致
+  version          = var.karpenter_chart_version
   namespace        = "karpenter"
   create_namespace = true
 

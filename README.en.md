@@ -436,9 +436,11 @@ done
 The quick start above is the POC topology: a public EKS API endpoint (narrowed by
 `endpoint_public_access_cidrs`) and nodes in public subnets with public IPs. For shared or
 production accounts, phase3 supports a private topology. All new variables default to the old
-behaviour: an existing deployment whose `endpoint_public_access_cidrs` are /8 or narrower plans with
-no changes. One intentional, security-motivated breaking change: with the public endpoint on, an empty
-list, an invalid CIDR, or any range wider than /8 (for example `0.0.0.0/0`) is now rejected at plan time.
+behaviour (`endpoint_public_access_cidrs` must still be passed explicitly; an overly wide list such as
+`0.0.0.0/0` only produces a warning, it is not rejected). phase3 now takes the Kubernetes version from
+`kubernetes_version` (default 1.37; the previously hard-coded 1.31 is no longer supported in us-east-1).
+Existing clusters can only upgrade one minor version at a time and this change does not do that for
+them: pass their current version explicitly to leave them untouched.
 
 > ⚠️ Use the private topology for new clusters only: switching `nodes_in_private_subnets` to true on
 > an existing cluster replaces every node group, interrupting running sandboxes and losing

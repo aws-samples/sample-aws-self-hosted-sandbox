@@ -127,17 +127,41 @@ run "private_topology_no_public_exposure" {
   }
 }
 
-run "reject_empty_public_cidrs" {
+run "reject_omitted_public_cidrs" {
   command         = plan
   expect_failures = [data.aws_partition.deploy_guard]
 }
 
-run "reject_split_world_cidrs" {
+# 兼容原有行为:过宽/空的公网 allowlist 不被拒绝,只触发 check 警告
+run "wide_public_cidrs_warn_not_reject" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["0.0.0.0/0"]
+  }
+  expect_failures = [check.wide_public_allowlist]
+}
+
+run "split_world_cidrs_warn_not_reject" {
   command = plan
   variables {
     endpoint_public_access_cidrs = ["0.0.0.0/1", "128.0.0.0/1"]
   }
-  expect_failures = [data.aws_partition.deploy_guard]
+  expect_failures = [check.wide_public_allowlist]
+}
+
+run "empty_public_cidrs_warn_not_reject" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = []
+  }
+  expect_failures = [check.wide_public_allowlist]
+}
+
+run "narrow_public_cidrs_no_warning" {
+  command = plan
+  variables {
+    endpoint_public_access_cidrs = ["203.0.113.1/32", "10.0.0.0/8"]
+  }
 }
 
 run "reject_private_nodes_without_nat" {

@@ -279,8 +279,8 @@ aws autoscaling describe-scaling-activities --region "$AWS_REGION" \
 EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery standby）放私有子网、无公网 IP，
 **必须**经单个 NAT Gateway 出网（占 1 个只出不进的 EIP，无入站暴露；VPC endpoints 只是附加项，
 不支持无 NAT 的纯 endpoints 模式），只能通过 **SSM Session Manager** 访问。
-所有新变量默认值都保持原行为：`endpoint_public_access_cidrs` 为 /8 或更窄网段的现有部署，`terraform plan`
-无资源、无 output 变化（唯一例外见下方"有意的迁移点"：更宽的网段现在会被拒绝，这是出于安全的不兼容变化）。
+所有新变量默认值都保持原行为（`endpoint_public_access_cidrs` 仍是必须显式传入的变量，任何列表都被接受）；
+除 Kubernetes 版本升级外（见下方 `kubernetes_version`），现有部署 `terraform plan` 无资源、无 output 变化。
 
 > ⚠️ **只用于新建集群**：已有集群把 `nodes_in_private_subnets` 从 false 改为 true 会更换节点组子网，
 > Terraform 将**替换全部 system / sandbox / standby 节点组**，运行中的沙盒中断、节点本地数据丢失。
@@ -288,19 +288,25 @@ EKS API 只开私网 endpoint，所有节点组（system / sandbox / recovery st
 >
 > 组合校验写在 `data.aws_partition.deploy_guard` 的 precondition 里，`module.eks` 与跳板都引用它，
 > 因此 `terraform apply -target=module.eks` 也会执行（不使用跨变量 validation，不提高 Terraform 版本要求）：两个 endpoint 不能同时关闭；
-> 公网 endpoint 开启时 `endpoint_public_access_cidrs` 必须非空、为合法 CIDR 且前缀不短于 /8；私有节点必须开 NAT；
+> 公网 endpoint 开启时必须显式传入 `endpoint_public_access_cidrs`（与原来的必填变量一致）；私有节点必须开 NAT；
 > 私有节点与跳板必须开私网 endpoint（否则 API 流量经 NAT EIP 走公网 endpoint，被 CIDR 白名单拦截）；跳板需要私有节点。
 >
-> **有意的迁移点（安全收紧）**：原来 `endpoint_public_access_cidrs` 是必填变量，任何值都被接受，
-> 显式传 `[]`、`["0.0.0.0/0"]` 或 `["0.0.0.0/1","128.0.0.0/1"]` 都会把公网 API 开放给全网。现在公网 endpoint 开启时，
-> 空列表、非法 CIDR 和前缀短于 /8 的网段会在 plan 阶段被拒绝；/8 及更窄的写法（含 Step 2 推荐的 `/32`）不受影响。
-> 现有部署若用了更宽的网段，升级后 plan 会报错，请改成实际出口网段。
+> **过宽的公网 allowlist 只警告、不拒绝**：公网 endpoint 开启时，`endpoint_public_access_cidrs` 沿用原有行为接受任何列表；
+> 若为空或含宽于 /8 的网段（如 `0.0.0.0/0`，等于对全网开放 API，仍受 IAM 鉴权），`check.wide_public_allowlist`
+> 会在 plan/apply 输出 warning。建议改成实际出口 IP（`/32`），或用私有部署关闭公网 endpoint。
+>
+> **Kubernetes 版本**：phase3 新增 `kubernetes_version`（默认 `1.37`，统一用于 EKS 控制面与所有托管节点组）。原先硬编码的
+> 1.31 在 us-east-1 已是不再受支持的版本（`aws eks describe-cluster-versions --region us-east-1` 可查），新集群无法创建。
+> **已有集群只能逐个小版本升级**（1.31 → 1.32 → … → 1.37），本变更不替已有集群做这件事：已有集群请显式传
+> `-var="kubernetes_version=<当前版本>"` 保持不动，再自行逐版本升级。stage2 的 Karpenter（可选）chart 同步升到 `1.15.3`
+> （变量 `karpenter_chart_version`；旧的 1.3.3 最高只支持 k8s 1.32，1.37 需要 Karpenter ≥ 1.15），并补了新版需要的只读 IAM 权限。
 
 | 变量（phase3） | 默认 | 私有部署 | 说明 |
 |---|---|---|---|
 | `endpoint_public_access` | `true` | `false` | 关闭 EKS 公网 API endpoint |
 | `endpoint_private_access` | `true` | `true` | 私网 endpoint；与上面不能同时为 false；私有节点 / 跳板模式必须为 true |
-| `endpoint_public_access_cidrs` | `[]` | 不传 | 仅公网 endpoint 开启时必填：非空、合法 CIDR、前缀不短于 /8 |
+| `endpoint_public_access_cidrs` | 无（必填） | 不传 | 仅公网 endpoint 开启时必须显式传入；宽于 /8 或空列表只触发 warning |
+| `kubernetes_version` | `1.37` | 同 | EKS 与节点组的 Kubernetes 版本；已有集群只能逐小版本升级 |
 | `nodes_in_private_subnets` | `false` | `true` | 三类节点组全放私有子网；VPC 不再给公有子网自动分配公网 IP；自动给节点角色挂 `AmazonSSMManagedInstanceCore`；公有子网去掉 `kubernetes.io/role/elb` 标签（只是辅助，真正的 LB 暴露控制在 stage2 的 admission policy，见下） |
 | `enable_nat_gateway` | `false` | `true` | 单 NAT Gateway（1 个只出不进的 EIP）。私有节点**必须**开：bootstrap 从 GitHub 下载 Firecracker、dnf / juicefs.com 装包，LiteLLM 镜像在 ghcr.io |
 | `enable_vpc_endpoints` | `false` | 可选 | NAT 之外的附加项：S3 / DynamoDB gateway endpoint + `vpc_interface_endpoint_services` 的 interface endpoint（私有 DNS，SG 只放行 VPC CIDR 的 443，只建在服务实际提供的 AZ）。AWS API 流量不出 VPC、省 NAT 流量费；interface endpoint 按小时 × AZ 计费 |

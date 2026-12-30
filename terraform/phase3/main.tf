@@ -56,6 +56,16 @@ variable "cluster_name" {
   default = "claude-sbx"
 }
 
+variable "kubernetes_version" {
+  type        = string
+  default     = "1.37"
+  description = "EKS 集群与所有托管节点组的 Kubernetes 版本(standard support)。查询当前支持的版本:aws eks describe-cluster-versions --region us-east-1。已有集群只能逐个小版本升级(如 1.31 -> 1.32 -> ...),本变量默认值升级不会替已有集群完成这一过程。Karpenter(stage2,可选)须使用与之兼容的版本,见 karpenter_chart_version。"
+  validation {
+    condition     = can(regex("^1\\.[0-9]+$", var.kubernetes_version))
+    error_message = "kubernetes_version 必须形如 1.37。"
+  }
+}
+
 variable "node_arch" {
   type        = string
   default     = "amd64"
@@ -231,8 +241,8 @@ locals {
 
 variable "endpoint_public_access_cidrs" {
   type        = list(string)
-  default     = []
-  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必填(非空、合法、前缀不短于 /8),收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。endpoint_public_access=false 时忽略。组合校验见 data.aws_partition.deploy_guard。"
+  default     = null
+  description = "允许访问 EKS 公网 API endpoint 的来源 CIDR。endpoint_public_access=true(默认)时必须显式传入(与原来的必填变量一致;不传会在 plan 阶段报错),收窄到自己的 IP:terraform apply -var='endpoint_public_access_cidrs=[\"'$(curl -s https://checkip.amazonaws.com)'/32\"]'。沿用原有行为接受任何列表,但宽于 /8(含 0.0.0.0/0)或空列表会触发 check.wide_public_allowlist 警告。endpoint_public_access=false 时忽略。"
 }
 
 # ---------- 私有部署(Private deployment)开关 ----------
@@ -313,14 +323,8 @@ data "aws_partition" "deploy_guard" {
       error_message = "endpoint_public_access 与 endpoint_private_access 不能同时为 false。"
     }
     precondition {
-      condition = !var.endpoint_public_access || (
-        length(var.endpoint_public_access_cidrs) > 0 &&
-        alltrue([
-          for c in var.endpoint_public_access_cidrs :
-          can(cidrhost(c, 0)) && try(tonumber(split("/", c)[1]) >= 8, false)
-        ])
-      )
-      error_message = "endpoint_public_access=true 时必须传入收窄的 endpoint_public_access_cidrs:非空、合法 CIDR、前缀不短于 /8(拒绝 0.0.0.0/0 以及 0.0.0.0/1+128.0.0.0/1 这类拼出全网的写法;空列表会落到 AWS 默认 0.0.0.0/0)。若不需要公网 API,设 endpoint_public_access=false。"
+      condition     = !var.endpoint_public_access || var.endpoint_public_access_cidrs != null
+      error_message = "endpoint_public_access=true 时必须显式传入 endpoint_public_access_cidrs(原来就是必填变量);若不需要公网 API,设 endpoint_public_access=false。"
     }
     precondition {
       condition     = !var.nodes_in_private_subnets || var.enable_nat_gateway
@@ -334,6 +338,20 @@ data "aws_partition" "deploy_guard" {
       condition     = !var.create_ssm_jump_host || var.nodes_in_private_subnets
       error_message = "create_ssm_jump_host=true 需要 nodes_in_private_subnets=true(并因此 enable_nat_gateway=true),否则跳板所在私有子网没有出网路径,SSM agent 无法注册。"
     }
+  }
+}
+
+# 公网 API allowlist 过宽只警告、不拒绝(兼容原有行为):check 块失败只产生 warning,不阻断 plan/apply。
+check "wide_public_allowlist" {
+  assert {
+    condition = !var.endpoint_public_access || var.endpoint_public_access_cidrs == null || (
+      length(var.endpoint_public_access_cidrs) > 0 &&
+      alltrue([
+        for c in var.endpoint_public_access_cidrs :
+        try(tonumber(split("/", c)[1]) >= 8, false)
+      ])
+    )
+    error_message = "endpoint_public_access_cidrs 为空或含宽于 /8 的网段(如 0.0.0.0/0):EKS 公网 API endpoint 将对大范围/全网开放(仍受 IAM 鉴权)。建议收窄到自己的出口 IP(/32),或设 endpoint_public_access=false 使用私有部署。"
   }
 }
 
@@ -498,7 +516,7 @@ module "eks" {
   version = "~> 21.0"
 
   name               = var.cluster_name
-  kubernetes_version = "1.31"
+  kubernetes_version = var.kubernetes_version
 
   # EKS module v21 disables legacy self-managed add-on bootstrap. Declare the
   # managed add-ons explicitly so a new node has CNI before it joins.
@@ -524,7 +542,7 @@ module "eks" {
   # 引用 deploy_guard 让组合校验先于 EKS 执行(含 -target=module.eks);值恒等于 var.endpoint_public_access。
   endpoint_public_access  = data.aws_partition.deploy_guard.partition != "" && var.endpoint_public_access
   endpoint_private_access = var.endpoint_private_access
-  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——由 data.aws_partition.deploy_guard 拒绝空列表/短于 /8 的网段。
+  # 收窄到指定 CIDR;留空时模块默认 0.0.0.0/0(对全网开放)——不传(null)由 data.aws_partition.deploy_guard 拒绝;过宽网段由 check.wide_public_allowlist 警告。
   # 公网 endpoint 关闭时不传(AWS 忽略该字段)。
   endpoint_public_access_cidrs             = var.endpoint_public_access ? var.endpoint_public_access_cidrs : null
   enable_cluster_creator_admin_permissions = true
@@ -542,7 +560,7 @@ module "eks" {
   # - sandbox_*:只承载 node-agent + Firecracker microVM，带 NoSchedule 污点。
   eks_managed_node_groups = merge({
     system_arm64 = {
-      kubernetes_version = "1.31"
+      kubernetes_version = var.kubernetes_version
       ami_type           = "AL2023_ARM_64_STANDARD"
       instance_types     = [var.system_instance_type]
       capacity_type      = "ON_DEMAND"
@@ -573,7 +591,7 @@ module "eks" {
     }
 
     "sandbox_${var.node_arch}" = {
-      kubernetes_version = "1.31"
+      kubernetes_version = var.kubernetes_version
       ami_type           = local.node_arch_cfg.ami_type
       instance_types     = [local.sandbox_instance_type]
       # M2:默认 ON_DEMAND(非破坏);设 var.sandbox_capacity_type=SPOT 让沙盒池变抢占实例。
@@ -815,7 +833,7 @@ module "eks" {
     "sandbox_standby_${az_index}" => {
       name               = "${var.cluster_name}-recovery-${az_index}"
       use_name_prefix    = false
-      kubernetes_version = "1.31"
+      kubernetes_version = var.kubernetes_version
       ami_type           = local.node_arch_cfg.ami_type
       instance_types     = [local.sandbox_instance_type]
       capacity_type      = "ON_DEMAND"

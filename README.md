@@ -455,9 +455,10 @@ health=`OK` 且临时账号残留为 0。部署参数和验证命令见
 ### 私有部署（无公网暴露）
 
 上面的快速开始是 POC 拓扑：公网 EKS API endpoint（按 `endpoint_public_access_cidrs` 收窄）、节点在公有子网带公网 IP。
-共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为：`endpoint_public_access_cidrs` 为 /8 或更窄网段的现有部署
-`terraform plan` 无变化。唯一有意的、出于安全的不兼容变化：公网 endpoint 开启时，空列表、非法 CIDR 或宽于 /8 的网段
-（如 `0.0.0.0/0`）会在 plan 阶段被拒绝。
+共享账号 / 生产环境可用 phase3 的私有拓扑。新变量默认保持原行为（`endpoint_public_access_cidrs` 仍须显式传入，
+过宽的网段如 `0.0.0.0/0` 只触发 warning，不拒绝）。phase3 的 Kubernetes 版本现由变量 `kubernetes_version` 控制（默认 1.37，
+原硬编码的 1.31 在 us-east-1 已不受支持）；已有集群只能逐个小版本升级，本变更不替已有集群完成升级，
+请显式传入当前版本保持不动。
 
 > ⚠️ 私有部署只用于新建集群：已有集群把 `nodes_in_private_subnets` 改为 true 会替换全部节点组，
 > 运行中的沙盒中断、节点本地数据丢失。
