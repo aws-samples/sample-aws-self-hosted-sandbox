@@ -261,6 +261,7 @@ GET  /admin/images                        # 可用镜像列表(供 Portal 下拉
 > - **交互式 Web Terminal**：Portal 详情页"打开终端"一键在 guest 内起 PTY-over-WebSocket 终端(xterm.js),无需重建 rootfs。终端带独立鉴权(每次打开生成一次性 secret + Origin 校验),secret 单次有效;终端端口 7682,网关始终拒绝旧版无鉴权终端的 7681(`PROXY_DENY_PORTS` 只能追加拒绝端口);非回环入口需 HTTPS(`PROXY_BASE_URL`)。终端需要完全隔离的预览 origin(`PREVIEW_DOMAIN` + `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1`,见下文"预览来源隔离");否则 Portal 提示原因、不启动(`NEXT_PUBLIC_TERMINAL_ALLOW_SHARED_ORIGIN=1` 也无法绕过)。
 > - **文件上传/下载**：`PUT/GET /sandboxes/{id}/files?path=`(base64 over exec),Portal 详情页有拖拽上传/下载卡片。
 > - **可选鉴权**（`EXPOSE_TOKEN`）：设置后访问需带凭证。浏览器链接里的 `?token=` 只接受控制面按 `(沙盒, 端口)` 签发的短期预览能力(`GET /sandboxes/{id}/preview?port=N`,租户 API key 鉴权;有效期 `PREVIEW_CAP_TTL_S`,默认 8 小时),泄露只影响这一个沙盒端口;集群共享的 `EXPOSE_TOKEN` 不能再放进 URL,仅可由非浏览器客户端放在 `X-Sbx-Token` 头里。网关校验后会剥离这些凭证,不转发给 guest。
+> - **网关凭证头永不转发给 guest**：`Authorization`、`Proxy-Authorization`、`X-Sbx-Token` 在所有预览模式下(HTTP 与 WebSocket)都会被剥离,与是否启用 `EXPOSE_TOKEN` 无关;guest 应用需要自己的凭证请用 Cookie 或自定义头。
 > - ⚠️ **预览不走 API key 鉴权**：未设 `EXPOSE_TOKEN` 时完全公开。多租户部署必须设置 `EXPOSE_TOKEN`;建议同时设 `ALLOW_ALL_PORTS=0`(仅放行 `services` 声明端口,未声明则全部拒绝)。
 > - **预览来源隔离**：**推荐/受支持:完全隔离的预览域名(见下)**;未设 `PREVIEW_DOMAIN` 时所有沙盒共用控制面一个 origin(demo-only)。网关只放行白名单响应头;guest 的 `Set-Cookie` 去掉 `Domain`、`Path` 收窄/映射到 `/s/{id}/{port}/`,名字加命名空间前缀 `sbx.{id}.{port}.`,请求方向只转发本沙盒命名空间内的 Cookie(去前缀后);浏览器发起的 WebSocket 握手不带任何环境凭证(不转发 Cookie / `Authorization`)。始终附加 `Content-Security-Policy: sandbox allow-scripts allow-forms …; frame-ancestors 'none'`、`Cross-Origin-Opener-Policy: same-origin`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`。代价:页面是 opaque origin,依赖 `fetch`/XHR 同源接口、`document.cookie`、`localStorage`、ES module 脚本或 service worker 的应用在共享 origin 下会失效。
 >   多租户生产建议设 **`PREVIEW_DOMAIN`**(如 `preview.example.net`,通配 DNS + 证书指向控制面):预览改为每沙盒独立 origin `{PREVIEW_SCHEME}://{id}-{port}.{PREVIEW_DOMAIN}/`(`PREVIEW_SCHEME` 默认 `https`),`/s/` 自动 308 跳转过去,预览子域名上只服务反代,不服务 API。**只有在运维方确认 `PREVIEW_DOMAIN` 是公共后缀边界**(列入 [Public Suffix List](https://publicsuffix.org/),或每沙盒独立可注册站点)并设 `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX=1` 后,网关才去掉 CSP sandbox、放行 guest 的 `Access-Control-*` 头、并要求浏览器 WebSocket 的 `Origin` 与本沙盒规范 origin(scheme、主机名、有效端口)完全一致;未断言则 fail closed,仍按 opaque origin 处理,Cookie 也照样按 `sbx.{id}.{port}.` 命名空间过滤——仅与 API/Portal 分开不够,guest JS 能给父域种 Cookie,影响兄弟沙盒。内置 Web 终端需要这种完全隔离的 origin。
@@ -581,9 +582,9 @@ python3 -m sandbox_api.exec_limits_test
 python3 node-agent/tap_isolation_test.py
 python3 node-agent/vmm_stop_test.py
 python3 node-agent/proxy_response_test.py
-# 期望(Python 3.12)：控制面 139/139 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
+# 期望(Python 3.12)：控制面 141/141 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
 #      + observability 44/44 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20
-#      + tap 隔离 58(非 Linux root 跳过 5) + VMM 停止确认 47/47 + node-agent 反代响应 26/26 PASS
+#      + tap 隔离 58(非 Linux root 跳过 5) + VMM 停止确认 47/47 + node-agent 反代响应 28/28 PASS
 ```
 
 ---

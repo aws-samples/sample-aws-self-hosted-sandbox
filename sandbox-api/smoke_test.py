@@ -1716,12 +1716,14 @@ class _HostileGuest(BaseHTTPRequestHandler):
     """模拟恶意 guest 服务:回一堆想跨沙盒生效的响应头;记录收到的 (path, Cookie, Authorization)。"""
     seen: list[tuple[str, str | None]] = []
     auth_seen: list[str | None] = []
+    hdrs_seen: list[dict[str, str]] = []   # 每个请求收到的全部头(小写名)
 
     def log_message(self, *_): pass
 
     def do_GET(self):
         _HostileGuest.seen.append((self.path, self.headers.get("Cookie")))
         _HostileGuest.auth_seen.append(self.headers.get("Authorization"))
+        _HostileGuest.hdrs_seen.append({k.lower(): v for k, v in self.headers.items()})
         body = b"<h1>guest</h1>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -2129,6 +2131,56 @@ class TestPreviewIsolation(unittest.TestCase):
         r = self._ws("/s/hx1/80/ws", extra="Cookie: sbx.hx1.80.sess=A; other=1\r\n")
         self.assertEqual(_status(r), 101)
         self.assertIn(b"Cookie: sess=A\r\n", _WS_SEEN[-1])
+
+    # ---------- 网关凭证头不转发给 guest(Continuum 复测:Authorization 泄露) ----------
+
+    _GW_CREDS = {"Authorization": "Bearer admin-key-LEAK", "Proxy-Authorization": "Basic cHJveHk6eA==",
+                 "X-Sbx-Token": "gw-token-LEAK"}
+
+    def _assert_http_creds_stripped(self, path, host=None, extra=None):
+        _HostileGuest.hdrs_seen.clear()
+        r = self._get(path, host=host, headers={**self._GW_CREDS, "X-Custom": "keep", **(extra or {})})
+        self.assertEqual(r.status, 200)
+        seen = _HostileGuest.hdrs_seen[-1]
+        for h in ("authorization", "proxy-authorization", "x-sbx-token"):
+            self.assertNotIn(h, seen, h)
+        self.assertNotIn("LEAK", repr(seen))
+        self.assertEqual(seen.get("x-custom"), "keep")   # 其余头照常转发
+
+    def test_gateway_credentials_never_forwarded_over_http(self):
+        # 共享 origin、未启用 EXPOSE_TOKEN(复测里的泄露场景)
+        self._assert_http_creds_stripped("/s/hx1/80/")
+        # 独立 origin(含未断言 PSL),启用/未启用 EXPOSE_TOKEN
+        self.app.PREVIEW_DOMAIN = "preview.test"
+        self._assert_http_creds_stripped("/", host="hx1-80.preview.test")
+        self._isolated()
+        self._assert_http_creds_stripped("/", host="hx1-80.preview.test")
+        self.app.EXPOSE_TOKEN = "gw-token-LEAK"
+        self._assert_http_creds_stripped("/", host="hx1-80.preview.test")
+
+    def test_gateway_credentials_never_forwarded_over_websocket(self):
+        raw = ("Authorization: Bearer admin-key-LEAK\r\nProxy-Authorization: Basic cHJveHk6eA==\r\n"
+               "X-Sbx-Token: gw-token-LEAK\r\nX-Custom: keep\r\n")
+        cases = [("/s/hx1/80/ws", "x", ""), ("/s/hx1/80/ws", "x", "Origin: null\r\n"),
+                 ("/ws", "hx1-80.preview.test", "")]
+        for domain, iso, token in (("", False, ""), ("preview.test", False, ""),
+                                   ("preview.test", True, ""), ("preview.test", True, "gw-token-LEAK")):
+            self.app.PREVIEW_DOMAIN, self.app.EXPOSE_TOKEN = domain, token
+            self.app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = iso
+            self.app.PREVIEW_SCHEME = "https"
+            for path, host, origin in cases:
+                if (path == "/ws") != bool(domain):
+                    continue
+                if token:   # 预览鉴权:非浏览器握手带绑定本沙盒端口的能力
+                    path += f"?token={self._cap()}"
+                _WS_SEEN.clear()
+                r = self._ws(path, host=host, extra=raw + origin)
+                self.assertEqual(_status(r), 101, (domain, iso, token, path, origin))
+                head = _WS_SEEN[-1].lower()
+                for h in (b"authorization:", b"proxy-authorization:", b"x-sbx-token:"):
+                    self.assertNotIn(h, head, (domain, iso, token, path, origin, h))
+                self.assertNotIn(b"leak", head)
+                self.assertIn(b"x-custom: keep", head)
 
     def test_ws_interim_1xx_not_relayed(self):
         # 1xx 临时响应不是 101:不进隧道、不透传其后的任何 guest 头块(Continuum #9 的握手校验)

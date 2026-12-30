@@ -196,6 +196,9 @@ tap 网段），再由它转进 guest。
   `EXPOSE_TOKEN` 只接受放在 `X-Sbx-Token` 头里(非浏览器客户端),不能出现在 URL 中。
 - 网关校验后会从转发请求中剥离 `?token=`、Cookie `sbx_token`、Header `X-Sbx-Token` 以及 Referer 里的 `token`
   参数。页面内脚本仍能从地址栏读到能力,但它只对这一个沙盒端口有效且会过期。
+- 网关凭证头 `Authorization`、`Proxy-Authorization`、`X-Sbx-Token` 永不转发给 guest:所有预览模式下(与是否启用
+  `EXPOSE_TOKEN` 无关,HTTP 与 WebSocket 握手)控制面 `/s/` 与 node-agent `/proxy/` 两跳都剥离。guest 应用自己的
+  凭证请用 Cookie 或自定义头。
 - `/admin/cluster` 不再返回 `expose_token`,只返回 `expose_auth`(是否启用)。
 
 ### 预览来源隔离(`PREVIEW_DOMAIN` / `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX` / `PREVIEW_CSP`)

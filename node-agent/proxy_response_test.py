@@ -449,6 +449,52 @@ class TestWebSocketHandshake(_Base):
         self.assertLess(done[0] - t0, 5)
 
 
+class TestGatewayCredentialsNotForwarded(_Base):
+    """发给网关的凭证头(Authorization 等)不能到达 guest:HTTP 与 WebSocket 握手都兜底剥离。"""
+
+    CREDS = ("Authorization: Bearer admin-key-LEAK\r\nProxy-Authorization: Basic cHJveHk6eA==\r\n"
+             "X-Sbx-Token: gw-token-LEAK\r\n")
+    SENT = (b"authorization:", b"proxy-authorization:", b"x-sbx-token:", b"leak")
+
+    def test_http_request_headers(self):
+        seen: list[bytes] = []
+
+        def h(c, head):
+            seen.append(head.lower())
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        path = self.upstream(h)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\n{self.CREDS}X-Custom: keep\r\n\r\n").encode())
+        self.assertIn(b"200", s.recv(4096))
+        s.close()
+        for needle in self.SENT:
+            self.assertNotIn(needle, seen[0])
+        self.assertIn(b"x-custom: keep", seen[0])
+
+    def test_websocket_handshake_headers(self):
+        seen: list[bytes] = []
+
+        def h(c, head):
+            seen.append(head.lower())
+            ws_echo_guest(c, head)
+        path = self.upstream(h)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                   f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {WS_KEY}\r\n{self.CREDS}"
+                   "X-Custom: keep\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            d = s.recv(4096)
+            if not d:
+                break
+            buf += d
+        s.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.1 101"), buf[:80])
+        for needle in self.SENT:
+            self.assertNotIn(needle, seen[0])
+        self.assertIn(b"x-custom: keep", seen[0])
+
+
 class TestRelayProxyBody(unittest.TestCase):
     class _Resp:
         length = None
