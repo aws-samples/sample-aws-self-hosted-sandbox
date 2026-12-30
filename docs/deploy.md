@@ -448,6 +448,7 @@ node-agent 维护本节点的 tap 名/子网预留表:create / 模板 create / r
 node-agent 重启或接管 state EBS 后从各沙盒 `runtime.json` 重建(`runtime.json` 存在但读不出时记 error 日志
 `tap_reservation_metadata_unreadable`,该沙盒的地址无法预留);读不到内核地址清单时返回 503 拒绝建 tap。
 内核里无主的 tap 设备(含同名残留)同样视为占用,不删不复用。
+tap 设备的属主 uid/gid 即该沙盒的 VMM uid/gid,降权运行的 Firecracker 可以打开它,其他沙盒的 uid 打不开;`ip tuntap add` 失败时直接报错,不沿用已有设备。
 控制面 create 收到该 409 会换新 `tap_idx` 重试(控制面 env `SANDBOX_TAP_CONFLICT_RETRIES`,默认 5 次);resume 无法换址,沙盒保持 suspended/slept(API 返回 409),冲突解除后可再次 resume。
 Spot 恢复中的 resume 遇到该冲突时,沙盒置为 suspended(`node` 指向目标节点,`recovery_phase` 为错误 reason(如 `tap_address_conflict`),
 原因见 `recovery_error`),不转 `recovery_failed`;迁回(repatriation)遇到冲突沿用其会话重试(`repatriation_failed`,下一轮再试)。
