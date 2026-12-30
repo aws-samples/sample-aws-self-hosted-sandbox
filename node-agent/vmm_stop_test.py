@@ -796,6 +796,35 @@ class TeardownRequiresPositiveStop(unittest.TestCase):
         self.assertNotIn("suspend_pending_stop", agent._VMS["su6"])
         self.stop.assert_not_called()
 
+    def test_suspend_during_spot_reclaim_skips_preflight_and_still_writes_snapshot(self) -> None:
+        d = pathlib.Path(agent.SBX_BASE, "su7")
+        (d / "snap").mkdir(parents=True)
+        (d / "snap" / "vm.mem").write_bytes(b"m" * 1024)
+        agent._reserve_tap("su7", self.IDX)
+        agent._VMS["su7"] = {"state": "running", "pid": 5757, "sock": "/s", "tap": f"fctap{self.IDX}",
+                             "tap_idx": self.IDX, "ip": agent._tap_addresses(self.IDX)[1],
+                             "dir": str(d), "runtime_unit": "u"}
+        agent._STRICT_STOP_CACHE["ok_until"] = 0.0
+        self.addCleanup(agent._STRICT_STOP_CACHE.__setitem__, "ok_until", 0.0)
+        old = Pr47Helper()
+        with patch.object(agent, "VMM_LAUNCH_MODE", "host-systemd"), \
+                patch.dict(agent._RECLAIM_STATE, {"detected": True}), \
+                patch.object(agent, "_host_control", side_effect=old), \
+                patch.object(agent, "_vmm_writable_dir"), patch.object(agent, "_fc") as fc, \
+                patch.object(agent, "_write_snapshot_manifest") as manifest, \
+                patch.object(agent, "_record_snapshot_verification"), \
+                patch.object(agent.subprocess, "run"), patch.object(agent.time, "sleep"):
+            with self.assertRaises(agent.VmmStopUnconfirmed):     # 停止仍未确认(confirm=False)
+                agent.op_suspend({"id": "su7", "snapshot_local_path": str(d / "snap")})
+        self.assertGreater(fc.call_count, 0)                     # 照常 pause + 打快照
+        manifest.assert_called_once()                            # 持久快照已定稿
+        self.assertNotIn(["contract"], old.calls)                # 没有预检
+        self.assertEqual(old.mutations, [])
+        self.assertEqual(agent._VMS["su7"]["state"], "suspending")
+        self.assertEqual(agent._VMS["su7"]["suspend_pending_stop"], str(d / "snap"))
+        self.stop.assert_called_once()                           # 最终门槛仍走 stop(-strict)
+        self._assert_kept("su7")
+
     def test_suspend_retry_after_unconfirmed_stop_skips_snapshot_and_unblocks_resume(self) -> None:
         d = pathlib.Path(agent.SBX_BASE, "su2")
         (d / "snap").mkdir(parents=True)

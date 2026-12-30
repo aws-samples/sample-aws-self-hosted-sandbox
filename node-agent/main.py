@@ -3131,7 +3131,10 @@ def op_suspend(body: dict) -> dict:
     sock = vm["sock"]
     # 预检:helper 不支持 strict-stop 时,pause / 打快照之后也停不掉 VMM(stop-strict 会被拒绝),
     # 只会把 guest 留在暂停态再返回 409。在改动 guest 之前就拒绝;"只差停止"的重试不受影响。
+    # 检测到回收信号后不预检(协调方决定):节点即将消失,让持久快照照常落到 EBS 供人工恢复;
+    # stop-strict 仍是最终门槛,停止未确认的处理(409、保留文件、suspending、疏散记 checkpoint_failed)不变。
     if (vm.get("suspend_pending_stop") != snap_dir and vm.get("runtime_unit")
+            and not _RECLAIM_STATE.get("detected")
             and not _host_strict_stop_available()):
         log_event("error", "suspend_helper_lacks_strict_stop", sandbox_id=sid)
         raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)

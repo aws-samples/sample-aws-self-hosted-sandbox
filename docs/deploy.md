@@ -81,8 +81,9 @@ system 节点，承载控制面、LiteLLM、Ingress 与 CoreDNS。sandbox 节点
     不认识它们，会在任何改动之前报错退出（即使 node-agent 缓存的能力检查跨过了 helper 回滚也一样）。
     结果是 destroy/suspend 返回 409 `vmm_stop_unconfirmed` 并保留所有文件，滚动宿主后重试；suspend 会在暂停 guest
     之前先用 `sbx-vmm-runtime contract` 预检，旧 helper 上不会把 guest 留在暂停态（预检成功结果缓存 60s，helper 在此窗口内回滚时
-    仍可能先暂停 guest 再返回 409）。这也包括 Spot 回收时的挂起疏散，
-    所以新 node-agent 绝不能先于 helper 落到节点上。`contract` 和 `stop-strict` 不检查 Firecracker/jailer，
+    仍可能先暂停 guest 再返回 409）。检测到 Spot 回收信号（含测试注入）后不做这项预检：持久快照照常写到 EBS，
+    但 `stop-strict` 仍会被旧 helper 拒绝，沙盒停在 `suspending` 并返回 409，疏散把它记为 `checkpoint_failed`，
+    自动恢复不会使用这份快照（只能人工处理）。所以新 node-agent 绝不能先于 helper 落到节点上。`contract` 和 `stop-strict` 不检查 Firecracker/jailer，
     所以 Firecracker 过旧或损坏（但 helper 是新版）时 destroy/stop 仍可用。
     node-agent 还逐项校验 `status` 的停止证据（`stopped=true`、`cgroup_empty=true`、`active=false`、
     `active_state` 为 `inactive`/`failed`、`pid=0`），不再只看 `stopped`。
