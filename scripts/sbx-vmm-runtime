@@ -122,6 +122,9 @@ validate_bind_dir() {
   local relative="${path#"$SBX_BASE/"}"
   [[ -n "$relative" && "$relative" != */* ]] || die "bind dir must be a direct sandbox child: $path"
   valid_id "$relative" || die "invalid bind sandbox id: $relative"
+  # symlink 会让 bind 的实际目录与停止证明用的目录名(basename)不是同一个沙盒:一律拒绝。
+  # path 已确认是 $SBX_BASE/<id>,只有最后一级可能是 symlink。
+  [[ ! -L "$path" ]] || die "bind dir must not be a symlink: $path"
   [[ -d "$path" ]] || die "bind dir does not exist: $path"
 }
 

@@ -1320,6 +1320,29 @@ class ScriptStartRequiresStoppedProof(_HelperEnv):
         self.assertTrue(self.marker.exists())
         self.assertFalse(self.run_log.exists())
 
+    def test_symlinked_bind_sources_are_rejected_before_any_change(self) -> None:
+        # basename 是已证明停止的沙盒,但 symlink 实际指向别的沙盒的目录
+        victim = self.tmp / "sbx" / "victim"
+        victim.mkdir()
+        link = self.tmp / "sbx" / "harmless"
+        os.symlink(victim, link)
+        for kwargs in ({"alias": link}, {"direct": link}):
+            self.state.write_text(_state("inactive", "dead", load="not-found", cgroup=""))
+            shutil.rmtree(self.cg / "sbx.slice" / "sbx-vmm-s1.service", ignore_errors=True)
+            argv = [str(HELPER), "start", "--id", "s1", "--socket-name", "api-resume.sock",
+                    "--memory-mib", "1280", "--uid", "1000", "--gid", "1000", "--jailer", "1",
+                    "--bind-dir", str(self.sbx), "--contract", "3"]
+            if "alias" in kwargs:
+                argv += ["--bind-alias", f"{link}:tplsrc"]
+            else:
+                argv += ["--bind-dir", str(link)]
+            out = subprocess.run(argv, env=self.env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 1, (kwargs, out.stderr))
+            self.assertIn("must not be a symlink", out.stderr)
+            self.assertTrue(self.marker.exists())
+            self.assertTrue(self.sock.exists())
+            self.assertFalse(self.run_log.exists())
+
     def test_helper_declares_strict_start_and_gates_bind_owner_on_it(self) -> None:
         out = self._run("contract")
         info = json.loads(out.stdout)
