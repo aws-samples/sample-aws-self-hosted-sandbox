@@ -126,6 +126,8 @@ PROXY_RESPONSE_DEADLINE_S = float(os.environ.get("NODE_AGENT_PROXY_RESPONSE_DEAD
 # 发给网关的凭证头(控制面 API key / 代理凭证 / 预览凭证):入站反代永不转发给 guest(纵深防御,
 # 控制面已剥离;这里兜底,HTTP 与 WebSocket 握手都适用)。
 PROXY_NEVER_FORWARD_HEADERS = frozenset({"authorization", "proxy-authorization", "x-sbx-token"})
+# 相应地,guest 的认证质询无法被满足,也不回给客户端(避免浏览器弹出凭证框)。
+PROXY_NEVER_RETURN_HEADERS = frozenset({"www-authenticate", "proxy-authenticate"})
 PROXY_STREAM_CHUNK = 64 * 1024
 # HTTP/1.0 客户端无法识别长度未知(close 定界)响应的截断:先有界缓冲读完再带 Content-Length 回写,
 # 超出此上限或总时限则回 502,绝不把被截断的响应当成功发出。
@@ -6243,7 +6245,8 @@ class Handler(BaseHTTPRequestHandler):
             # 回写上游响应(状态码 + 头 + body),跳过会导致长度冲突的 hop-by-hop 头
             self.send_response(resp.status)
             for k, v in resp.getheaders():
-                if k.lower() in hop or k.lower() in ("content-length", "connection"):
+                if k.lower() in hop or k.lower() in ("content-length", "connection") \
+                        or k.lower() in PROXY_NEVER_RETURN_HEADERS:
                     continue
                 # 上游是不可信的 guest:丢弃含 CR/LF 的头,防止响应头注入/拆分
                 if any(c in k or c in v for c in ("\r", "\n")):

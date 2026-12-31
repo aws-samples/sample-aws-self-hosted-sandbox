@@ -471,6 +471,16 @@ class TestGatewayCredentialsNotForwarded(_Base):
             self.assertNotIn(needle, seen[0])
         self.assertIn(b"x-custom: keep", seen[0])
 
+    def test_guest_auth_challenge_not_returned(self):
+        path = self.upstream(lambda c, _: c.sendall(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"g\"\r\n"
+            b"Proxy-Authenticate: Basic realm=\"p\"\r\nX-Other: 1\r\nContent-Length: 0\r\n\r\n"))
+        r = http_get(self.port, path)
+        self.assertEqual(r["status"], 401)
+        self.assertNotIn("www-authenticate", r["headers"])
+        self.assertNotIn("proxy-authenticate", r["headers"])
+        self.assertEqual(r["headers"].get("x-other"), "1")
+
     def test_websocket_handshake_headers(self):
         seen: list[bytes] = []
 

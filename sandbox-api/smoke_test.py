@@ -3242,14 +3242,21 @@ class TestProxyResponseStreaming(unittest.TestCase):
         self.targets[sid] = f"127.0.0.1:{up.getsockname()[1]}"
         return f"/s/{sid}/80/x"
 
-    def two_hop(self, sid: str, guest_handler) -> str:
-        """sid → 真实 node-agent Handler(鉴权打桩)→ 原始 guest 上游;返回 /s/ 路径。"""
+    def two_hop(self, sid: str, guest_handler, signed: bool = False) -> str:
+        """sid → 真实 node-agent Handler → 原始 guest 上游;返回 /s/ 路径。
+        signed=False:node-agent 鉴权打桩;True:真实 HMAC 校验(与控制面同一把密钥)+ 来源白名单。"""
         from http.server import ThreadingHTTPServer
         agent = self.na.agent
         guest = self.na.start_raw_upstream(guest_handler)
         self._closers.append(guest.close)
-        for p in (patch.object(agent.Handler, "_authorize", lambda h: True),
-                  patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True),
+        if signed:
+            auth = (patch.object(agent, "_AUTH", agent.agent_auth.Verifier(
+                        os.environ["NODE_AGENT_AUTH_KEY"].encode())),
+                    patch.object(agent, "ALLOWED_CALLER_CIDR", "127.0.0.1/32"))
+        else:
+            auth = (patch.object(agent.Handler, "_authorize", lambda h: True),
+                    patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True))
+        for p in (*auth,
                   patch.object(agent, "_guest_target_for", lambda s: ("127.0.0.1", "fctap0")),
                   patch.object(agent, "_connect_guest",
                                lambda ip, port, tap, timeout: socket.create_connection(
@@ -3394,6 +3401,52 @@ class TestProxyResponseStreaming(unittest.TestCase):
             r = self.na.http_get(self.port, path, version="HTTP/1.0")
         self.assertEqual(r["status"], 502)
         self.assertLess(r["elapsed"], 4)
+
+    def test_two_hop_signed_strips_credentials_and_auth_challenges(self):
+        """client → 控制面 → 真实 node-agent(真实签名校验)→ guest:网关凭证头两跳都不到达 guest,
+        guest 的 WWW-Authenticate / Proxy-Authenticate 质询(无法满足)也不回给客户端。"""
+        seen: list[bytes] = []
+
+        def guest(c, head):
+            seen.append(head.lower())
+            c.sendall(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"guest\"\r\n"
+                      b"Proxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 4\r\n\r\nnope")
+
+        path = self.two_hop("th-cred", guest, signed=True)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer admin-key-LEAK\r\n"
+                   "Proxy-Authorization: Basic cHJveHk6eA==\r\nX-Sbx-Token: gw-token-LEAK\r\n"
+                   "X-Custom: keep\r\nConnection: close\r\n\r\n").encode())
+        buf = b""
+        while d := s.recv(65536):
+            buf += d
+        s.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.1 401") or buf.startswith(b"HTTP/1.0 401"), buf[:80])
+        head = buf.partition(b"\r\n\r\n")[0].lower()
+        self.assertNotIn(b"www-authenticate", head)
+        self.assertNotIn(b"proxy-authenticate", head)
+        self.assertEqual(len(seen), 1)          # 签名校验通过,确实到达 guest
+        for needle in (b"authorization:", b"x-sbx-token:", b"leak"):
+            self.assertNotIn(needle, seen[0])
+        for h in self.app.node_agent_auth.AUTH_HEADERS:   # 控制面的签名头也不泄露给 guest
+            self.assertNotIn(h.encode() + b":", seen[0])
+        self.assertIn(b"x-custom: keep", seen[0])
+
+    def test_gateway_drops_guest_auth_challenge_on_http_and_ws(self):
+        """单跳(上游直接回给网关):401 的质询头、101 握手里的质询头都不透传。"""
+        path = self.target("st-chal", lambda c, _: c.sendall(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"g\"\r\n"
+            b"Content-Length: 0\r\n\r\n"))
+        r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 401)
+        self.assertNotIn("www-authenticate", r["headers"])
+
+        def ws_guest(c, _):
+            c.sendall(self.na.ws_101()[:-2] + b"WWW-Authenticate: Basic realm=\"g\"\r\n\r\n")
+        buf, sock = self.na.ws_connect(self.port, self.target("st-wschal", ws_guest))
+        sock.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.1 101"), buf[:80])
+        self.assertNotIn(b"www-authenticate", buf.lower())
 
     def test_two_hop_websocket_handshake_and_echo(self):
         """client → 控制面 → 真实 node-agent → guest:合法 101 握手两跳都校验通过并能双向透传。"""

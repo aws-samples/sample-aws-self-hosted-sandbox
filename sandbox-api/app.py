@@ -844,9 +844,12 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
 _PREVIEW_RESP_HEADERS = frozenset({
     "content-type", "content-encoding", "content-language", "content-disposition",
     "content-range", "accept-ranges", "cache-control", "expires", "last-modified",
-    "etag", "vary", "location", "retry-after", "allow", "www-authenticate",
+    "etag", "vary", "location", "retry-after", "allow",
     "content-security-policy",
 })
+# 故意不放行 WWW-Authenticate / Proxy-Authenticate:网关从不把 Authorization 转发给 guest
+# (见 _GATEWAY_CRED_HEADERS),guest 的认证质询永远无法满足,放行只会让浏览器弹出凭证框、
+# 诱导用户输入一个随后被网关丢弃的密码。
 # WebSocket 握手响应(101)额外需要的头。
 _PREVIEW_WS_RESP_HEADERS = _PREVIEW_RESP_HEADERS | frozenset({
     "upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol",
