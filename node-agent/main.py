@@ -60,7 +60,7 @@ import urllib.error
 import urllib.request
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlparse
@@ -259,19 +259,33 @@ _FC_COMPAT_CACHE: dict[str, float] = {"ok_until": 0.0}
 # stop 也只看 is-active 就删 jail(combined review Medium 2)。
 HOST_HELPER_MIN_CONTRACT = 2
 HOST_HELPER_REQUIRED_CAPS = frozenset({"strict-stop"})
+# strict-start(contract 3):helper start 只在 unit 明确已停之后才清理 socket / jail,否则在任何改动
+# 之前以 75 拒绝;--bind-owner 也只在 contract 3 之后存在。启动(含 resume)要求它;
+# stop / suspend 只要求 strict-stop。
+HOST_HELPER_START_CONTRACT = 3
+HOST_HELPER_START_CAPS = frozenset({"strict-stop", "strict-start"})
 _HELPER_CAPS_CACHE: dict[str, float] = {"ok_until": 0.0}
 
 
-def _host_helper_strict_stop(check: dict) -> bool:
-    """helper check 输出是否声明了严格停止契约(类型严格:bool 不算整数)。"""
+def _host_helper_declares(check: dict, minimum: int, required: frozenset) -> bool:
     contract = check.get("contract")
     caps = check.get("capabilities")
     return (
         isinstance(contract, int) and not isinstance(contract, bool)
-        and contract >= HOST_HELPER_MIN_CONTRACT
+        and contract >= minimum
         and isinstance(caps, list)
-        and HOST_HELPER_REQUIRED_CAPS.issubset(c for c in caps if isinstance(c, str))
+        and required.issubset(c for c in caps if isinstance(c, str))
     )
+
+
+def _host_helper_strict_stop(check: dict) -> bool:
+    """helper check 输出是否声明了严格停止契约(类型严格:bool 不算整数)。"""
+    return _host_helper_declares(check, HOST_HELPER_MIN_CONTRACT, HOST_HELPER_REQUIRED_CAPS)
+
+
+def _host_helper_strict_start(check: dict) -> bool:
+    """helper 是否声明了严格启动契约(contract >= 3 且含 strict-stop + strict-start)。"""
+    return _host_helper_declares(check, HOST_HELPER_START_CONTRACT, HOST_HELPER_START_CAPS)
 
 
 def _firecracker_version() -> str:
@@ -292,7 +306,7 @@ def _host_helper_compatible(fresh: bool = False) -> bool:
     if not fresh and time.monotonic() < _HELPER_CAPS_CACHE["ok_until"]:
         return True
     try:
-        ok = _host_helper_strict_stop(_host_control(HOST_VMM_CTL, ["check"], timeout=3))
+        ok = _host_helper_strict_start(_host_control(HOST_VMM_CTL, ["check"], timeout=3))
     except Exception:
         ok = False
     if ok:
@@ -320,7 +334,7 @@ def _require_compatible_firecracker() -> None:
         if not _host_helper_compatible():
             raise RuntimeError(
                 f"host helper {HOST_VMM_CTL} does not report contract "
-                f">= {HOST_HELPER_MIN_CONTRACT} with strict-stop; "
+                f">= {HOST_HELPER_START_CONTRACT} with strict-stop and strict-start; "
                 "roll the host runtime before scheduling VMs on this node"
             )
         raise RuntimeError(
@@ -848,6 +862,22 @@ class VmmStopUnconfirmed(RuntimeError):
     PUBLIC_MESSAGE = "sandbox runtime is not confirmed stopped"
 
 
+class DirectoryAdopted(RuntimeError):
+    """目录已被另一个沙盒认领(账本 / 内存里的反向归属):不能覆盖或删除 → 409 directory_adopted。"""
+
+    PUBLIC_MESSAGE = "sandbox directory is owned by another sandbox"
+
+
+class VmmStartRefused(VmmStopUnconfirmed):
+    """启动前的停止证明没过(node-agent 自己的复核,或 helper start 在 systemd-run 之前拒绝):
+    本次什么都没启动。回滚时干净释放本次预留(不隔离),同 ID 停稳后可直接重试。
+    与"启动结果不明"(已调用 systemd-run、helper 回 already_running 等)区分:后者照旧隔离。"""
+
+
+# helper start 在动任何东西之前拒绝(unit 未明确已停)时的退出码(EX_TEMPFAIL)。
+HOST_START_REFUSED_RC = 75
+
+
 class SandboxBusy(RuntimeError):
     """暖池 claim 的快照来源正被另一个操作占用(如它自己在 resume / destroy)→ 409 sandbox_busy,可重试。"""
 
@@ -972,7 +1002,8 @@ def _reserve_tap(sid: str, tap_idx: int, source_sid: str | None = None):
     return rollback
 
 
-def _teardown_owned_tap(sid: str, tap: str, pids: tuple[int, ...] = ()) -> bool:
+def _teardown_owned_tap(sid: str, tap: str, pids: tuple[int, ...] = (),
+                        *, nothing_launched: bool = False) -> bool:
     """只删 sid 自己预留(或无人预留)的 tap,绝不删别的沙盒的设备。
     "查所有者 + 删除"在同一把锁内完成,期间别的请求不能接管这个 tap 名。
 
@@ -981,7 +1012,9 @@ def _teardown_owned_tap(sid: str, tap: str, pids: tuple[int, ...] = ()) -> bool:
     未确认 → 不删,把预留隔离起来(保留预留 + 持久化),返回 False。"""
     if not tap:
         return True
-    if not _confirm_vmm_stopped(sid, pids=pids):
+    # nothing_launched:tap 是本请求在停止证明之后刚建的,随后的启动在 systemd-run 之前就被拒绝,
+    # 没有任何 VMM 打开过它 → 直接删,不需要(也拿不到)第二次证明。
+    if not nothing_launched and not _confirm_vmm_stopped(sid, pids=pids):
         log_event("error", "tap_teardown_deferred_vmm_unconfirmed", sandbox_id=sid)
         _quarantine_tap(sid)
         return False
@@ -1056,6 +1089,24 @@ def _confirm_vmm_stopped(sid: str, timeout: float = 5.0,
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.2)  # nosemgrep: arbitrary-sleep -- 等 VMM 退出
+
+
+def _require_vmm_stopped(sid: str, action: str,
+                         error: type[VmmStopUnconfirmed] = VmmStopUnconfirmed) -> None:
+    """启动 / 恢复前的唯一门槛:动本沙盒的 socket、jail、恢复文件之前,先过严格停止检查。
+    上一个 VMM 可能还活着(deactivating、node-agent 重启后未被接管、状态读不到),
+    此时删它的 v.sock / api socket / jail 或把快照 load 进它都不安全 → 409 vmm_stop_unconfirmed。"""
+    if not _confirm_vmm_stopped(sid, timeout=0):
+        log_event("error", "vmm_stop_unconfirmed", sandbox_id=sid, action=action)
+        raise error(VmmStopUnconfirmed.PUBLIC_MESSAGE)
+
+
+def _preflight_runtimes_stopped(sid: str, action: str, owners=()) -> None:
+    """写任何文件、预留 / 转移 TAP 之前的预检:本沙盒,以及要 bind 进 jail(会被 chown)
+    的目录的实际运行时属主(见 _bind_dir_owners),都必须明确已停。
+    在预留之前失败只是一个可重试的 409,不会留下隔离标记,也不动快照。"""
+    for other in dict.fromkeys([sid, *owners]):
+        _require_vmm_stopped(other, action)
 
 
 def _clear_quarantine(sid: str) -> None:
@@ -1422,13 +1473,19 @@ def _runtime_bind_dirs(sandbox_id: str, extra_dirs=None) -> list[str]:
     return result
 
 
-def _link_runtime_socket(sandbox_id: str, socket_name: str, target: str) -> None:
-    """Keep the historical socket path stable for restart recovery."""
+def _link_runtime_socket(sandbox_id: str, socket_name: str, target: str,
+                         *, replace: bool = True) -> None:
+    """Keep the historical socket path stable for restart recovery.
+
+    只替换旧的 symlink,绝不删真实的 socket / 文件(可能是仍活着的 VMM 的端点)。
+    replace=False(重启恢复):路径已存在就不动。"""
     compatibility_path = f"{SBX_BASE}/{sandbox_id}/{socket_name}"
     if os.path.abspath(compatibility_path) == os.path.abspath(target):
         return
     try:
         if os.path.lexists(compatibility_path):
+            if not replace or not os.path.islink(compatibility_path):
+                return
             os.remove(compatibility_path)
         os.symlink(target, compatibility_path)
     except OSError:
@@ -1659,8 +1716,12 @@ def _launch_vmm(
     bind_dirs=None,
     log_name: str = "vmm.log",
     bind_aliases=None,
+    bind_owners=(),
 ) -> tuple[int, str, str]:
     """Launch one VMM and return (pid, host_api_socket, runtime_unit).
+
+    bind_owners:bind 目录的实际运行时属主中,不能由目录名推出的那些(被转移的暖池目录
+    的认领者),交给 helper 在清理 / chown 之前一并确认已停。
 
     bind_aliases: [(sandbox_dir, alias_id)],在 jail 内把该目录再挂到
     /var/lib/sbx/{alias_id}(内存模板恢复用,见 op_create_from_template)。
@@ -1671,6 +1732,8 @@ def _launch_vmm(
     os.makedirs(d, exist_ok=True)
     if socket_name not in {"api.sock", "api-resume.sock"}:
         raise ValueError("unsupported Firecracker API socket name")
+    # 宿主 start 会删 API socket 和 jail、legacy 分支会删 socket:上一个 VMM 必须明确已停。
+    _require_vmm_stopped(sid, "launch", VmmStartRefused)
 
     if VMM_LAUNCH_MODE == "host-systemd":
         uid = _runtime_uid(sid)
@@ -1687,7 +1750,7 @@ def _launch_vmm(
             "--gid", str(uid),
             "--jailer", "1" if VMM_USE_JAILER else "0",
             # 旧 helper 遇到未知参数在任何改动前退出:缓存的能力检查跨过 helper 回滚也不会误启动。
-            "--contract", str(HOST_HELPER_MIN_CONTRACT),
+            "--contract", str(HOST_HELPER_START_CONTRACT),
         ]
         for path in _runtime_bind_dirs(sid, bind_dirs):
             args.extend(["--bind-dir", path])
@@ -1696,7 +1759,20 @@ def _launch_vmm(
             if not managed or not _VMM_ID_RE.fullmatch(str(alias)):
                 raise ValueError(f"unsafe jail bind alias: {path}:{alias}")
             args.extend(["--bind-alias", f"{managed}:{alias}"])
-        result = _host_control(HOST_VMM_CTL, args, timeout=45)
+        for owner in bind_owners:
+            args.extend(["--bind-owner", _validated_vmm_id(owner)])
+        try:
+            result = _host_control(HOST_VMM_CTL, args, timeout=45)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == HOST_START_REFUSED_RC:
+                log_event("error", "vmm_start_refused", sandbox_id=sid)
+                raise VmmStartRefused(VmmStopUnconfirmed.PUBLIC_MESSAGE) from exc
+            raise
+        if result.get("already_running") is not False:
+            # 旧版 helper 对 active 的 unit 回 already_running:true,返回的是上一个进程:
+            # 不能接管、不能往里 load 快照,也不能当成本次启动的 VMM 去停 / 删 tap。
+            log_event("error", "vmm_start_already_running", sandbox_id=sid)
+            raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
         pid = int(result.get("pid", 0) or 0)
         sock = str(result.get("socket", ""))
         unit = str(result.get("unit", "")) or _runtime_unit_name(sid)
@@ -1848,10 +1924,8 @@ def _clear_stale_vsock_socket(sandbox_id: str) -> None:
         # 与 destroy / 回滚路径共用唯一的严格停止检查:systemd 明确 stopped(含空 cgroup)、
         # 没有遗留 legacy 进程、进程表可读、已知 pid 已退出;任何不明状态都拒绝而不是猜测。
         if not _confirm_vmm_stopped(sid, timeout=0):
-            raise RuntimeError(
-                f"sandbox {sid} runtime is not confirmed stopped; "
-                "refusing to clear vsock socket"
-            )
+            log_event("error", "vmm_stop_unconfirmed", sandbox_id=sid, action="clear_vsock")
+            raise VmmStartRefused(VmmStopUnconfirmed.PUBLIC_MESSAGE)
         path = f"{SBX_BASE}/{sid}/v.sock"
         if os.path.islink(path) or (os.path.lexists(path) and not os.path.isdir(path)):
             os.remove(path)
@@ -2278,7 +2352,7 @@ def _record_snapshot_verification(snap_dir: str) -> dict:
 
 # ---------- 操作实现 ----------
 
-def op_create(body: dict) -> dict:
+def _op_create_locked(body: dict) -> dict:
     sid      = _sandbox_id(body.get("id"))
     tap_idx  = _int_in_range(body.get("tap_idx"), 0, MAX_TAP_IDX, "tap_idx")
     cpu      = _int_in_range(body.get("cpu", 2), 1, MAX_VCPU, "cpu")
@@ -2316,12 +2390,42 @@ def op_create(body: dict) -> dict:
     )
 
 
+def op_create(body: dict) -> dict:
+    # 整个准备(rootfs / tap / helper start)都持有本 ID 的操作锁 + 生命周期锁(可重入),
+    # 同 ID 的并发生命周期调用不能在停止证明之后、启动之前插进来。
+    sid = _sandbox_id(body.get("id"))
+    with _vm_operation_lock(sid), _vm_lifecycle(sid):
+        return _op_create_locked(body)
+
+
+def _refuse_adopted_dir(fences: ExitStack, sid: str) -> None:
+    """create / template / destroy 共用的属主围栏:本沙盒目录若已被别的沙盒认领(持久化的
+    反向归属,重启后也在),先给认领者加锁(忙 → 409),再拒绝覆盖 / 删除。"""
+    _, claimers, _ = _fence_bind_owners(
+        fences, sid, lambda: [f"{SBX_BASE}/{sid}"])
+    if claimers:
+        log_event("error", "directory_adopted", sandbox_id=sid)
+        raise DirectoryAdopted(DirectoryAdopted.PUBLIC_MESSAGE)
+
+
 def _create_reserved(sid: str, body: dict, tap_idx: int, cpu: int,
                      mem_mib: int, kernel: str, env: dict) -> dict:
+    with ExitStack() as fences:
+        _refuse_adopted_dir(fences, sid)
+        return _create_reserved_fenced(sid, body, tap_idx, cpu, mem_mib, kernel, env)
+
+
+def _create_reserved_fenced(sid: str, body: dict, tap_idx: int, cpu: int,
+                            mem_mib: int, kernel: str, env: dict) -> dict:
+    # 覆盖 rootfs、建 tap 之前:同 ID 的旧运行时必须明确已停(预留之前,失败不隔离)。
+    _preflight_runtimes_stopped(sid, "create")
     # 先预留 tap 名 + /30(冲突尽早 409,不写任何文件);失败路径一律回滚预留。
     rollback_tap = _reserve_tap(sid, tap_idx)
     try:
         return _create_with_tap(sid, body, tap_idx, cpu, mem_mib, kernel, env)
+    except VmmStartRefused:
+        rollback_tap()          # 什么都没启动:干净释放,不隔离
+        raise
     except BaseException:
         with _LOCK:
             registered = (_VMS.get(sid) or {}).get("state") == "running"
@@ -2362,6 +2466,9 @@ def _create_with_tap(sid: str, body: dict, tap_idx: int, cpu: int,
                 _DEFAULT_BALLOON if BALLOON_ENABLED else None
             ),
         )
+    except VmmStartRefused:
+        _teardown_owned_tap(sid, tap, nothing_launched=True)
+        raise
     except Exception:
         _teardown_owned_tap(sid, tap)
         raise
@@ -2618,6 +2725,121 @@ def _node_owned_dirs(sid: str) -> list[str]:
     return verified
 
 
+def _node_owned_dirs_readonly(sid: str) -> list[str]:
+    """同 _node_owned_dirs,但绝不写账本(预检 / 幂等返回在拿锁、过证明之前调用)。"""
+    record = _read_ownership(sid)
+    if record:
+        return list(record["owned_dirs"])
+    return _verified_legacy_owned_dirs(
+        sid, _load_runtime_metadata(sid).get("owned_dirs") or [])
+
+
+def _claims_on(sid: str, targets: set[str]) -> dict[str, set[str]]:
+    """反向归属(只读):哪些其它沙盒(账本 + _VMS)把 targets 里的目录列为自己的 owned_dir。
+    返回 {认领者: 它的 owned_dirs}。账本目录读不了 → 认不出属主 → 409(fail closed)。"""
+    claims: dict[str, set[str]] = {}
+    try:
+        ledger = sorted(os.listdir(_OWNERSHIP_DIR)) if os.path.isdir(_OWNERSHIP_DIR) else []
+    except OSError as exc:
+        raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE) from exc
+    for name in ledger:
+        other = name[:-5] if name.endswith(".json") else ""
+        if not _VMM_ID_RE.fullmatch(other or "-") or other == sid:
+            continue
+        record = _read_ownership(other)
+        if record and targets & set(record["owned_dirs"]):
+            claims.setdefault(other, set()).update(record["owned_dirs"])
+    with _LOCK:
+        for other, vm in _VMS.items():
+            dirs = {str(path) for path in vm.get("owned_dirs") or []}
+            if other != sid and targets & dirs:
+                claims.setdefault(other, set()).update(dirs)
+    # 隔离中的认领者:warm resume 在停止未确认时把来源目录记在隔离里(它的 VMM 可能还在用),
+    # 此时 _VMS 里没有它的条目、账本也可能还没写 —— 同样算认领。
+    with _TAP_ADDR_LOCK:
+        for other, dirs in _TAP_QUARANTINE_DIRS.items():
+            if other != sid and targets & set(dirs):
+                claims.setdefault(other, set()).update(dirs)
+    return claims
+
+
+def _bind_dir_owners(sid: str, dirs) -> tuple[list[str], list[str]]:
+    """bind 集合里每个目录的实际运行时属主(只读):目录名本身对应的沙盒,加上账本 /
+    _VMS 里把它列为 owned_dir 的其它沙盒(被转移的暖池目录由认领者的 VMM 使用,
+    只看目录名认不出来)。返回 (除 sid 外的全部属主, 其中不能由目录名推出的属主)。"""
+    managed = [m for m in (_managed_sandbox_dir(str(d)) for d in dirs) if m]
+    owners = [os.path.basename(m) for m in managed]
+    claimers = list(_claims_on(sid, set(managed)))
+    everyone = [o for o in dict.fromkeys([*owners, *claimers]) if o != sid]
+    extra = [o for o in claimers if o not in owners]
+    return everyone, extra
+
+
+def _fence_bind_owners(fences: ExitStack, sid: str, dirs_fn) -> tuple[list[str], list[str], list[str]]:
+    """先按目录身份(目录名)加锁,再重新扫描实际属主(含刚出现的认领者),反复直到持锁集合
+    不再增长;返回 (定下来的目录集合, 全部属主, 目录名推不出的属主),锁挂在 fences 上。
+    之后必须原样使用这个目录集合:持锁期间进程内没有别的操作能改变归属。
+    属主忙(正在 resume / destroy / suspend)→ 409 sandbox_busy。"""
+    held: set[str] = set()
+    for _ in range(8):
+        dirs = dirs_fn()
+        owners, extra = _bind_dir_owners(sid, dirs)
+        new = [owner for owner in owners if owner not in held]
+        if not new:
+            return dirs, owners, extra
+        for owner in new:
+            if not fences.enter_context(_try_vm_operation_lock(owner)):
+                raise SandboxBusy(f"runtime owner {owner} busy")
+            held.add(owner)
+    raise SandboxBusy("bind set did not settle")
+
+
+def _resume_bind_set(sid: str, snap_dir: str) -> list[str]:
+    """resume 要 bind 进 jail 的目录:本沙盒、快照来源、账本里已有的 owned_dirs(只读)。"""
+    d = _managed_sandbox_dir(f"{SBX_BASE}/{sid}")
+    result = [d, _managed_sandbox_dir(os.path.dirname(snap_dir))]
+    for managed in _node_owned_dirs_readonly(sid):
+        if managed and managed not in result and os.path.isdir(managed):
+            result.append(managed)
+    return [path for path in result if path]
+
+
+def _reconcile_recovered_entry(sid: str) -> None:
+    """重启恢复出来、但当时 helper 没报 active 的条目(deactivating / 状态不明却 socket 还通)
+    不可信:用新的 helper 状态核对。明确 active → 转为可信;明确已停 → 去掉陈旧条目,
+    让 resume 走正常路径;其它 → 409(不返回陈旧的成功,也不永久卡住)。"""
+    with _LOCK:
+        entry = _VMS.get(sid)
+    if not entry or not entry.get("recovered_unverified"):
+        return
+    if entry.get("suspend_pending_stop") or entry.get("state") == "suspending":
+        # 快照已定稿、只差停止确认:不能丢弃这个条目(重试 suspend 靠它收尾:停止 / 确认 /
+        # 删 tap / 解除隔离),也不在这里判定。
+        return
+    pid = int(entry.get("pid") or 0)
+    if VMM_LAUNCH_MODE == "host-systemd":
+        try:
+            status = _runtime_status(sid, strict=True)
+        except Exception:
+            status = {}
+        live = (status.get("active") is True and status.get("active_state") == "active"
+                and type(status.get("pid")) is int and status["pid"] > 0)
+    else:
+        live = bool(pid) and _pid_alive(pid)
+    if live and _wait_sock(str(entry.get("sock", "")), timeout=1.0):
+        with _LOCK:
+            entry.pop("recovered_unverified", None)
+        return
+    if _confirm_vmm_stopped(sid, timeout=0, pids=(pid,)):
+        with _LOCK:
+            if _VMS.get(sid) is entry:
+                _VMS.pop(sid, None)
+        log_event("warning", "recovered_entry_dropped_vmm_stopped", sandbox_id=sid)
+        return
+    log_event("error", "vmm_stop_unconfirmed", sandbox_id=sid, action="recovered_entry")
+    raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
+
+
 def _exec_vsock_path(sid: str, sandbox_dir: str) -> str | None:
     """exec 可用的 vsock UDS。{d}/v.sock 若是 symlink(只可能是旧版本按快照内容
     建的),一律拒绝:其目标无法被可信记录证明属于本沙盒,跟随它可能把命令路由到
@@ -2627,16 +2849,6 @@ def _exec_vsock_path(sid: str, sandbox_dir: str) -> str | None:
         log_event("warning", "legacy_vsock_link_refused", sandbox_id=sid)
         return None
     return path if os.path.exists(path) else None
-
-
-def _drop_unverified_vsock_link(sid: str, sandbox_dir: str) -> None:
-    path = os.path.join(sandbox_dir, "v.sock")
-    if os.path.islink(path):
-        log_event("warning", "legacy_vsock_link_removed", sandbox_id=sid)
-        try:
-            os.remove(path)
-        except OSError:
-            pass
 
 
 def _try_persist_runtime_metadata(sid: str, vm: dict) -> bool:
@@ -2716,7 +2928,10 @@ def _live_runtime_socket(sandbox_dir: str) -> str | None:
 
 def op_destroy(body: dict) -> dict:
     sid = _sandbox_id(body.get("id"))
-    with _vm_operation_lock(sid), _vm_lifecycle(sid):
+    with _vm_operation_lock(sid), _vm_lifecycle(sid), ExitStack() as fences:
+        # 本沙盒目录及其 owned_dirs 的实际属主(持久化的反向归属,重启后也在)整段加锁。
+        _fence_bind_owners(fences, sid, lambda: [
+            f"{SBX_BASE}/{sid}", *_node_owned_dirs_readonly(sid)])
         return _op_destroy_locked(sid)
 
 
@@ -2790,7 +3005,12 @@ def _op_destroy_locked(sid: str) -> dict:
         others.update(
             d for other, dirs in _TAP_QUARANTINE_DIRS.items() if other != sid for d in dirs
         )
-    for owned_dir in _owned_runtime_dirs(sid, cleanup_vm):
+    runtime_dirs = _owned_runtime_dirs(sid, cleanup_vm)
+    # 持久化的反向归属:别的沙盒(含重启后不在 _VMS 里的 suspended 认领者)的账本把这些目录
+    # 列为它的 —— 不能删。
+    for claimer, claimed in _claims_on(sid, set(runtime_dirs)).items():
+        others.update(claimed & set(runtime_dirs))
+    for owned_dir in runtime_dirs:
         if owned_dir in others:
             log_event("warning", "destroy_skipped_adopted_dir", sandbox_id=sid)
             continue
@@ -2981,6 +3201,11 @@ def op_create_from_template(body: dict) -> dict:
     """从内存模板拉起新沙盒:vm.mem.base 硬链接到模板(同一 inode,宿主页缓存共享,
     不再为每个沙盒写 Full base),rootfs 从模板 reflink,网卡/vsock 在 load 时覆盖。"""
     sid = _sandbox_id(body.get("id"))
+    with _vm_operation_lock(sid), _vm_lifecycle(sid):
+        return _op_create_from_template_locked(sid, body)
+
+
+def _op_create_from_template_locked(sid: str, body: dict) -> dict:
     tdir = _template_dir(body.get("template"))
     tap_idx = _int_in_range(body.get("tap_idx"), 0, MAX_TAP_IDX, "tap_idx")
     with open(f"{tdir}/template.json") as stream:
@@ -2999,6 +3224,13 @@ def op_create_from_template(body: dict) -> dict:
 
 def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
                                    meta: dict, source_id: str) -> dict:
+    with ExitStack() as fences:
+        _refuse_adopted_dir(fences, sid)
+        return _create_from_template_reserved_fenced(sid, tdir, tap_idx, meta, source_id)
+
+
+def _create_from_template_reserved_fenced(sid: str, tdir: str, tap_idx: int,
+                                          meta: dict, source_id: str) -> dict:
     # 先预留 tap/子网,再写任何文件;失败时回滚预留并删掉本请求创建的产物
     # (否则残留的 vm.mem.base 硬链接会让同 id 换新 tap_idx 的重试在 os.link 上失败)。
     d = f"{SBX_BASE}/{sid}"
@@ -3009,16 +3241,21 @@ def _create_from_template_reserved(sid: str, tdir: str, tap_idx: int,
                f"{d}/snap/vm.snapshot.tpl", f"{d}/rootfs.ext4", f"{d}/{_TEMPLATE_SOURCE_FILE}"]
     if any(os.path.lexists(path) for path in targets):
         raise RuntimeError(f"sandbox {sid} already has local state")
+    _preflight_runtimes_stopped(sid, "create_from_template")
     rollback_tap = _reserve_tap(sid, tap_idx)
     created: list[str] = []
     dir_preexisted = os.path.isdir(d)
     try:
         return _create_from_template_with_tap(sid, tdir, tap_idx, meta, source_id, created)
-    except BaseException:
+    except BaseException as exc:
         with _LOCK:
             registered = sid in _VMS
+        # 启动前被拒绝(什么都没启动)→ 干净释放、删本次产物;
         # VMM 未确认停止 → 隔离:预留保留、产物原样保留(VMM 可能仍映射着 vm.mem.base 等文件)。
-        if not registered and _release_or_quarantine(sid, rollback_tap):
+        refused = isinstance(exc, VmmStartRefused)
+        if refused:
+            rollback_tap()
+        if not registered and (refused or _release_or_quarantine(sid, rollback_tap)):
             if dir_preexisted:
                 for path in reversed(created):
                     try:
@@ -3085,6 +3322,9 @@ def _create_from_template_with_tap(sid: str, tdir: str, tap_idx: int, meta: dict
         })
         load_s = time.monotonic() - t_load
         pinned = _pin_vcpu_threads(sid, pid)
+    except VmmStartRefused:
+        _teardown_owned_tap(sid, tap, nothing_launched=True)
+        raise
     except Exception:
         if pid:
             _stop_vmm_best_effort(sid, {"pid": pid, "runtime_unit": runtime_unit})
@@ -3385,25 +3625,17 @@ def _existing_resume_result(sid: str, snap_dir: str = "") -> dict | None:
     # start a second Firecracker process or rebuild tap/rootfs. A normal
     # suspend intentionally retains a lightweight _VMS entry with pid=None;
     # that exact suspended state is the valid input to snapshot restore.
-    persist_vm: dict | None = None
+    # 只读:不改归属、不弹出来源条目、不写盘。快照来源若不在本条目已记录的 owned_dirs 里,
+    # 说明这不是"同一次 resume 的重试"(第一次成功时 _register_resumed_vm 已记下来源)→ 拒绝。
+    _reconcile_recovered_entry(sid)
     result: dict | None = None
     with _LOCK:
         existing = _VMS.get(sid)
         if existing and existing.get("state") == "running":
-            source_sid, source_dir = _snapshot_source(sid, snap_dir)
-            if source_dir:
-                owned_dirs = set(existing.get("owned_dirs") or [])
-                owned_dirs.update((
-                    _managed_sandbox_dir(f"{SBX_BASE}/{sid}"),
-                    source_dir,
-                ))
-                existing["owned_dirs"] = sorted(
-                    path for path in owned_dirs if path
-                )
-                source = _VMS.get(source_sid or "")
-                if source and source.get("state") == "suspended":
-                    _VMS.pop(source_sid or "", None)
-            persist_vm = existing
+            _, source_dir = _snapshot_source(sid, snap_dir)
+            if source_dir and source_dir not in (existing.get("owned_dirs") or []):
+                raise RuntimeError(
+                    f"sandbox {sid} is already running from a different snapshot source")
             result = {
                 "state": "running",
                 "ip": existing.get("ip", ""),
@@ -3419,15 +3651,15 @@ def _existing_resume_result(sid: str, snap_dir: str = "") -> dict | None:
                 f"sandbox {sid} already exists in state "
                 f"{existing.get('state', 'unknown')}"
             )
-    if persist_vm is not None:
-        _persist_runtime_metadata(sid, persist_vm)
     return result
 
 
 def op_resume(body: dict) -> dict:
     sid = _sandbox_id(body.get("id"))
-    return _with_vcpu_reservation(sid, _resume_vcpu_hint(sid, body),
-                                  lambda: _op_resume_impl(body))
+    # 停止证明、恢复文件准备、helper start / stop 全程持有本 ID 的锁(可重入)。
+    with _vm_operation_lock(sid), _vm_lifecycle(sid):
+        return _with_vcpu_reservation(sid, _resume_vcpu_hint(sid, body),
+                                      lambda: _op_resume_impl(body))
 
 
 def _resume_vcpu_hint(sid: str, body: dict) -> int:
@@ -3473,14 +3705,29 @@ def _op_resume_impl(body: dict) -> dict:
     # 预留 tap/子网(冲突尽早 409,合并内存/起 VMM 之前)。暖池 claim 时同一把锁内确认来源
     # 未在运行并把来源的预留转给 sid;resume 失败则回滚(预留还给来源)。
     source_sid, _ = _snapshot_source(sid, snap_dir)
-    # 暖池 claim 期间整段持有来源的操作锁(非阻塞):来源若正在 resume / destroy / suspend,
-    # 立即 409 sandbox_busy,而不是与它并发地接管同一个快照和 tap。
-    with (_try_vm_operation_lock(source_sid) if source_sid else nullcontext(True)) as fenced:
-        if not fenced:
-            raise SandboxBusy(f"snapshot source {source_sid} busy")
+    # bind 集合 = 本沙盒目录 + 快照来源 + 账本里的 owned_dirs(只读)。先按目录身份加锁,再重扫
+    # 实际属主(含被转移暖池目录的认领者)并补锁,直到稳定;属主若正在 resume / destroy /
+    # suspend,立即 409 sandbox_busy,而不是与它并发地接管同一个快照、目录和 tap。
+    with ExitStack() as fences:
+        bind_set, owners, extra_owners = _fence_bind_owners(
+            fences, sid, lambda: _resume_bind_set(sid, snap_dir))
+        # 重启恢复出来但未核实的条目(目标和所有属主,含暖池来源):用新状态核对 ——
+        # 明确已停的陈旧条目丢掉(否则会卡在 _reserve_tap),待定 suspend 的条目保留。
+        for owner in dict.fromkeys([sid, *owners]):
+            _reconcile_recovered_entry(owner)
+        bind_set, owners, extra_owners = _fence_bind_owners(
+            fences, sid, lambda: _resume_bind_set(sid, snap_dir))
+        # 写任何恢复文件 / v.sock、预留或转移 TAP、把目录 bind 进 jail(chown)之前:
+        # 本沙盒和 bind 集合的全部属主都必须明确已停。
+        # 在预留之前失败 = 纯 409,不隔离、不动快照,停稳后同 ID 重试即可。
+        _preflight_runtimes_stopped(sid, "resume", owners)
         rollback_tap = _reserve_tap(sid, tap_idx, source_sid)
         try:
-            return _resume_with_tap(sid, body, snap_dir, rootfs, tap_idx, s3_prefix)
+            return _resume_with_tap(sid, body, snap_dir, rootfs, tap_idx, s3_prefix,
+                                    bind_owners=extra_owners, bind_set=bind_set)
+        except VmmStartRefused:
+            rollback_tap()      # 启动前就被拒绝:什么都没启动,干净释放,不隔离
+            raise
         except BaseException:
             with _LOCK:
                 running = (_VMS.get(sid) or {}).get("state") == "running"
@@ -3492,7 +3739,7 @@ def _op_resume_impl(body: dict) -> dict:
 
 
 def _resume_with_tap(sid: str, body: dict, snap_dir: str, rootfs: str,
-                     tap_idx: int, s3_prefix: str) -> dict:
+                     tap_idx: int, s3_prefix: str, bind_owners=(), bind_set=None) -> dict:
 
     # 兜底:若本地无快照文件且传了 s3_prefix,从 S3 拉回。
     # 注:方案C 从不往 S3 上传快照(见 op_suspend 的 upload_s3 分支),控制面传下来的
@@ -3553,16 +3800,18 @@ def _resume_with_tap(sid: str, body: dict, snap_dir: str, rootfs: str,
 
     # resume 前清理旧 vsock socket(快照含 vsock 设备,残留的 v.sock 会导致
     # "Address in use" → snapshot load 失败)。这是 Firecracker 快照恢复已知坑。
-    # 只清理本沙盒自己的 v.sock(旧版本可能留下指向 warm 源的 symlink,一并删)。
+    # 只清理本沙盒自己的 v.sock(旧版本可能留下指向 warm 源的 symlink,一并删);
+    # _op_resume_impl 已在持锁下确认旧 VMM 明确已停,_launch_vmm 启动前还会再确认一次。
     try:
         os.remove(vsock_path)
     except FileNotFoundError:
         pass
 
-    runtime_bind_dirs = [d, src_dir]
-    for managed in _node_owned_dirs(sid):
-        if managed not in runtime_bind_dirs and os.path.isdir(managed):
-            runtime_bind_dirs.append(managed)
+    # 精确使用已证明 / 已加锁的 bind 集合;现在重算出来不一样(归属在中间变了)→ 拒绝启动。
+    runtime_bind_dirs = _resume_bind_set(sid, snap_dir)
+    if bind_set is not None and runtime_bind_dirs != list(bind_set):
+        log_event("error", "resume_bind_set_changed", sandbox_id=sid)
+        raise VmmStartRefused(VmmStopUnconfirmed.PUBLIC_MESSAGE)
     snapshot_mem_mib = max(
         1,
         (os.path.getsize(mem_backend_path) + 1024 * 1024 - 1)
@@ -3575,6 +3824,7 @@ def _resume_with_tap(sid: str, body: dict, snap_dir: str, rootfs: str,
         bind_dirs=runtime_bind_dirs,
         log_name="vm-resume.log",
         bind_aliases=_template_alias(d),
+        bind_owners=bind_owners,
     )
 
     if not _wait_sock(sock):
@@ -3585,20 +3835,16 @@ def _resume_with_tap(sid: str, body: dict, snap_dir: str, rootfs: str,
         raise RuntimeError("firecracker resume socket 未就绪")
     _prepin_vmm(sid, pid, _resume_vcpu_hint(sid, body))
 
-    # 快照本身已含 vsock 设备配置（含 host UDS 路径 v.sock）。load 时 Firecracker
-    # 会自动重建 vsock 并绑定该 UDS；若旧 v.sock 文件残留会导致
-    # "Address in use (os error 98)" → 必须先删旧 socket 文件。
-    try:
-        os.remove(vsock_path)
-    except FileNotFoundError:
-        pass
-
     # 先重建 tap,再 load 快照。
     # 顺序关键:snapshot/load(resume_vm=True) 会立即恢复快照里保存的网络设备并
     # 打开宿主 tap(fctap{idx});若此时 tap 尚未就绪(或残留旧设备占用),FC 报
     # "Open tap device failed: Resource busy" → load 失败。因此必须先 setup_tap。
     tap = ""
     try:
+        # load 时 vsock_override 会绑定 v.sock。启动前已删掉;新 VMM 还没 load,此刻又出现
+        # 说明有别的进程在用它 → 不删(那个进程未确认已停),失败关闭。
+        if os.path.lexists(vsock_path):
+            raise VmmStopUnconfirmed(VmmStopUnconfirmed.PUBLIC_MESSAGE)
         tap, _, guest_ip = _setup_tap(tap_idx, sid)
 
         # load 用 mem_backend_path:有 base(Diff 快照)时 = 上面合并出的 merged;
@@ -4194,11 +4440,14 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
                 checks["host_helper_contract"] = host_runtime.get("contract")
                 # #47 及更早的 helper 能通过版本检查但不证明 cgroup 为空 → 不就绪。
                 checks["host_helper_strict_stop"] = _host_helper_strict_stop(host_runtime)
+                checks["host_helper_strict_start"] = _host_helper_strict_start(host_runtime)
             except Exception:
                 checks["host_runtime"] = False
                 checks["host_helper_strict_stop"] = False
+                checks["host_helper_strict_start"] = False
         else:
             checks["host_helper_strict_stop"] = True
+            checks["host_helper_strict_start"] = True
             checks["host_nsenter"] = True
             checks["host_runtime"] = not VMM_USE_JAILER
             checks["firecracker_version"] = (
@@ -4226,6 +4475,7 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
             checks["host_nsenter"],
             checks["host_runtime"],
             checks["host_helper_strict_stop"],
+            checks["host_helper_strict_start"],
             checks["firecracker_version_ok"],
             checks["node_agent_auth"],
             checks["state_path"],
@@ -4726,11 +4976,10 @@ def _recover_vms() -> int:
             )
             socket_name = os.path.basename(sock)
             if socket_name in {"api.sock", "api-resume.sock"}:
-                _link_runtime_socket(sid, socket_name, sock)
+                _link_runtime_socket(sid, socket_name, sock, replace=False)
             _adopt_pinning(sid, recovered_pid)
-            # 旧版本按快照内容建的 v.sock symlink:未通过归属校验的直接删除
-            # (exec 也会拒绝),避免把命令路由到其他沙盒的 guest。
-            _drop_unverified_vsock_link(sid, d)
+            # 旧版本按快照内容建的 v.sock symlink:恢复时不删(VMM 未经证明已停),
+            # exec 一律拒绝跟随 symlink;resume 在停止证明之后才会清理它。
             # 归属迁移会读写账本/记日志,必须在 _LOCK 之外完成(_LOCK 不可重入)。
             recovered_owned_dirs = _recovered_owned_dirs(d)
             with _LOCK:
@@ -4755,6 +5004,11 @@ def _recover_vms() -> int:
                     # Recover it from runtime.json so a later destroy still
                     # removes all locally-owned state after restart.
                     "owned_dirs": recovered_owned_dirs,
+                    # socket 通但 helper 没报 active(deactivating / 状态不明):
+                    # 先不当真,resume 时用新的状态核对(_reconcile_recovered_entry)。
+                    **({"recovered_unverified": True}
+                       if VMM_LAUNCH_MODE == "host-systemd"
+                       and runtime.get("active_state") != "active" else {}),
                 }
             pending = metadata.get("suspend_pending_stop")
             if pending:
@@ -6502,6 +6756,9 @@ class Handler(BaseHTTPRequestHandler):
                              "reason": "tap_inventory_unavailable"})
         except SandboxBusy:
             self._send(409, {"error": SandboxBusy.PUBLIC_MESSAGE, "reason": "sandbox_busy"})
+        except DirectoryAdopted:
+            self._send(409, {"error": DirectoryAdopted.PUBLIC_MESSAGE,
+                             "reason": "directory_adopted"})
         except VmmStopUnconfirmed:
             self._send(409, {"error": VmmStopUnconfirmed.PUBLIC_MESSAGE,
                              "reason": "vmm_stop_unconfirmed"})

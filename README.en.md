@@ -130,7 +130,7 @@ The current implementation also has two important boundaries:
   node-agent also requires Firecracker ≥ `v1.16.0` (resume depends on `vsock_override`): when
   upgrading an existing deployment, roll the hosts first (new Firecracker and new `sbx-vmm-runtime`),
   or the new node-agent will not become ready, will refuse to start or resume VMMs, and will report itself
-  as draining. The host helper's `check` must also report `contract` ≥ 2 with the `strict-stop` capability,
+  as draining. The host helper's `check` must also report `contract` ≥ 3 with the `strict-stop` and `strict-start` capabilities,
   so upgrading Firecracker alone is not enough. An older helper, in addition to causing the above,
   rejects the `stop-strict` verb node-agent uses, so its weaker `stop` never runs (destroy/suspend return 409 `vmm_stop_unconfirmed` and keep all files).
   Before upgrading, also drain or recreate sandboxes that were claimed from the warm pool or
