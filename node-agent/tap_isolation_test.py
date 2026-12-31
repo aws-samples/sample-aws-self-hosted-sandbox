@@ -684,7 +684,7 @@ class HandoffAndCleanup(_Base):
             release.set()
             t.join(5)
         # 来源空闲后可以接管
-        def registered(sid, *a):
+        def registered(sid, *a, **k):
             agent._VMS[sid] = _vm(IDX)
             agent._VMS.pop("warm-z", None)
             return {"ok": True}
@@ -700,7 +700,7 @@ class HandoffAndCleanup(_Base):
         gate = threading.Event()
         results: list[str] = []
 
-        def slow(sid, *a):
+        def slow(sid, *a, **k):
             gate.wait(5)
             raise RuntimeError("load failed")
 
@@ -737,6 +737,8 @@ class HandoffAndCleanup(_Base):
         os.makedirs(f"{agent.SBX_BASE}/q1")
         with (
             patch.object(agent, "_create_with_tap", side_effect=RuntimeError("boom")),
+            # 预留之前的预检单独测(vmm_stop_test);这里测的是预留之后的失败路径。
+            patch.object(agent, "_preflight_runtimes_stopped"),
             patch.object(agent, "_confirm_vmm_stopped", return_value=False),
         ):
             with self.assertRaises(RuntimeError):
@@ -774,6 +776,8 @@ class HandoffAndCleanup(_Base):
     def test_resume_unconfirmed_stop_keeps_reservation(self) -> None:
         with (
             patch.object(agent, "_resume_with_tap", side_effect=RuntimeError("load")),
+            # 预留之前的预检单独测(vmm_stop_test);这里测的是预留之后的失败路径。
+            patch.object(agent, "_preflight_runtimes_stopped"),
             patch.object(agent, "_confirm_vmm_stopped", return_value=False),
         ):
             with self.assertRaises(RuntimeError):
@@ -799,6 +803,8 @@ class HandoffAndCleanup(_Base):
                          side_effect=lambda i, _uid: (f"fctap{i}", *agent._tap_addresses(i))),
             patch.object(agent, "_launch_vmm", side_effect=RuntimeError("vmm boom")),
             patch.object(agent, "_teardown_tap"),
+            # 预留之前的预检单独测(vmm_stop_test);这里测的是预留之后的失败路径。
+            patch.object(agent, "_preflight_runtimes_stopped"),
             patch.object(agent, "_confirm_vmm_stopped", return_value=False),
         ):
             with self.assertRaises(RuntimeError):
@@ -824,6 +830,8 @@ class HandoffAndCleanup(_Base):
         agent._VMS["warm-q"] = _vm(IDX, "suspended")
         with (
             patch.object(agent, "_resume_with_tap", side_effect=RuntimeError("load")),
+            # 预留之前的预检单独测(vmm_stop_test);这里测的是预留之后的失败路径。
+            patch.object(agent, "_preflight_runtimes_stopped"),
             patch.object(agent, "_confirm_vmm_stopped", return_value=False),
         ):
             with self.assertRaises(RuntimeError):

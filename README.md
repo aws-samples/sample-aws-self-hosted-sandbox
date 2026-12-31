@@ -362,7 +362,7 @@ Kubernetes 仍负责平台组件的副本、滚动发布、服务发现和故障
   Launch Template 下发 jailer 和 host helper，再升级 node-agent。此外，node-agent 要求
   Firecracker ≥ `v1.16.0`（resume 依赖 `vsock_override`）：已有部署升级时同样须先滚动宿主
   （新 Firecracker + 新 `sbx-vmm-runtime`），否则新 node-agent 不会就绪、拒绝启动/恢复 VMM，并以
-  draining 上报心跳。host helper 还须在 `check` 中报告 `contract` ≥ 2 且含 `strict-stop` 能力，
+  draining 上报心跳。host helper 还须在 `check` 中报告 `contract` ≥ 3 且含 `strict-stop`、`strict-start` 能力，
   只升级 Firecracker 不够；旧 helper 除导致上述结果外，还会拒绝 node-agent 使用的 `stop-strict`
   （destroy/suspend 返回 409 `vmm_stop_unconfirmed` 并保留文件）。升级前还须疏散/重建由暖池 claim 而来、或创建时 vsock 配置失败的沙盒，
   否则它们升级后无法 resume（见 [docs/deploy.md](docs/deploy.md) 注意事项 14）。

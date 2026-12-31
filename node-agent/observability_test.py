@@ -98,11 +98,14 @@ class TestNodeAgentObservability(unittest.TestCase):
         calls = []
 
         def fake_host_control(executable, args, *, timeout):
+            if args[0] == "status":   # 启动前的严格停止检查
+                return {"stopped": True, "active": False, "active_state": "inactive", "pid": 0, "cgroup_empty": True}
             calls.append((executable, list(args), timeout))
             return {
                 "unit": f"sbx-vmm-{sandbox_id}.service",
                 "pid": 4321,
                 "socket": f"/srv/jailer/firecracker/{sandbox_id}/root/run/api.sock",
+                "already_running": False,
             }
 
         with (
@@ -235,9 +238,10 @@ class TestNodeAgentObservability(unittest.TestCase):
         self.assertEqual(
             json.loads(completed.stdout),
             {"ok": True, "firecracker_version": "1.16.1",
-             "contract": 2, "capabilities": ["strict-stop"]},
+             "contract": 3, "capabilities": ["strict-stop", "strict-start"]},
         )
         self.assertTrue(self.main._host_helper_strict_stop(json.loads(completed.stdout)))
+        self.assertTrue(self.main._host_helper_strict_start(json.loads(completed.stdout)))
 
     def test_readiness_requires_firecracker_with_vsock_override(self):
         self.main._HEARTBEAT_LAST_SUCCESS = time.monotonic()
@@ -742,8 +746,9 @@ class TestNodeAgentObservability(unittest.TestCase):
 
     def test_recovery_entry_point_quarantines_legacy_state_without_deadlock(self):
         # Live, unledgered VM with an extra v1 path and a legacy v.sock link:
-        # _recover_vms must finish (no re-entrant _LOCK), drop the link and
-        # quarantine the extra directory.
+        # _recover_vms must finish (no re-entrant _LOCK) and quarantine the
+        # extra directory. The link is left in place (recovery has no stop
+        # proof; exec refuses symlinks, resume clears it after the proof).
         base = pathlib.Path(self.tmp.name)
         sandbox = base / "f5000001"
         victim = base / "f5000002"
@@ -770,7 +775,8 @@ class TestNodeAgentObservability(unittest.TestCase):
             worker.join(10)
             self.assertFalse(worker.is_alive(), "_recover_vms deadlocked")
             self.assertGreaterEqual(result.get("n", 0), 1)
-            self.assertFalse(os.path.lexists(sandbox / "v.sock"))
+            self.assertTrue(os.path.islink(sandbox / "v.sock"))
+            self.assertIsNone(self.main._exec_vsock_path("f5000001", str(sandbox)))
             self.assertEqual(self.main._VMS["f5000001"]["owned_dirs"],
                              [str(sandbox)])
         finally:
