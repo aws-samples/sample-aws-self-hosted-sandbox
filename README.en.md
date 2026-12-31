@@ -347,7 +347,7 @@ curl -s -X DELETE $BASE_URL/sandboxes/{id}
 # WWW-Authenticate / Proxy-Authenticate challenges are dropped so browsers do not prompt for credentials that
 # can never reach the guest. Intentional behaviour change: guest apps that rely on their own Basic/Bearer
 # (Authorization) auth do not work through previews; use cookies or a custom header. An opt-in per-service
-# pass-through (fully isolated origins only) is tracked in a follow-up issue.
+# pass-through (fully isolated origins only) is tracked in issue #54 (https://github.com/aws-samples/sample-aws-self-hosted-sandbox/issues/54).
 # Preview origin isolation. The supported deployment is a fully isolated PREVIEW_DOMAIN (below); without it every
 # sandbox shares the control-plane origin, which is demo-only (public previews, no preview auth). There the gateway only
 # relays allowlisted guest response headers; guest Set-Cookie loses Domain, gets its Path scoped/mapped under

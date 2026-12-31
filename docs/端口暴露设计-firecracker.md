@@ -199,7 +199,7 @@ tap 网段），再由它转进 guest。
 - 网关凭证头 `Authorization`、`Proxy-Authorization`、`X-Sbx-Token` 永不转发给 guest:所有预览模式下(与是否启用
   `EXPOSE_TOKEN` 无关,HTTP 与 WebSocket 握手)控制面 `/s/` 与 node-agent `/proxy/` 两跳都剥离;guest 响应里的
   `WWW-Authenticate` / `Proxy-Authenticate` 质询也在两跳丢弃(无法满足,避免浏览器弹凭证框)。有意的行为变更:依赖自身
-  Basic / Bearer 鉴权的 guest 应用无法通过预览使用,请用 Cookie 或自定义头;按服务显式放行在后续 issue 中跟踪。
+  Basic / Bearer 鉴权的 guest 应用无法通过预览使用,请用 Cookie 或自定义头;按服务显式放行在 [#54](https://github.com/aws-samples/sample-aws-self-hosted-sandbox/issues/54) 中跟踪。
 - `/admin/cluster` 不再返回 `expose_token`,只返回 `expose_auth`(是否启用)。
 
 ### 预览来源隔离(`PREVIEW_DOMAIN` / `PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX` / `PREVIEW_CSP`)
