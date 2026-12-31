@@ -2754,6 +2754,12 @@ def _claims_on(sid: str, targets: set[str]) -> dict[str, set[str]]:
             dirs = {str(path) for path in vm.get("owned_dirs") or []}
             if other != sid and targets & dirs:
                 claims.setdefault(other, set()).update(dirs)
+    # 隔离中的认领者:warm resume 在停止未确认时把来源目录记在隔离里(它的 VMM 可能还在用),
+    # 此时 _VMS 里没有它的条目、账本也可能还没写 —— 同样算认领。
+    with _TAP_ADDR_LOCK:
+        for other, dirs in _TAP_QUARANTINE_DIRS.items():
+            if other != sid and targets & set(dirs):
+                claims.setdefault(other, set()).update(dirs)
     return claims
 
 

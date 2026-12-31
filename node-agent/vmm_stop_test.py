@@ -1283,6 +1283,43 @@ class ScriptStartRequiresStoppedProof(_HelperEnv):
         self.assertTrue(self.sock.exists())
         self.assertFalse(self.run_log.exists())
 
+    def _start_with_alias(self, alias_src, states=None):
+        env = dict(self.env)
+        if states is not None:
+            env["FAKE_STATE_DIR"] = str(states)
+        self.state.write_text(_state("inactive", "dead", load="not-found", cgroup=""))
+        shutil.rmtree(self.cg / "sbx.slice" / "sbx-vmm-s1.service", ignore_errors=True)
+        return subprocess.run(
+            [str(HELPER), "start", "--id", "s1", "--socket-name", "api-resume.sock",
+             "--memory-mib", "1280", "--uid", "1000", "--gid", "1000", "--jailer", "1",
+             "--bind-dir", str(self.sbx), "--bind-alias", f"{alias_src}:tplsrc",
+             "--contract", "3"],
+            env=env, capture_output=True, text=True)
+
+    def test_live_alias_source_runtime_is_refused(self) -> None:
+        # alias 源不在 --bind-dir / --bind-owner 里,但同样会被 mount 进 jail:它的 unit 也要明确已停
+        warm = self.tmp / "sbx" / "warm-a"
+        warm.mkdir()
+        states = self.tmp / "states"
+        states.mkdir()
+        (states / "sbx-vmm-warm-a.service").write_text(
+            _state("deactivating", "stop-sigterm", pid=90, cgroup="/sbx.slice/sbx-vmm-warm-a.service"))
+        out = self._start_with_alias(warm, states)
+        self.assertEqual(out.returncode, 75, out.stderr)
+        self.assertIn("sbx-vmm-warm-a.service", out.stderr)
+        self.assertTrue(self.marker.exists())
+        self.assertTrue(self.sock.exists())
+        self.assertFalse(self.run_log.exists())
+
+    def test_alias_source_must_be_a_managed_sandbox_dir(self) -> None:
+        outside = self.tmp / "elsewhere"
+        outside.mkdir()
+        out = self._start_with_alias(outside)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("outside", out.stderr)
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.run_log.exists())
+
     def test_helper_declares_strict_start_and_gates_bind_owner_on_it(self) -> None:
         out = self._run("contract")
         info = json.loads(out.stdout)
@@ -2060,6 +2097,46 @@ class ReviewRound3(_ResumeHarness):
         with self._host({}), patch.object(agent, "_live_runtime_socket", return_value=None):
             agent.op_destroy({"id": "plain-d"})
         self.assertFalse(d.exists())
+
+    # ---- 隔离中的认领者(warm resume 停止未确认后记在隔离里) ----
+    def _quarantined_claim(self, claimer: str, warm: str) -> None:
+        agent._reserve_tap(claimer, self.IDX + 1)
+        agent._quarantine_tap(claimer, (f"{agent.SBX_BASE}/{warm}",))
+        self.assertNotIn(claimer, agent._VMS)                    # 条目 / 账本里都没有它
+
+    def test_quarantined_claimant_is_fenced_and_proved_for_resume_and_create(self) -> None:
+        d = self._snapshot("warm-q")
+        self._quarantined_claim("claimer-q", "warm-q")
+        with self._host({"claimer-q": DEACTIVATING}):
+            with self.assertRaises(agent.VmmStopUnconfirmed):    # 认领者的 VMM 可能还在用 warm 源
+                agent.op_resume(self._body("other-q", "warm-q"))
+            with patch.object(agent.subprocess, "run") as run:
+                with self.assertRaises(agent.DirectoryAdopted):  # 目录仍属认领者:不能覆盖
+                    agent.op_create({"id": "warm-q", "tap_idx": self.IDX, "cpu": 1, "mem_mib": 128})
+        run.assert_not_called()
+        self.assertEqual(self.starts, [])
+        self.assertEqual((d / "rootfs.ext4").read_bytes(), b"r")
+
+    def test_quarantined_claimant_lock_is_taken(self) -> None:
+        self._snapshot("warm-q2")
+        self._quarantined_claim("claimer-q2", "warm-q2")
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with agent._vm_operation_lock("claimer-q2"):
+                held.set()
+                release.wait(5)
+        t = threading.Thread(target=hold)
+        t.start()
+        held.wait(5)
+        try:
+            with self._host({}):
+                with self.assertRaises(agent.SandboxBusy):
+                    agent.op_resume(self._body("other-q2", "warm-q2"))
+        finally:
+            release.set()
+            t.join(5)
+        self.assertEqual(self.starts, [])
 
     # ---- 3) warm 来源核对;待定 suspend 不丢弃 ----
     def test_recovered_unverified_warm_source_that_really_stopped_does_not_block_claim(self) -> None:

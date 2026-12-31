@@ -274,6 +274,14 @@ start_vmm() {
     owners+=("${source##*/}")
   done
   owners+=(${bind_owners[@]+"${bind_owners[@]}"})
+  # --bind-alias SRC:ALIAS 会把 SRC 也 bind 进 jail(run_jailer 里同样 mount/validate):SRC 不必出现在
+  # --bind-dir / --bind-owner 里,所以这里先校验它是受管的沙盒目录,并把它的属主一并证明已停。
+  local alias_spec alias_src
+  for alias_spec in ${bind_aliases[@]+"${bind_aliases[@]}"}; do
+    alias_src="${alias_spec%%:*}"
+    validate_bind_dir "$alias_src"
+    owners+=("${alias_src##*/}")
+  done
   for other in "${owners[@]}"; do
     valid_id "$other" || die "invalid bind owner id: $other"
     [[ "$other" == "$sid" ]] && continue
