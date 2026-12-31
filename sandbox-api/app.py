@@ -844,9 +844,12 @@ def health_report(require_dependencies: bool) -> tuple[int, dict]:
 _PREVIEW_RESP_HEADERS = frozenset({
     "content-type", "content-encoding", "content-language", "content-disposition",
     "content-range", "accept-ranges", "cache-control", "expires", "last-modified",
-    "etag", "vary", "location", "retry-after", "allow", "www-authenticate",
+    "etag", "vary", "location", "retry-after", "allow",
     "content-security-policy",
 })
+# 故意不放行 WWW-Authenticate / Proxy-Authenticate:网关从不把 Authorization 转发给 guest
+# (见 _GATEWAY_CRED_HEADERS),guest 的认证质询永远无法满足,放行只会让浏览器弹出凭证框、
+# 诱导用户输入一个随后被网关丢弃的密码。
 # WebSocket 握手响应(101)额外需要的头。
 _PREVIEW_WS_RESP_HEADERS = _PREVIEW_RESP_HEADERS | frozenset({
     "upgrade", "connection", "sec-websocket-accept", "sec-websocket-protocol",
@@ -1927,6 +1930,8 @@ class Handler(BaseHTTPRequestHandler):
     # 网关已消费的预览凭证不转发给 guest(guest 不应看到访问它所用的凭证)。
     # 仅在启用 EXPOSE_TOKEN 时剥离;未启用时 token/sbx_token 属于应用自身,原样透传。
     _EXPOSE_HEADER = "x-sbx-token"
+    # 发给网关本身的凭证头(Bearer API key / 代理凭证 / 预览凭证):永不转发给 guest(Continuum 复测)
+    _GATEWAY_CRED_HEADERS = frozenset({"authorization", "proxy-authorization", _EXPOSE_HEADER})
     _EXPOSE_COOKIE = "sbx_token"
     _EXPOSE_QUERY  = "token"
 
@@ -1957,17 +1962,19 @@ class Handler(BaseHTTPRequestHandler):
         cookie_ns:None = 不转发任何 Cookie;"" = 转发全部(网关 sbx_token 除外);
         非空 = 只转发带本沙盒命名空间前缀的 Cookie(去掉前缀后),其余(旧的根路径 Cookie、
         控制面/其他应用/其他沙盒的 Cookie)一律丢弃。
-        ambient=False:不转发浏览器自动附带的凭证(Cookie、Authorization)。"""
+        ambient=False:不转发浏览器自动附带的 Cookie。
+        Authorization / Proxy-Authorization / X-Sbx-Token 是客户端对网关(控制面 API key、预览凭证)
+        的凭证,任何预览模式下都不转发给 guest;guest 应用要自己的凭证请用 Cookie 或自定义头。"""
         out: list[tuple[str, str]] = []
         for k, v in self.headers.items():
             lk = k.lower()
-            if EXPOSE_TOKEN and lk == self._EXPOSE_HEADER:
+            if lk in self._GATEWAY_CRED_HEADERS:
                 continue
             if EXPOSE_TOKEN and lk == "referer":
                 v = self._strip_expose_from_url(v)
                 if not v:
                     continue
-            if lk in ("cookie", "authorization") and not ambient:
+            if lk == "cookie" and not ambient:
                 continue
             if lk == "cookie" and cookie_ns is None:
                 continue

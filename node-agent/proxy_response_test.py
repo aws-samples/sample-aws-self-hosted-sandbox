@@ -449,6 +449,84 @@ class TestWebSocketHandshake(_Base):
         self.assertLess(done[0] - t0, 5)
 
 
+class TestGatewayCredentialsNotForwarded(_Base):
+    """发给网关的凭证头(Authorization 等)不能到达 guest:HTTP 与 WebSocket 握手都兜底剥离。"""
+
+    CREDS = ("Authorization: Bearer admin-key-LEAK\r\nProxy-Authorization: Basic cHJveHk6eA==\r\n"
+             "X-Sbx-Token: gw-token-LEAK\r\n")
+    SENT = (b"authorization:", b"proxy-authorization:", b"x-sbx-token:", b"leak")
+
+    def test_http_request_headers(self):
+        seen: list[bytes] = []
+
+        def h(c, head):
+            seen.append(head.lower())
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        path = self.upstream(h)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\n{self.CREDS}X-Custom: keep\r\n\r\n").encode())
+        self.assertIn(b"200", s.recv(4096))
+        s.close()
+        for needle in self.SENT:
+            self.assertNotIn(needle, seen[0])
+        self.assertIn(b"x-custom: keep", seen[0])
+
+    def test_guest_auth_challenge_not_returned(self):
+        path = self.upstream(lambda c, _: c.sendall(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"g\"\r\n"
+            b"Proxy-Authenticate: Basic realm=\"p\"\r\nX-Other: 1\r\nContent-Length: 0\r\n\r\n"))
+        r = http_get(self.port, path)
+        self.assertEqual(r["status"], 401)
+        self.assertNotIn("www-authenticate", r["headers"])
+        self.assertNotIn("proxy-authenticate", r["headers"])
+        self.assertEqual(r["headers"].get("x-other"), "1")
+
+    def test_guest_auth_challenge_not_returned_on_websocket_101(self):
+        def guest(c, _):
+            c.sendall(ws_101()[:-2] + b"WWW-Authenticate: Basic realm=\"g\"\r\n  , Bearer realm=\"a:b\"\r\n"
+                      b"Proxy-Authenticate: Basic\r\nX-Other: 1\r\n\r\nFRAME")
+        buf, s = ws_connect(self.port, self.upstream(guest))
+        try:
+            while not buf.endswith(b"FRAME"):
+                d = s.recv(100)
+                if not d:
+                    break
+                buf += d
+        finally:
+            s.close()
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 101"), buf[:80])
+        self.assertNotIn(b"authenticate", head.lower())
+        self.assertNotIn(b"bearer", head.lower())               # obs-fold 续行一并丢弃
+        self.assertIn(b"Sec-WebSocket-Accept: " + WS_ACCEPT.encode(), head)
+        self.assertIn(b"Upgrade: websocket", head)
+        self.assertIn(b"X-Other: 1", head)
+        self.assertEqual(rest, b"FRAME")                        # 已读到的帧字节原样保留
+
+    def test_websocket_handshake_headers(self):
+        seen: list[bytes] = []
+
+        def h(c, head):
+            seen.append(head.lower())
+            ws_echo_guest(c, head)
+        path = self.upstream(h)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                   f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {WS_KEY}\r\n{self.CREDS}"
+                   "X-Custom: keep\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            d = s.recv(4096)
+            if not d:
+                break
+            buf += d
+        s.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.1 101"), buf[:80])
+        for needle in self.SENT:
+            self.assertNotIn(needle, seen[0])
+        self.assertIn(b"x-custom: keep", seen[0])
+
+
 class TestRelayProxyBody(unittest.TestCase):
     class _Resp:
         length = None

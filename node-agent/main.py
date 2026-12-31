@@ -123,6 +123,11 @@ MAX_PROXY_BODY_BYTES   = int(os.environ.get("NODE_AGENT_MAX_PROXY_BODY_BYTES", s
 # /proxy/ 回写 guest 响应:不整体缓冲,按块流式转发;响应体上限与整次请求总时限(guest 不可信)。
 MAX_PROXY_RESPONSE_BYTES = int(os.environ.get("NODE_AGENT_MAX_PROXY_RESPONSE_BYTES", str(1024 * 1024 * 1024)))
 PROXY_RESPONSE_DEADLINE_S = float(os.environ.get("NODE_AGENT_PROXY_RESPONSE_DEADLINE_S", "900"))
+# 发给网关的凭证头(控制面 API key / 代理凭证 / 预览凭证):入站反代永不转发给 guest(纵深防御,
+# 控制面已剥离;这里兜底,HTTP 与 WebSocket 握手都适用)。
+PROXY_NEVER_FORWARD_HEADERS = frozenset({"authorization", "proxy-authorization", "x-sbx-token"})
+# 相应地,guest 的认证质询无法被满足,也不回给客户端(避免浏览器弹出凭证框)。
+PROXY_NEVER_RETURN_HEADERS = frozenset({"www-authenticate", "proxy-authenticate"})
 PROXY_STREAM_CHUNK = 64 * 1024
 # HTTP/1.0 客户端无法识别长度未知(close 定界)响应的截断:先有界缓冲读完再带 Content-Length 回写,
 # 超出此上限或总时限则回 502,绝不把被截断的响应当成功发出。
@@ -5997,6 +6002,23 @@ def _read_ws_handshake(up, deadline: float, key: str) -> bytes:
     return buf
 
 
+def _strip_ws_head_headers(raw: bytes, drop: frozenset) -> bytes:
+    """已校验的 101 握手(响应头 + 其后已读到的帧)→ 去掉 drop 中的头(连同其 obs-fold 续行);
+    状态行、其余头(含 Upgrade / Connection / Sec-WebSocket-Accept)与其后的帧字节原样保留。"""
+    end = raw.find(b"\r\n\r\n")
+    lines = raw[:end].split(b"\r\n")
+    out, dropping = [lines[0]], False
+    for ln in lines[1:]:
+        if ln[:1] in (b" ", b"\t"):
+            if not dropping:
+                out.append(ln)
+            continue
+        dropping = ln.partition(b":")[0].strip().lower().decode("latin-1") in drop
+        if not dropping:
+            out.append(ln)
+    return b"\r\n".join(out) + raw[end:]
+
+
 class _NullSock:
     """有界缓冲(spool)时给 _relay_proxy_body 的占位客户端 socket。"""
 
@@ -6195,7 +6217,8 @@ class Handler(BaseHTTPRequestHandler):
         hop = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
                "te", "trailers", "transfer-encoding", "upgrade", "host"}
         fwd_headers = {k: v for k, v in self.headers.items()
-                       if k.lower() not in hop and k.lower() not in agent_auth.AUTH_HEADERS}
+                       if k.lower() not in hop and k.lower() not in agent_auth.AUTH_HEADERS
+                       and k.lower() not in PROXY_NEVER_FORWARD_HEADERS}
         fwd_headers["Host"] = f"{guest_ip}:{port}"
 
         deadline = time.monotonic() + PROXY_RESPONSE_DEADLINE_S
@@ -6239,7 +6262,8 @@ class Handler(BaseHTTPRequestHandler):
             # 回写上游响应(状态码 + 头 + body),跳过会导致长度冲突的 hop-by-hop 头
             self.send_response(resp.status)
             for k, v in resp.getheaders():
-                if k.lower() in hop or k.lower() in ("content-length", "connection"):
+                if k.lower() in hop or k.lower() in ("content-length", "connection") \
+                        or k.lower() in PROXY_NEVER_RETURN_HEADERS:
                     continue
                 # 上游是不可信的 guest:丢弃含 CR/LF 的头,防止响应头注入/拆分
                 if any(c in k or c in v for c in ("\r", "\n")):
@@ -6294,7 +6318,8 @@ class Handler(BaseHTTPRequestHandler):
             # 重放请求行 + 原始头(WS 握手头如 Sec-WebSocket-Key 必须原样带上;Host 改成 guest)
             lines = [f"{self.command} {upstream_path} HTTP/1.1"]
             for k, v in self.headers.items():
-                if k.lower() == "host" or k.lower() in agent_auth.AUTH_HEADERS:
+                if k.lower() == "host" or k.lower() in agent_auth.AUTH_HEADERS \
+                        or k.lower() in PROXY_NEVER_FORWARD_HEADERS:
                     continue
                 lines.append(f"{k}: {v}")
             lines.append(f"Host: {guest_ip}:{port}")
@@ -6315,6 +6340,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise TimeoutError("websocket handshake timed out")
             # 101 响应头(及其后已读到的字节)在握手时限内回给 client,再双向透传;
             # 隧道期间两侧保持有限写超时
+            # guest 的认证质询无法满足(Authorization 不会转发给它),101 里同样不回给调用方
+            head = _strip_ws_head_headers(head, PROXY_NEVER_RETURN_HEADERS)
             self.connection.settimeout(remaining)
             self.connection.sendall(head)
             up.settimeout(WS_TUNNEL_WRITE_TIMEOUT_S)

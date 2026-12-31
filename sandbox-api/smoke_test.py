@@ -1716,12 +1716,14 @@ class _HostileGuest(BaseHTTPRequestHandler):
     """模拟恶意 guest 服务:回一堆想跨沙盒生效的响应头;记录收到的 (path, Cookie, Authorization)。"""
     seen: list[tuple[str, str | None]] = []
     auth_seen: list[str | None] = []
+    hdrs_seen: list[dict[str, str]] = []   # 每个请求收到的全部头(小写名)
 
     def log_message(self, *_): pass
 
     def do_GET(self):
         _HostileGuest.seen.append((self.path, self.headers.get("Cookie")))
         _HostileGuest.auth_seen.append(self.headers.get("Authorization"))
+        _HostileGuest.hdrs_seen.append({k.lower(): v for k, v in self.headers.items()})
         body = b"<h1>guest</h1>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -2129,6 +2131,56 @@ class TestPreviewIsolation(unittest.TestCase):
         r = self._ws("/s/hx1/80/ws", extra="Cookie: sbx.hx1.80.sess=A; other=1\r\n")
         self.assertEqual(_status(r), 101)
         self.assertIn(b"Cookie: sess=A\r\n", _WS_SEEN[-1])
+
+    # ---------- 网关凭证头不转发给 guest(Continuum 复测:Authorization 泄露) ----------
+
+    _GW_CREDS = {"Authorization": "Bearer admin-key-LEAK", "Proxy-Authorization": "Basic cHJveHk6eA==",
+                 "X-Sbx-Token": "gw-token-LEAK"}
+
+    def _assert_http_creds_stripped(self, path, host=None, extra=None):
+        _HostileGuest.hdrs_seen.clear()
+        r = self._get(path, host=host, headers={**self._GW_CREDS, "X-Custom": "keep", **(extra or {})})
+        self.assertEqual(r.status, 200)
+        seen = _HostileGuest.hdrs_seen[-1]
+        for h in ("authorization", "proxy-authorization", "x-sbx-token"):
+            self.assertNotIn(h, seen, h)
+        self.assertNotIn("LEAK", repr(seen))
+        self.assertEqual(seen.get("x-custom"), "keep")   # 其余头照常转发
+
+    def test_gateway_credentials_never_forwarded_over_http(self):
+        # 共享 origin、未启用 EXPOSE_TOKEN(复测里的泄露场景)
+        self._assert_http_creds_stripped("/s/hx1/80/")
+        # 独立 origin(含未断言 PSL),启用/未启用 EXPOSE_TOKEN
+        self.app.PREVIEW_DOMAIN = "preview.test"
+        self._assert_http_creds_stripped("/", host="hx1-80.preview.test")
+        self._isolated()
+        self._assert_http_creds_stripped("/", host="hx1-80.preview.test")
+        self.app.EXPOSE_TOKEN = "gw-token-LEAK"
+        self._assert_http_creds_stripped("/", host="hx1-80.preview.test")
+
+    def test_gateway_credentials_never_forwarded_over_websocket(self):
+        raw = ("Authorization: Bearer admin-key-LEAK\r\nProxy-Authorization: Basic cHJveHk6eA==\r\n"
+               "X-Sbx-Token: gw-token-LEAK\r\nX-Custom: keep\r\n")
+        cases = [("/s/hx1/80/ws", "x", ""), ("/s/hx1/80/ws", "x", "Origin: null\r\n"),
+                 ("/ws", "hx1-80.preview.test", "")]
+        for domain, iso, token in (("", False, ""), ("preview.test", False, ""),
+                                   ("preview.test", True, ""), ("preview.test", True, "gw-token-LEAK")):
+            self.app.PREVIEW_DOMAIN, self.app.EXPOSE_TOKEN = domain, token
+            self.app.PREVIEW_DOMAIN_IS_PUBLIC_SUFFIX = iso
+            self.app.PREVIEW_SCHEME = "https"
+            for path, host, origin in cases:
+                if (path == "/ws") != bool(domain):
+                    continue
+                if token:   # 预览鉴权:非浏览器握手带绑定本沙盒端口的能力
+                    path += f"?token={self._cap()}"
+                _WS_SEEN.clear()
+                r = self._ws(path, host=host, extra=raw + origin)
+                self.assertEqual(_status(r), 101, (domain, iso, token, path, origin))
+                head = _WS_SEEN[-1].lower()
+                for h in (b"authorization:", b"proxy-authorization:", b"x-sbx-token:"):
+                    self.assertNotIn(h, head, (domain, iso, token, path, origin, h))
+                self.assertNotIn(b"leak", head)
+                self.assertIn(b"x-custom: keep", head)
 
     def test_ws_interim_1xx_not_relayed(self):
         # 1xx 临时响应不是 101:不进隧道、不透传其后的任何 guest 头块(Continuum #9 的握手校验)
@@ -3190,14 +3242,21 @@ class TestProxyResponseStreaming(unittest.TestCase):
         self.targets[sid] = f"127.0.0.1:{up.getsockname()[1]}"
         return f"/s/{sid}/80/x"
 
-    def two_hop(self, sid: str, guest_handler) -> str:
-        """sid → 真实 node-agent Handler(鉴权打桩)→ 原始 guest 上游;返回 /s/ 路径。"""
+    def two_hop(self, sid: str, guest_handler, signed: bool = False) -> str:
+        """sid → 真实 node-agent Handler → 原始 guest 上游;返回 /s/ 路径。
+        signed=False:node-agent 鉴权打桩;True:真实 HMAC 校验(与控制面同一把密钥)+ 来源白名单。"""
         from http.server import ThreadingHTTPServer
         agent = self.na.agent
         guest = self.na.start_raw_upstream(guest_handler)
         self._closers.append(guest.close)
-        for p in (patch.object(agent.Handler, "_authorize", lambda h: True),
-                  patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True),
+        if signed:
+            auth = (patch.object(agent, "_AUTH", agent.agent_auth.Verifier(
+                        os.environ["NODE_AGENT_AUTH_KEY"].encode())),
+                    patch.object(agent, "ALLOWED_CALLER_CIDR", "127.0.0.1/32"))
+        else:
+            auth = (patch.object(agent.Handler, "_authorize", lambda h: True),
+                    patch.object(agent.agent_auth, "body_matches", lambda raw, sha: True))
+        for p in (*auth,
                   patch.object(agent, "_guest_target_for", lambda s: ("127.0.0.1", "fctap0")),
                   patch.object(agent, "_connect_guest",
                                lambda ip, port, tap, timeout: socket.create_connection(
@@ -3342,6 +3401,84 @@ class TestProxyResponseStreaming(unittest.TestCase):
             r = self.na.http_get(self.port, path, version="HTTP/1.0")
         self.assertEqual(r["status"], 502)
         self.assertLess(r["elapsed"], 4)
+
+    def test_two_hop_signed_strips_credentials_and_auth_challenges(self):
+        """client → 控制面 → 真实 node-agent(真实签名校验)→ guest:网关凭证头两跳都不到达 guest,
+        guest 的 WWW-Authenticate / Proxy-Authenticate 质询(无法满足)也不回给客户端。"""
+        seen: list[bytes] = []
+
+        def guest(c, head):
+            seen.append(head.lower())
+            c.sendall(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"guest\"\r\n"
+                      b"Proxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 4\r\n\r\nnope")
+
+        path = self.two_hop("th-cred", guest, signed=True)
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer admin-key-LEAK\r\n"
+                   "Proxy-Authorization: Basic cHJveHk6eA==\r\nX-Sbx-Token: gw-token-LEAK\r\n"
+                   "X-Custom: keep\r\nConnection: close\r\n\r\n").encode())
+        buf = b""
+        while d := s.recv(65536):
+            buf += d
+        s.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.1 401") or buf.startswith(b"HTTP/1.0 401"), buf[:80])
+        head = buf.partition(b"\r\n\r\n")[0].lower()
+        self.assertNotIn(b"www-authenticate", head)
+        self.assertNotIn(b"proxy-authenticate", head)
+        self.assertEqual(len(seen), 1)          # 签名校验通过,确实到达 guest
+        for needle in (b"authorization:", b"x-sbx-token:", b"leak"):
+            self.assertNotIn(needle, seen[0])
+        for h in self.app.node_agent_auth.AUTH_HEADERS:   # 控制面的签名头也不泄露给 guest
+            self.assertNotIn(h.encode() + b":", seen[0])
+        self.assertIn(b"x-custom: keep", seen[0])
+
+    def test_signed_node_agent_ws_101_has_no_guest_auth_challenge(self):
+        """直接检查签名调用 node-agent /proxy/ 的 101 响应:guest 质询头不回给调用方,握手头与帧原样。"""
+        from sandbox_api import node_agent_auth
+
+        def guest(c, _):
+            c.sendall(self.na.ws_101()[:-2] + b"WWW-Authenticate: Basic realm=\"g\"\r\n"
+                      b"Proxy-Authenticate: Basic\r\n\r\nFRAME")
+        gw_path = self.two_hop("th-ws-chal", guest, signed=True)
+        node_host = self.targets["th-ws-chal"]
+        up_path = "/proxy/th-ws-chal/" + gw_path.split("/")[3] + "/x"
+        signed = node_agent_auth.signed_headers("GET", up_path)
+        host, _, port = node_host.partition(":")
+        s = socket.create_connection((host, int(port)), timeout=10)
+        s.sendall((f"GET {up_path} HTTP/1.1\r\nHost: {node_host}\r\nConnection: Upgrade\r\n"
+                   f"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                   f"Sec-WebSocket-Key: {self.na.WS_KEY}\r\n"
+                   + "".join(f"{k}: {v}\r\n" for k, v in signed.items()) + "\r\n").encode())
+        buf = b""
+        try:
+            while not buf.endswith(b"FRAME"):
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+        finally:
+            s.close()
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 101"), buf[:120])
+        self.assertNotIn(b"authenticate", head.lower())
+        self.assertIn(b"Sec-WebSocket-Accept: " + self.na.WS_ACCEPT.encode(), head)
+        self.assertEqual(rest, b"FRAME")
+
+    def test_gateway_drops_guest_auth_challenge_on_http_and_ws(self):
+        """单跳(上游直接回给网关):401 的质询头、101 握手里的质询头都不透传。"""
+        path = self.target("st-chal", lambda c, _: c.sendall(
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"g\"\r\n"
+            b"Content-Length: 0\r\n\r\n"))
+        r = self.na.http_get(self.port, path)
+        self.assertEqual(r["status"], 401)
+        self.assertNotIn("www-authenticate", r["headers"])
+
+        def ws_guest(c, _):
+            c.sendall(self.na.ws_101()[:-2] + b"WWW-Authenticate: Basic realm=\"g\"\r\n\r\n")
+        buf, sock = self.na.ws_connect(self.port, self.target("st-wschal", ws_guest))
+        sock.close()
+        self.assertTrue(buf.startswith(b"HTTP/1.1 101"), buf[:80])
+        self.assertNotIn(b"www-authenticate", buf.lower())
 
     def test_two_hop_websocket_handshake_and_echo(self):
         """client → 控制面 → 真实 node-agent → guest:合法 101 握手两跳都校验通过并能双向透传。"""
