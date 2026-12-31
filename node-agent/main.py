@@ -6002,6 +6002,23 @@ def _read_ws_handshake(up, deadline: float, key: str) -> bytes:
     return buf
 
 
+def _strip_ws_head_headers(raw: bytes, drop: frozenset) -> bytes:
+    """已校验的 101 握手(响应头 + 其后已读到的帧)→ 去掉 drop 中的头(连同其 obs-fold 续行);
+    状态行、其余头(含 Upgrade / Connection / Sec-WebSocket-Accept)与其后的帧字节原样保留。"""
+    end = raw.find(b"\r\n\r\n")
+    lines = raw[:end].split(b"\r\n")
+    out, dropping = [lines[0]], False
+    for ln in lines[1:]:
+        if ln[:1] in (b" ", b"\t"):
+            if not dropping:
+                out.append(ln)
+            continue
+        dropping = ln.partition(b":")[0].strip().lower().decode("latin-1") in drop
+        if not dropping:
+            out.append(ln)
+    return b"\r\n".join(out) + raw[end:]
+
+
 class _NullSock:
     """有界缓冲(spool)时给 _relay_proxy_body 的占位客户端 socket。"""
 
@@ -6323,6 +6340,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise TimeoutError("websocket handshake timed out")
             # 101 响应头(及其后已读到的字节)在握手时限内回给 client,再双向透传;
             # 隧道期间两侧保持有限写超时
+            # guest 的认证质询无法满足(Authorization 不会转发给它),101 里同样不回给调用方
+            head = _strip_ws_head_headers(head, PROXY_NEVER_RETURN_HEADERS)
             self.connection.settimeout(remaining)
             self.connection.sendall(head)
             up.settimeout(WS_TUNNEL_WRITE_TIMEOUT_S)

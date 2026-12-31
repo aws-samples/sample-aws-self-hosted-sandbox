@@ -3432,6 +3432,38 @@ class TestProxyResponseStreaming(unittest.TestCase):
             self.assertNotIn(h.encode() + b":", seen[0])
         self.assertIn(b"x-custom: keep", seen[0])
 
+    def test_signed_node_agent_ws_101_has_no_guest_auth_challenge(self):
+        """直接检查签名调用 node-agent /proxy/ 的 101 响应:guest 质询头不回给调用方,握手头与帧原样。"""
+        from sandbox_api import node_agent_auth
+
+        def guest(c, _):
+            c.sendall(self.na.ws_101()[:-2] + b"WWW-Authenticate: Basic realm=\"g\"\r\n"
+                      b"Proxy-Authenticate: Basic\r\n\r\nFRAME")
+        gw_path = self.two_hop("th-ws-chal", guest, signed=True)
+        node_host = self.targets["th-ws-chal"]
+        up_path = "/proxy/th-ws-chal/" + gw_path.split("/")[3] + "/x"
+        signed = node_agent_auth.signed_headers("GET", up_path)
+        host, _, port = node_host.partition(":")
+        s = socket.create_connection((host, int(port)), timeout=10)
+        s.sendall((f"GET {up_path} HTTP/1.1\r\nHost: {node_host}\r\nConnection: Upgrade\r\n"
+                   f"Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                   f"Sec-WebSocket-Key: {self.na.WS_KEY}\r\n"
+                   + "".join(f"{k}: {v}\r\n" for k, v in signed.items()) + "\r\n").encode())
+        buf = b""
+        try:
+            while not buf.endswith(b"FRAME"):
+                d = s.recv(4096)
+                if not d:
+                    break
+                buf += d
+        finally:
+            s.close()
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 101"), buf[:120])
+        self.assertNotIn(b"authenticate", head.lower())
+        self.assertIn(b"Sec-WebSocket-Accept: " + self.na.WS_ACCEPT.encode(), head)
+        self.assertEqual(rest, b"FRAME")
+
     def test_gateway_drops_guest_auth_challenge_on_http_and_ws(self):
         """单跳(上游直接回给网关):401 的质询头、101 握手里的质询头都不透传。"""
         path = self.target("st-chal", lambda c, _: c.sendall(

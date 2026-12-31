@@ -722,9 +722,9 @@ python3 -m sandbox_api.exec_limits_test
 python3 node-agent/tap_isolation_test.py
 python3 node-agent/vmm_stop_test.py
 python3 node-agent/proxy_response_test.py
-# Expected (Python 3.12): control plane 143/143 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
+# Expected (Python 3.12): control plane 144/144 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
 #           + observability 44/44 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + control-plane exec limits 20/20
-#           + tap isolation 58 (5 skipped unless Linux root) + VMM stop confirmation 47/47 + node-agent proxy response 29/29 PASS
+#           + tap isolation 58 (5 skipped unless Linux root) + VMM stop confirmation 47/47 + node-agent proxy response 30/30 PASS
 ```
 
 ---

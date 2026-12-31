@@ -481,6 +481,28 @@ class TestGatewayCredentialsNotForwarded(_Base):
         self.assertNotIn("proxy-authenticate", r["headers"])
         self.assertEqual(r["headers"].get("x-other"), "1")
 
+    def test_guest_auth_challenge_not_returned_on_websocket_101(self):
+        def guest(c, _):
+            c.sendall(ws_101()[:-2] + b"WWW-Authenticate: Basic realm=\"g\"\r\n  , Bearer realm=\"a:b\"\r\n"
+                      b"Proxy-Authenticate: Basic\r\nX-Other: 1\r\n\r\nFRAME")
+        buf, s = ws_connect(self.port, self.upstream(guest))
+        try:
+            while not buf.endswith(b"FRAME"):
+                d = s.recv(100)
+                if not d:
+                    break
+                buf += d
+        finally:
+            s.close()
+        head, _, rest = buf.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 101"), buf[:80])
+        self.assertNotIn(b"authenticate", head.lower())
+        self.assertNotIn(b"bearer", head.lower())               # obs-fold 续行一并丢弃
+        self.assertIn(b"Sec-WebSocket-Accept: " + WS_ACCEPT.encode(), head)
+        self.assertIn(b"Upgrade: websocket", head)
+        self.assertIn(b"X-Other: 1", head)
+        self.assertEqual(rest, b"FRAME")                        # 已读到的帧字节原样保留
+
     def test_websocket_handshake_headers(self):
         seen: list[bytes] = []
 

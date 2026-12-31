@@ -582,9 +582,9 @@ python3 -m sandbox_api.exec_limits_test
 python3 node-agent/tap_isolation_test.py
 python3 node-agent/vmm_stop_test.py
 python3 node-agent/proxy_response_test.py
-# 期望(Python 3.12)：控制面 143/143 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
+# 期望(Python 3.12)：控制面 144/144 + CRD/operator 22/22 + recovery 19/19 + node-agent auth 3/3
 #      + observability 44/44 + reclaim 13/13 + balloon 28/28 + pinning 10/10 + node-agent exec limits 41/41 + 控制面 exec limits 20/20
-#      + tap 隔离 58(非 Linux root 跳过 5) + VMM 停止确认 47/47 + node-agent 反代响应 29/29 PASS
+#      + tap 隔离 58(非 Linux root 跳过 5) + VMM 停止确认 47/47 + node-agent 反代响应 30/30 PASS
 ```
 
 ---
